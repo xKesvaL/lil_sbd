@@ -1,5 +1,5 @@
 import { existsSync, unlinkSync } from "node:fs";
-import { and, asc, desc, eq, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, lte, or } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "#/db";
 import {
   artistCatalogItems,
@@ -41,6 +41,7 @@ import {
 import {
   buildMultiTakeEditRecipe,
   buildSingleTakeEditRecipe,
+  planContentPackWindows,
   renderMultiTakeVideo,
   renderSingleTakeVideo,
 } from "./video-editor.server";
@@ -362,6 +363,20 @@ export function ensureDefaultJobHandlersRegistered(): void {
             .update(socialRawClips)
             .set({ detectedOffsetSec, syncConfidence })
             .where(eq(socialRawClips.id, clip.id));
+
+          // Propagate synced offset to sibling posts in the same Content Pack sharing this raw file
+          if (!forceResync) {
+            await db
+              .update(socialRawClips)
+              .set({ detectedOffsetSec, syncConfidence })
+              .where(
+                and(
+                  eq(socialRawClips.userId, job.userId),
+                  eq(socialRawClips.storageKey, clip.storageKey),
+                  isNull(socialRawClips.detectedOffsetSec),
+                ),
+              );
+          }
         }
 
         syncedClips.push({
@@ -375,6 +390,51 @@ export function ensureDefaultJobHandlersRegistered(): void {
 
       const primarySynced = syncedClips[0]!;
       const isMultiTake = syncedClips.length > 1;
+
+      // If this post belongs to a Content Pack and didn't have pre-computed window bounds yet
+      // (e.g. uploaded clips whose offsets were just discovered via acoustic sync), plan its exact slice now!
+      const packPlanIndex =
+        typeof job.payload?.packPlanIndex === "number" ? job.payload.packPlanIndex : undefined;
+      const packTotalCount =
+        typeof job.payload?.packTotalCount === "number" ? job.payload.packTotalCount : undefined;
+      let plannedPackMasterStart =
+        typeof job.payload?.overrideMasterStartSec === "number"
+          ? job.payload.overrideMasterStartSec
+          : undefined;
+      let plannedPackDuration =
+        typeof job.payload?.overrideDurationSec === "number"
+          ? job.payload.overrideDurationSec
+          : undefined;
+      let plannedPackLabel =
+        typeof job.payload?.packSectionLabel === "string"
+          ? job.payload.packSectionLabel
+          : undefined;
+      let plannedTakeOrder = Array.isArray(job.payload?.preferredTakeOrder)
+        ? (job.payload.preferredTakeOrder as number[]).filter((n) => typeof n === "number")
+        : undefined;
+
+      if (
+        packPlanIndex !== undefined &&
+        (plannedPackMasterStart === undefined || plannedPackDuration === undefined)
+      ) {
+        const packWindows = planContentPackWindows({
+          takes: syncedClips.map((c) => ({
+            detectedOffsetSec: c.detectedOffsetSec,
+            durationSec: c.durationSec,
+          })),
+          trackAnalysis,
+          requestedCount: packTotalCount ?? "auto",
+        });
+        const slot = packWindows[packPlanIndex % Math.max(1, packWindows.length)];
+        if (slot) {
+          plannedPackMasterStart = slot.masterStartSec;
+          plannedPackDuration = slot.durationSec;
+          plannedPackLabel = plannedPackLabel || slot.label;
+          if (!plannedTakeOrder || plannedTakeOrder.length === 0) {
+            plannedTakeOrder = slot.preferredTakeOrder;
+          }
+        }
+      }
 
       // 3. Token-Efficient Gemini AI Director (360p @ 2fps proxy + DSP JSON -> trim, FX & copy)
       const skipAiDirector = Boolean(job.payload?.skipAiDirector);
@@ -407,6 +467,9 @@ export function ensureDefaultJobHandlersRegistered(): void {
           variationSeed,
           previousTitle: post.title,
           takeCount: syncedClips.length,
+          packSectionHint: plannedPackLabel,
+          targetMasterStartSec: plannedPackMasterStart,
+          targetDurationSec: plannedPackDuration,
         });
       }
 
@@ -443,12 +506,12 @@ export function ensureDefaultJobHandlersRegistered(): void {
             "");
 
       const overrideMasterStartSec =
-        typeof job.payload?.overrideMasterStartSec === "number"
-          ? job.payload.overrideMasterStartSec
+        plannedPackMasterStart !== undefined
+          ? plannedPackMasterStart
           : aiDirectionResult?.direction.recommendedMasterStartSec;
       const overrideDurationSec =
-        typeof job.payload?.overrideDurationSec === "number"
-          ? job.payload.overrideDurationSec
+        plannedPackDuration !== undefined
+          ? plannedPackDuration
           : aiDirectionResult?.direction.recommendedDurationSec;
 
       const recipe = isMultiTake
@@ -466,7 +529,10 @@ export function ensureDefaultJobHandlersRegistered(): void {
             hookOverlayText,
             overrideMasterStartSec,
             overrideDurationSec,
-            preferredTakeOrder: aiDirectionResult?.direction.preferredTakeOrder,
+            preferredTakeOrder:
+              plannedTakeOrder && plannedTakeOrder.length > 0
+                ? plannedTakeOrder
+                : aiDirectionResult?.direction.preferredTakeOrder,
             variationSeed: variationSeed ?? 0,
           })
         : buildSingleTakeEditRecipe({

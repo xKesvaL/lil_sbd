@@ -114,6 +114,13 @@ export const approveReviewPostServerFn = createServerFn({ method: "POST" })
     return approveReviewPostImpl(data);
   });
 
+export const approveAllReviewPostsServerFn = createServerFn({ method: "POST" }).handler(
+  async () => {
+    const { approveAllReviewPostsImpl } = await import("./socials.server");
+    return approveAllReviewPostsImpl();
+  },
+);
+
 export const updateReviewPostServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -159,6 +166,8 @@ const rawClipInputSchema = z.object({
   width: z.number().int().nullable().optional(),
   height: z.number().int().nullable().optional(),
   fps: z.number().nullable().optional(),
+  detectedOffsetSec: z.number().min(0).nullable().optional(),
+  syncConfidence: z.number().min(0).max(1).nullable().optional(),
 });
 
 export const createAutoEditPostServerFn = createServerFn({ method: "POST" })
@@ -172,11 +181,34 @@ export const createAutoEditPostServerFn = createServerFn({ method: "POST" })
       burnHookOverlay: z.boolean().optional(),
       hookOverlayText: z.string().optional(),
       fullAutopilot: z.boolean().optional(),
+      overrideMasterStartSec: z.number().min(0).optional(),
+      overrideDurationSec: z.number().min(3).max(45).optional(),
     }),
   )
   .handler(async ({ data }) => {
     const { createAutoEditPostImpl } = await import("./socials.server");
     return createAutoEditPostImpl({
+      ...data,
+      platforms: data.platforms as PublishablePlatform[] | undefined,
+    });
+  });
+
+export const createContentPackServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      catalogItemId: z.string().min(1),
+      rawClips: z.array(rawClipInputSchema).min(1).max(6),
+      packCount: z.union([z.literal("auto"), z.number().int().min(2).max(8)]).default("auto"),
+      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
+      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
+      burnHookOverlay: z.boolean().optional(),
+      hookOverlayText: z.string().optional(),
+      fullAutopilot: z.boolean().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { createContentPackImpl } = await import("./socials.server");
+    return createContentPackImpl({
       ...data,
       platforms: data.platforms as PublishablePlatform[] | undefined,
     });

@@ -25,6 +25,11 @@ export const Route = createFileRoute("/api/socials/raw-upload")({
         try {
           const formData = await request.formData();
           const file = formData.get("video");
+          const clientDurationRaw = formData.get("durationSec");
+          const clientDurationSec =
+            typeof clientDurationRaw === "string" && Number.isFinite(Number(clientDurationRaw))
+              ? Number(clientDurationRaw)
+              : 0;
           if (!(file instanceof File)) {
             return new Response(JSON.stringify({ error: "Missing video file field" }), {
               status: 400,
@@ -70,12 +75,15 @@ export const Route = createFileRoute("/api/socials/raw-upload")({
             }
           }
 
+          const resolvedDurationSec =
+            probe.durationSec > 0 ? probe.durationSec : Math.max(0, clientDurationSec);
+
           return new Response(
             JSON.stringify({
               storageKey: stored.key,
               fileName: file.name,
               sizeBytes: stored.sizeBytes,
-              durationSec: probe.durationSec,
+              durationSec: resolvedDurationSec,
               width: probe.width ?? null,
               height: probe.height ?? null,
               fps: probe.fps ?? null,

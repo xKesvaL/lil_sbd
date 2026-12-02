@@ -1,5 +1,6 @@
 import { createFileRoute, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
 import { AutopilotQueueTab } from "#/containers/admin/socials/autopilot-queue-tab";
+import type { SettingsSection } from "#/containers/admin/socials/social-constants";
 
 const studioRouteApi = getRouteApi("/admin/socials");
 
@@ -24,11 +25,14 @@ function AdminSocialsQueuePage() {
       connections={data.connections}
       recentJobs={data.recentJobs}
       onRefresh={refreshStudioData}
-      onNavigateTab={(tab) => {
+      onNavigateTab={(tab, section?: SettingsSection) => {
         if (tab === "create") {
           void navigate({ to: "/admin/socials" });
         } else {
-          void navigate({ to: "/admin/socials/settings" });
+          void navigate({
+            to: "/admin/socials/settings",
+            search: section ? { section } : {},
+          });
         }
       }}
     />

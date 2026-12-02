@@ -246,7 +246,7 @@ export const PILLAR_META: Record<
     Icon: IconBolt,
   },
   course_funnel: {
-    label: "Free HDM Course Funnel",
+    label: "Studio Breakdown",
     badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     Icon: IconBooks,
   },
@@ -262,9 +262,33 @@ export const IDEA_CATEGORY_LABELS: Record<IdeaCategory, string> = {
   drop_reaction: "Fakeouts & Drop Switches",
   gym_hard_edit: "Gym / SBD Heavy Edits",
   producer_hot_take: "Producer Hot Takes",
-  course_teaser: "Free HDM Course Funnels",
+  course_teaser: "Studio Workflow Clips",
   release_story: "Direct Release Storytelling",
 };
+
+export type SettingsSection = "catalog" | "channels" | "cadence" | "system";
+
+export const JOB_TYPE_LABELS: Record<string, string> = {
+  render_video: "Video Render",
+  analyze_track: "Audio Analysis",
+  publish_post: "Auto-Publish",
+  media_cleanup: "Media Cleanup",
+};
+
+export function formatRelativeTime(dateLike?: Date | string | null): string {
+  if (!dateLike) return "";
+  const d = new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffSec = Math.round((Date.now() - d.getTime()) / 1000);
+  if (diffSec < 45) return "just now";
+  const diffMin = Math.round(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDays = Math.round(diffHr / 24);
+  if (diffDays < 7) return `${diffDays}d ago`;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
 
 export const PERFORMANCE_RATING_META: Record<
   PerformanceRating,

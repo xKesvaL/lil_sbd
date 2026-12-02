@@ -449,6 +449,213 @@ export interface SyncedTakeInput {
   syncConfidence?: number;
 }
 
+export interface ContentPackPlannedWindow {
+  index: number;
+  label: string;
+  masterStartSec: number;
+  durationSec: number;
+  variationSeed: number;
+  preferredTakeOrder: number[];
+}
+
+function buildRotatedTakeOrder(takeCount: number, rotation: number): number[] {
+  if (takeCount <= 1) return [0];
+  const order: number[] = [];
+  for (let i = 0; i < takeCount; i++) {
+    order.push((i + rotation) % takeCount);
+  }
+  return order;
+}
+
+/**
+ * Plans 2–8 distinct, high-impact video windows across a track's Drops, Kick Switches,
+ * and Highlights (works for both 1 full-song clip and 2–6 multi-angle takes).
+ * Windows may overlap musically while targeting different phases of each drop
+ * (buildup -> impact, mid-drop kick switch, late-drop climax) and rotating camera angles.
+ */
+export function planContentPackWindows(input: {
+  takes: Array<{ detectedOffsetSec: number; durationSec: number }>;
+  trackAnalysis: TrackAudioAnalysis;
+  requestedCount?: "auto" | number;
+}): ContentPackPlannedWindow[] {
+  const { takes, trackAnalysis, requestedCount = "auto" } = input;
+  const takeCount = Math.max(1, takes.length);
+
+  // Compute coverage bounds in master track coordinates
+  const ranges = takes.map((t) => ({
+    masterMin: Math.max(0, t.detectedOffsetSec),
+    masterMax: Math.min(
+      trackAnalysis.durationSec,
+      t.detectedOffsetSec + Math.max(4, t.durationSec),
+    ),
+  }));
+
+  const unionMin = Math.min(...ranges.map((r) => r.masterMin));
+  const unionMax = Math.max(...ranges.map((r) => r.masterMax));
+
+  let windowMin = unionMin;
+  let windowMax = unionMax;
+  if (ranges.length > 1) {
+    const sortedStarts = [...ranges].map((r) => r.masterMin).sort((a, b) => a - b);
+    const sortedEnds = [...ranges].map((r) => r.masterMax).sort((a, b) => a - b);
+    const overlapMin = sortedStarts[Math.min(1, sortedStarts.length - 1)] ?? unionMin;
+    const overlapMax = sortedEnds[Math.max(0, sortedEnds.length - 2)] ?? unionMax;
+    if (overlapMax - overlapMin >= 10) {
+      windowMin = overlapMin;
+      windowMax = overlapMax;
+    }
+  }
+
+  const availableSpan = Math.max(4, windowMax - windowMin);
+
+  interface CandidateWindow {
+    label: string;
+    masterStartSec: number;
+    durationSec: number;
+    score: number;
+  }
+
+  const candidates: CandidateWindow[] = [];
+  const clampWindow = (
+    rawStart: number,
+    rawDur: number,
+  ): { start: number; dur: number } => {
+    const dur = Math.min(availableSpan, Math.max(8, Math.min(20, rawDur)));
+    const start = Math.max(windowMin, Math.min(windowMax - dur, rawStart));
+    return { start: Number(start.toFixed(2)), dur: Number(dur.toFixed(2)) };
+  };
+
+  const structuralDrops = trackAnalysis.drops.filter(
+    (d) =>
+      (d.kind ?? "drop") === "drop" &&
+      d.dropImpactSec >= windowMin + 1 &&
+      d.dropImpactSec <= windowMax - 3,
+  );
+  const highlights = trackAnalysis.drops.filter(
+    (d) =>
+      (d.kind ?? "drop") !== "drop" &&
+      d.dropImpactSec >= windowMin + 1 &&
+      d.dropImpactSec <= windowMax - 3,
+  );
+
+  // Generate up to 3 distinct musical phases per structural Drop
+  structuralDrops.forEach((drop, dropIdx) => {
+    const dropLabel = drop.label.replace(/\s*\/\s*Kick Switch/i, "") || `Drop ${dropIdx + 1}`;
+    const dropLength = Math.max(8, drop.endSec - drop.dropImpactSec);
+
+    // Phase 1: Buildup -> Drop Impact (classic 16s arc)
+    const impactWin = clampWindow(drop.dropImpactSec - 3.5, 16);
+    candidates.push({
+      label: `${dropLabel} — Buildup & Impact`,
+      masterStartSec: impactWin.start,
+      durationSec: impactWin.dur,
+      score: 100 + drop.peakEnergy * 20 - dropIdx * 2,
+    });
+
+    // Phase 2: Mid-Drop / Kick Switch (shifted forward onto the evolving zaag section)
+    if (dropLength >= 10 || availableSpan >= 24) {
+      const innerHighlight = highlights.find(
+        (h) =>
+          h.dropImpactSec > drop.dropImpactSec + 3 &&
+          h.dropImpactSec < drop.endSec - 2,
+      );
+      const midAnchor = innerHighlight
+        ? innerHighlight.dropImpactSec - 2.5
+        : drop.dropImpactSec + Math.min(7, dropLength * 0.35);
+      const midWin = clampWindow(midAnchor, 14);
+      candidates.push({
+        label: innerHighlight
+          ? `${dropLabel} — Kick Switch`
+          : `${dropLabel} — Mid-Drop Pressure`,
+        masterStartSec: midWin.start,
+        durationSec: midWin.dur,
+        score: 90 + drop.peakEnergy * 15 - dropIdx * 2,
+      });
+    }
+
+    // Phase 3: Late-Drop Climax / Tight Punch Cut
+    if (dropLength >= 15 || availableSpan >= 32) {
+      const lateAnchor = Math.max(
+        drop.dropImpactSec + Math.min(13, dropLength * 0.62),
+        drop.endSec - 13,
+      );
+      const lateWin = clampWindow(lateAnchor, 13);
+      candidates.push({
+        label: `${dropLabel} — Drop Climax`,
+        masterStartSec: lateWin.start,
+        durationSec: lateWin.dur,
+        score: 82 + drop.peakEnergy * 12 - dropIdx * 2,
+      });
+    }
+  });
+
+  // Add standalone Highlights (kickrolls / switches outside existing starts)
+  highlights.forEach((hl, hlIdx) => {
+    const win = clampWindow(hl.dropImpactSec - 2.5, 14);
+    const tooClose = candidates.some((c) => Math.abs(c.masterStartSec - win.start) < 3.5);
+    if (!tooClose) {
+      candidates.push({
+        label: `Highlight ${hlIdx + 1} — Kick Switch`,
+        masterStartSec: win.start,
+        durationSec: win.dur,
+        score: 85 + hl.peakEnergy * 10,
+      });
+    }
+  });
+
+  // Deduplicate candidates whose start timestamps are nearly identical (< 2.5s apart)
+  const deduped: CandidateWindow[] = [];
+  for (const cand of candidates.sort((a, b) => b.score - a.score)) {
+    if (!deduped.some((d) => Math.abs(d.masterStartSec - cand.masterStartSec) < 2.5)) {
+      deduped.push(cand);
+    }
+  }
+
+  // Decide final target count
+  let targetCount: number;
+  if (requestedCount === "auto") {
+    if (deduped.length >= 2) {
+      targetCount = Math.max(2, Math.min(8, deduped.length));
+    } else {
+      targetCount = Math.max(2, Math.min(6, Math.round(availableSpan / 22) + 1));
+    }
+  } else {
+    targetCount = Math.max(2, Math.min(8, Math.round(requestedCount)));
+  }
+
+  // If we need more windows than detected markers provided, fill evenly across high-energy spans
+  if (deduped.length < targetCount) {
+    const needed = targetCount - deduped.length;
+    const usableSpan = Math.max(1, availableSpan - 12);
+    for (let i = 0; i < needed; i++) {
+      const frac = needed === 1 ? 0.5 : i / Math.max(1, needed - 1);
+      const baseStart = windowMin + frac * usableSpan;
+      const win = clampWindow(baseStart, i % 2 === 0 ? 15 : 13);
+      deduped.push({
+        label: `Cut ${deduped.length + 1} (${Math.round(win.start)}s)`,
+        masterStartSec: win.start,
+        durationSec: win.dur,
+        score: 60 - i,
+      });
+    }
+  }
+
+  // Pick top `targetCount` candidates, then sort chronologically for clean numbering
+  const selected = deduped
+    .sort((a, b) => b.score - a.score)
+    .slice(0, targetCount)
+    .sort((a, b) => a.masterStartSec - b.masterStartSec);
+
+  return selected.map((win, idx) => ({
+    index: idx,
+    label: win.label,
+    masterStartSec: win.masterStartSec,
+    durationSec: win.durationSec,
+    variationSeed: idx + 1,
+    preferredTakeOrder: buildRotatedTakeOrder(takeCount, idx),
+  }));
+}
+
 export interface MultiTakePlanInput {
   takes: SyncedTakeInput[];
   trackAnalysis: TrackAudioAnalysis;

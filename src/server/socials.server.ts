@@ -53,6 +53,7 @@ import {
   publishSocialPostToPlatforms,
   testSocialConnection,
 } from "./social-publisher.server";
+import { planContentPackWindows } from "./video-editor.server";
 
 export async function requireSessionImpl() {
   await ensureSchemaInitialized();
@@ -600,6 +601,8 @@ type RawClipInput = {
   width?: number | null;
   height?: number | null;
   fps?: number | null;
+  detectedOffsetSec?: number | null;
+  syncConfidence?: number | null;
 };
 
 export async function createAutoEditPostImpl(data: {
@@ -611,6 +614,8 @@ export async function createAutoEditPostImpl(data: {
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
   fullAutopilot?: boolean;
+  overrideMasterStartSec?: number;
+  overrideDurationSec?: number;
 }) {
   const session = await requireSessionImpl();
   const userId = session.user.id;
@@ -705,6 +710,14 @@ export async function createAutoEditPostImpl(data: {
       width: clip.width ?? null,
       height: clip.height ?? null,
       fps: clip.fps ?? null,
+      detectedOffsetSec:
+        typeof clip.detectedOffsetSec === "number" && Number.isFinite(clip.detectedOffsetSec)
+          ? clip.detectedOffsetSec
+          : null,
+      syncConfidence:
+        typeof clip.syncConfidence === "number" && Number.isFinite(clip.syncConfidence)
+          ? clip.syncConfidence
+          : null,
       orderIndex: i,
     });
   }
@@ -723,6 +736,13 @@ export async function createAutoEditPostImpl(data: {
       burnHookOverlay: data.burnHookOverlay ?? profile?.burnHookOverlay ?? false,
       hookOverlayText: data.hookOverlayText?.trim() || "",
       fullAutopilot: data.fullAutopilot ?? profile?.fullAutopilot ?? false,
+      ...(typeof data.overrideMasterStartSec === "number" &&
+      Number.isFinite(data.overrideMasterStartSec)
+        ? { overrideMasterStartSec: data.overrideMasterStartSec }
+        : {}),
+      ...(typeof data.overrideDurationSec === "number" && Number.isFinite(data.overrideDurationSec)
+        ? { overrideDurationSec: data.overrideDurationSec }
+        : {}),
     },
     maxAttempts: 2,
   });
@@ -734,6 +754,276 @@ export async function createAutoEditPostImpl(data: {
     jobId: job.id,
     scheduledFor: nextSlot.toISOString(),
   };
+}
+
+/**
+ * Mines 1–6 full-song or multi-angle takes into a batch of 2–8 distinct videos
+ * across different Drops, Kick Switches, and Highlights without duplicating raw files.
+ */
+export async function createContentPackImpl(data: {
+  catalogItemId: string;
+  rawClips: RawClipInput[];
+  packCount?: "auto" | number;
+  preset?: EditPreset;
+  platforms?: PublishablePlatform[];
+  burnHookOverlay?: boolean;
+  hookOverlayText?: string;
+  fullAutopilot?: boolean;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const clipsToAttach = data.rawClips.slice(0, 6);
+  if (clipsToAttach.length === 0) {
+    throw new Error("Provide at least one clip to generate a content pack.");
+  }
+
+  const [profileRows, existingPosts, trackRows] = await Promise.all([
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(
+          eq(artistCatalogItems.id, data.catalogItemId),
+          eq(artistCatalogItems.userId, userId),
+        ),
+      )
+      .limit(1),
+  ]);
+
+  const profile = profileRows[0];
+  const track = trackRows[0];
+  if (!track) {
+    throw new Error("Select a valid track with master audio to generate a content pack.");
+  }
+
+  const chosenPlatforms: PublishablePlatform[] =
+    data.platforms && data.platforms.length > 0
+      ? data.platforms
+      : (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
+          isPublishablePlatform,
+        );
+  const finalPlatforms: PublishablePlatform[] =
+    chosenPlatforms.length > 0
+      ? chosenPlatforms
+      : ["youtube_shorts", "instagram_reels", "tiktok"];
+
+  const isMultiTake = clipsToAttach.length > 1;
+  const preset: EditPreset = data.preset ?? profile?.defaultEditPreset ?? "punchy";
+  const allPreSynced = clipsToAttach.every(
+    (c) => typeof c.detectedOffsetSec === "number" && Number.isFinite(c.detectedOffsetSec),
+  );
+
+  // Plan exact windows now if analysis exists; for un-synced uploaded clips, render_video re-plans
+  // using true synced offsets after the shared acoustic sync pass runs once!
+  const analysis = track.audioAnalysis;
+  const plannedWindows = analysis
+    ? planContentPackWindows({
+        takes: clipsToAttach.map((c) => ({
+          detectedOffsetSec:
+            typeof c.detectedOffsetSec === "number" && Number.isFinite(c.detectedOffsetSec)
+              ? c.detectedOffsetSec
+              : 0,
+          durationSec: c.durationSec && c.durationSec > 0 ? c.durationSec : analysis.durationSec,
+        })),
+        trackAnalysis: analysis,
+        requestedCount: data.packCount ?? "auto",
+      })
+    : null;
+
+  const packCount =
+    plannedWindows?.length ??
+    (typeof data.packCount === "number" ? Math.max(2, Math.min(8, data.packCount)) : 4);
+
+  const accumulatedPosts = [...existingPosts];
+  const createdPostIds: string[] = [];
+  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). Full track everywhere — ${profile?.defaultBioLink || "https://lilsbd.com"}`;
+  const baseStamp = Date.now();
+
+  for (let i = 0; i < packCount; i++) {
+    const win = plannedWindows?.[i];
+    const nextSlot = findNextAvailableSlot({
+      profile,
+      existingPosts: accumulatedPosts,
+      catalogItemId: track.id,
+    });
+
+    const postId = `post-${userId}-${baseStamp}-p${i + 1}-${Math.random().toString(36).slice(2, 5)}`;
+    const sectionLabel = win?.label ?? `Cut ${i + 1}/${packCount}`;
+    const postTitle = `${track.title} — ${sectionLabel}`;
+
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      catalogItemId: track.id,
+      title: postTitle,
+      status: "editing",
+      reviewStatus: "processing",
+      editMode: isMultiTake ? "multi_take" : "single_take",
+      platforms: finalPlatforms,
+      pillar: "drop_showcase",
+      scheduledFor: nextSlot,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: data.hookOverlayText?.trim() || "",
+      onScreenHookFr: data.hookOverlayText?.trim() || "",
+      captionEn: defaultCaption,
+      captionFr: defaultCaption,
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      shotList: [],
+    });
+
+    // Reserve this slot in memory so the next post in the pack gets the following cadence slot
+    accumulatedPosts.push({
+      id: postId,
+      status: "editing",
+      scheduledFor: nextSlot,
+      catalogItemId: track.id,
+      reviewStatus: "processing",
+    } as (typeof existingPosts)[number]);
+
+    for (let cIdx = 0; cIdx < clipsToAttach.length; cIdx++) {
+      const clip = clipsToAttach[cIdx]!;
+      await db.insert(socialRawClips).values({
+        id: `raw-${userId}-${baseStamp}-p${i}-c${cIdx}-${Math.random().toString(36).slice(2, 6)}`,
+        userId,
+        postId,
+        storageKey: clip.storageKey,
+        fileName: clip.fileName,
+        sizeBytes: clip.sizeBytes,
+        durationSec: clip.durationSec ?? null,
+        width: clip.width ?? null,
+        height: clip.height ?? null,
+        fps: clip.fps ?? null,
+        detectedOffsetSec:
+          typeof clip.detectedOffsetSec === "number" && Number.isFinite(clip.detectedOffsetSec)
+            ? clip.detectedOffsetSec
+            : null,
+        syncConfidence:
+          typeof clip.syncConfidence === "number" && Number.isFinite(clip.syncConfidence)
+            ? clip.syncConfidence
+            : null,
+        orderIndex: cIdx,
+      });
+    }
+
+    await enqueueJob({
+      userId,
+      postId,
+      catalogItemId: track.id,
+      jobType: "render_video",
+      stageLabel: `Pack ${i + 1}/${packCount}: ${sectionLabel} (${preset})`,
+      payload: {
+        postId,
+        preset,
+        burnHookOverlay: data.burnHookOverlay ?? profile?.burnHookOverlay ?? false,
+        hookOverlayText: data.hookOverlayText?.trim() || "",
+        fullAutopilot: data.fullAutopilot ?? profile?.fullAutopilot ?? false,
+        packPlanIndex: i,
+        packTotalCount: packCount,
+        packSectionLabel: sectionLabel,
+        variationSeed: i + 1,
+        ...(win?.preferredTakeOrder ? { preferredTakeOrder: win.preferredTakeOrder } : {}),
+        ...(allPreSynced && win
+          ? {
+              overrideMasterStartSec: win.masterStartSec,
+              overrideDurationSec: win.durationSec,
+            }
+          : {}),
+      },
+      maxAttempts: 2,
+    });
+
+    createdPostIds.push(postId);
+  }
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    postIds: createdPostIds,
+    count: createdPostIds.length,
+  };
+}
+
+export async function approveAllReviewPostsImpl() {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const [profileRows, allPosts] = await Promise.all([
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(eq(socialPosts.userId, userId))
+      .orderBy(asc(socialPosts.createdAt)),
+  ]);
+
+  const profile = profileRows[0];
+  const readyToApprove = allPosts.filter(
+    (p) => p.status !== "posted" && p.reviewStatus === "needs_review" && Boolean(p.videoUrl),
+  );
+
+  if (readyToApprove.length === 0) {
+    return { approvedCount: 0 };
+  }
+
+  const workingPosts = [...allPosts];
+  let approvedCount = 0;
+
+  for (const post of readyToApprove) {
+    const chosenSlot =
+      post.scheduledFor && new Date(post.scheduledFor).getTime() > Date.now() + 5 * 60_000
+        ? new Date(post.scheduledFor)
+        : findNextAvailableSlot({
+            profile,
+            existingPosts: workingPosts,
+            catalogItemId: post.catalogItemId,
+            excludePostId: post.id,
+          });
+
+    const nextDeliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
+    for (const p of post.platforms ?? []) {
+      if (isPublishablePlatform(p)) {
+        const cur = nextDeliveries[p]?.status;
+        if (!cur || cur === "idle" || cur === "failed") {
+          nextDeliveries[p] = {
+            status: "scheduled",
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+    }
+
+    await db
+      .update(socialPosts)
+      .set({
+        reviewStatus: "approved",
+        status: "ready",
+        autoPublish: true,
+        scheduledFor: chosenSlot,
+        platformDeliveries: nextDeliveries,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(socialPosts.id, post.id), eq(socialPosts.userId, userId)));
+
+    const idx = workingPosts.findIndex((wp) => wp.id === post.id);
+    if (idx >= 0) {
+      workingPosts[idx] = {
+        ...workingPosts[idx]!,
+        reviewStatus: "approved",
+        status: "ready",
+        scheduledFor: chosenSlot,
+      };
+    }
+    approvedCount++;
+  }
+
+  return { approvedCount };
 }
 
 export async function rerenderPostImpl(data: {

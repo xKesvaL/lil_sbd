@@ -4,6 +4,7 @@ import {
   IconCalendarClock,
   IconCheck,
   IconCopy,
+  IconDatabase,
   IconDisc,
   IconEdit,
   IconKey,
@@ -15,12 +16,12 @@ import {
   IconPlugConnected,
   IconPlus,
   IconRefresh,
+  IconServer,
   IconTrash,
   IconUpload,
   IconWaveSine,
-  IconX,
 } from "@tabler/icons-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "#/components/ui/badge";
 import { Button } from "#/components/ui/button";
@@ -31,6 +32,15 @@ import {
   CardHeader,
   CardTitle,
 } from "#/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "#/components/ui/dialog";
+import { Switch } from "#/components/ui/switch";
 import type {
   ArtistCatalogItemRecord,
   ArtistProfileRecord,
@@ -63,9 +73,11 @@ import {
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
   type SafeSocialConnection,
+  type SettingsSection,
   type StorageStatsSummary,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
+import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
 
 interface SystemDiagnostics {
   ffmpegAvailable: boolean;
@@ -87,6 +99,8 @@ interface TracksSettingsTabProps {
   storageStats?: StorageStatsSummary;
   diagnostics?: SystemDiagnostics;
   recentJobs?: BackgroundJobRecord[];
+  activeSection?: SettingsSection;
+  onChangeSection?: (section: SettingsSection) => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -103,9 +117,9 @@ const PLATFORM_SETUP_GUIDES: Record<
   instagram_reels: {
     idLabel: "IG Business ID (or 'auto' to auto-detect)",
     idPlaceholder: "auto",
-    tokenLabel: "Meta Access Token (Graph API Explorer or Long-Lived)",
+    tokenLabel: "Meta Access Token",
     helperText:
-      "Works in Meta App Development Mode without App Review. Paste a token with instagram_basic, instagram_content_publish, pages_show_list & leave ID as 'auto'.",
+      "Works in Meta App Development Mode without App Review. Paste a token with instagram_basic, instagram_content_publish, pages_show_list and leave ID as 'auto'.",
     oauthEnvHint: "META_APP_ID & META_APP_SECRET",
   },
   tiktok: {
@@ -113,7 +127,7 @@ const PLATFORM_SETUP_GUIDES: Record<
     idPlaceholder: "auto",
     tokenLabel: "TikTok OAuth Access Token",
     helperText:
-      "Default mode is 'Inbox Draft Push' (video.upload scope) which delivers the rendered .mp4 straight to your TikTok app notifications (bypasses unaudited SELF_ONLY locks).",
+      "Default mode is Inbox Draft Push (video.upload scope), which delivers the rendered .mp4 straight to your TikTok app notifications.",
     oauthEnvHint: "TIKTOK_CLIENT_KEY & TIKTOK_CLIENT_SECRET",
   },
   youtube_shorts: {
@@ -121,7 +135,7 @@ const PLATFORM_SETUP_GUIDES: Record<
     idPlaceholder: "auto",
     tokenLabel: "Google OAuth Access Token",
     helperText:
-      "Uploads vertical videos with #Shorts via YouTube Data API v3. Use 1-click OAuth (GOOGLE_CLIENT_ID/SECRET) to store a refresh token that never expires.",
+      "Uploads vertical videos with #Shorts via YouTube Data API v3. Use 1-click OAuth to store a refresh token that renews automatically.",
     oauthEnvHint: "GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET",
   },
 };
@@ -172,15 +186,24 @@ export function TracksSettingsTab({
   storageStats,
   diagnostics,
   recentJobs = [],
+  activeSection = "catalog",
+  onChangeSection,
   onRefresh,
 }: TracksSettingsTabProps) {
-  // Autopilot Cadence & Audio/Edit Settings state
+  const idPrefix = useId();
+  const [localSection, setLocalSection] = useState<SettingsSection>(activeSection);
+  const currentSection = onChangeSection ? activeSection : localSection;
+  const setSection = (next: SettingsSection) => {
+    if (onChangeSection) onChangeSection(next);
+    else setLocalSection(next);
+  };
+
+  // Autopilot Cadence & Audio/Edit Settings state (string-backed numbers prevent backspace snap-back)
+  const initialCadenceDays = profile.cadenceDays?.length ? profile.cadenceDays : [1, 3, 5, 0];
   const [stageName, setStageName] = useState(profile.stageName);
   const [defaultBioLink, setDefaultBioLink] = useState(profile.defaultBioLink);
   const [timezone, setTimezone] = useState(profile.timezone || "Europe/Paris");
-  const [cadenceDays, setCadenceDays] = useState<number[]>(
-    profile.cadenceDays?.length ? profile.cadenceDays : [1, 3, 5, 0],
-  );
+  const [cadenceDays, setCadenceDays] = useState<number[]>(initialCadenceDays);
   const [cadenceTime, setCadenceTime] = useState(profile.cadenceTime || "18:00");
   const [avoidConsecutiveTrack, setAvoidConsecutiveTrack] = useState(
     profile.avoidConsecutiveTrack ?? true,
@@ -190,16 +213,33 @@ export function TracksSettingsTab({
     profile.defaultEditPreset || "punchy",
   );
   const [burnHookOverlay, setBurnHookOverlay] = useState(profile.burnHookOverlay ?? false);
-  const [audioHeadroomDb, setAudioHeadroomDb] = useState(profile.audioHeadroomDb ?? -1.5);
-  const [rawRetentionDays, setRawRetentionDays] = useState(profile.rawRetentionDays ?? 7);
+  const [audioHeadroomDb, setAudioHeadroomDb] = useState(String(profile.audioHeadroomDb ?? -1.5));
+  const [rawRetentionDays, setRawRetentionDays] = useState(String(profile.rawRetentionDays ?? 7));
   const [renderedRetentionDays, setRenderedRetentionDays] = useState(
-    profile.renderedRetentionDays ?? 90,
+    String(profile.renderedRetentionDays ?? 90),
   );
-  const [storageCapGb, setStorageCapGb] = useState(profile.storageCapGb ?? 8);
+  const [storageCapGb, setStorageCapGb] = useState(String(profile.storageCapGb ?? 8));
   const [geminiModel, setGeminiModel] = useState(profile.geminiModel ?? "");
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(profile.discordWebhookUrl ?? "");
   const [isTestingDiscord, setIsTestingDiscord] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
+
+  const isSettingsDirty =
+    stageName !== profile.stageName ||
+    defaultBioLink !== profile.defaultBioLink ||
+    timezone !== (profile.timezone || "Europe/Paris") ||
+    JSON.stringify([...cadenceDays].sort()) !== JSON.stringify([...initialCadenceDays].sort()) ||
+    cadenceTime !== (profile.cadenceTime || "18:00") ||
+    avoidConsecutiveTrack !== (profile.avoidConsecutiveTrack ?? true) ||
+    fullAutopilot !== (profile.fullAutopilot ?? false) ||
+    defaultEditPreset !== (profile.defaultEditPreset || "punchy") ||
+    burnHookOverlay !== (profile.burnHookOverlay ?? false) ||
+    audioHeadroomDb !== String(profile.audioHeadroomDb ?? -1.5) ||
+    rawRetentionDays !== String(profile.rawRetentionDays ?? 7) ||
+    renderedRetentionDays !== String(profile.renderedRetentionDays ?? 90) ||
+    storageCapGb !== String(profile.storageCapGb ?? 8) ||
+    geminiModel !== (profile.geminiModel ?? "") ||
+    discordWebhookUrl !== (profile.discordWebhookUrl ?? "");
 
   // Connected Social Accounts state
   const [configuringPlatform, setConfiguringPlatform] = useState<PublishablePlatform | null>(
@@ -207,6 +247,10 @@ export function TracksSettingsTab({
   );
   const [testingPlatform, setTestingPlatform] = useState<PublishablePlatform | null>(null);
   const [isSavingConnection, setIsSavingConnection] = useState(false);
+  const [disconnectingPlatform, setDisconnectingPlatform] = useState<PublishablePlatform | null>(
+    null,
+  );
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [connAccountName, setConnAccountName] = useState("");
   const [connExternalId, setConnExternalId] = useState("");
   const [connAccessToken, setConnAccessToken] = useState("");
@@ -218,21 +262,22 @@ export function TracksSettingsTab({
 
   // Track Catalog state
   const [isSyncing, setIsSyncing] = useState(false);
-  const [showAddTrack, setShowAddTrack] = useState(false);
+  const [trackDialogOpen, setTrackDialogOpen] = useState(false);
   const [editingItemId, setEditingItemId] = useState<string | undefined>(undefined);
   const [itemType, setItemType] = useState<CatalogItemType>("track");
   const [itemTitle, setItemTitle] = useState("");
   const [itemAlbum, setItemAlbum] = useState("");
-  const [itemReleaseDate, setItemReleaseDate] = useState(
-    new Date().toISOString().slice(0, 10),
-  );
-  const [itemBpm, setItemBpm] = useState(200);
+  const [itemReleaseDate, setItemReleaseDate] = useState(new Date().toISOString().slice(0, 10));
+  const [itemBpm, setItemBpm] = useState("200");
   const [itemSpotify, setItemSpotify] = useState("");
   const [itemSoundcloud, setItemSoundcloud] = useState("");
   const [itemArtwork, setItemArtwork] = useState("");
   const [itemMasterAudioPath, setItemMasterAudioPath] = useState("");
   const [itemAudioPreviewUrl, setItemAudioPreviewUrl] = useState("");
   const [isUploadingMaster, setIsUploadingMaster] = useState(false);
+  const [isSavingTrack, setIsSavingTrack] = useState(false);
+  const [trackToDelete, setTrackToDelete] = useState<ArtistCatalogItemRecord | null>(null);
+  const [isDeletingTrack, setIsDeletingTrack] = useState(false);
   const [analyzingTrackId, setAnalyzingTrackId] = useState<string | null>(null);
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
   const masterInputRef = useRef<HTMLInputElement | null>(null);
@@ -250,15 +295,21 @@ export function TracksSettingsTab({
   const [newMarkerKind, setNewMarkerKind] = useState<TrackSectionKind>("highlight");
   const [newMarkerTimeInput, setNewMarkerTimeInput] = useState("");
   const [editingBpmTrackId, setEditingBpmTrackId] = useState<string | null>(null);
-  const [editingBpmValue, setEditingBpmValue] = useState<number>(200);
+  const [editingBpmValue, setEditingBpmValue] = useState<string>("200");
   const [savingMetaTrackId, setSavingMetaTrackId] = useState<string | null>(null);
 
+  // Hashtag Presets state
+  const [showAddPreset, setShowAddPreset] = useState(false);
+  const [presetName, setPresetName] = useState("");
+  const [presetTagsInput, setPresetTagsInput] = useState("");
+  const [presetToDelete, setPresetToDelete] = useState<HashtagPresetRecord | null>(null);
+  const [isDeletingPreset, setIsDeletingPreset] = useState(false);
+  const [isRunningCleanup, setIsRunningCleanup] = useState(false);
+
   const activeAnalyzeJobs = recentJobs.filter(
-    (j) =>
-      j.jobType === "analyze_track" && (j.status === "queued" || j.status === "running"),
+    (j) => j.jobType === "analyze_track" && (j.status === "queued" || j.status === "running"),
   );
 
-  // Auto-refresh catalog every 2s while background Audio Brain v2 jobs are draining
   useEffect(() => {
     if (activeAnalyzeJobs.length === 0) return;
     const timer = setInterval(() => {
@@ -348,7 +399,10 @@ export function TracksSettingsTab({
   const handleToggleBpmLock = async (item: ArtistCatalogItemRecord, overrideBpm?: number) => {
     const currentlyLocked = Boolean(item.audioAnalysis?.bpmLocked);
     const nextLocked = overrideBpm !== undefined ? true : !currentlyLocked;
-    const nextBpm = overrideBpm ?? Math.round(item.audioAnalysis?.bpm ?? item.bpm ?? 200);
+    const nextBpm = Math.max(
+      60,
+      Math.min(350, Math.round(overrideBpm ?? item.audioAnalysis?.bpm ?? item.bpm ?? 200)),
+    );
     setSavingMetaTrackId(item.id);
     try {
       await updateTrackAudioMetadataServerFn({
@@ -376,6 +430,7 @@ export function TracksSettingsTab({
     item: ArtistCatalogItemRecord,
     markerId: string | undefined,
     markerIdx: number,
+    label: string,
   ) => {
     setSavingMetaTrackId(item.id);
     try {
@@ -386,6 +441,7 @@ export function TracksSettingsTab({
         },
       });
       await onRefresh();
+      toast.success(`Removed ${label} marker`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not remove marker");
     } finally {
@@ -421,12 +477,6 @@ export function TracksSettingsTab({
     }
   };
 
-  // Hashtag Presets state
-  const [showAddPreset, setShowAddPreset] = useState(false);
-  const [presetName, setPresetName] = useState("");
-  const [presetTagsInput, setPresetTagsInput] = useState("");
-  const [isRunningCleanup, setIsRunningCleanup] = useState(false);
-
   const handleRunCleanupNow = async () => {
     setIsRunningCleanup(true);
     try {
@@ -436,7 +486,7 @@ export function TracksSettingsTab({
       const totalDeleted = s.scratchFilesDeleted + s.rawClipsDeleted + s.renderedVideosDeleted;
       toast.success(
         totalDeleted > 0
-          ? `Cleaned ${totalDeleted} file(s) — freed ${formatMb(s.bytesFreed)}!`
+          ? `Cleaned ${totalDeleted} file(s) — freed ${formatMb(s.bytesFreed)}.`
           : "Storage is already clean — nothing expired yet.",
       );
     } catch (err) {
@@ -459,6 +509,11 @@ export function TracksSettingsTab({
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setIsSavingSettings(true);
+    const parsedHeadroom = Number(audioHeadroomDb);
+    const parsedRawDays = Math.max(1, Math.min(90, Number(rawRetentionDays) || 7));
+    const parsedRenderedDays = Math.max(7, Math.min(3650, Number(renderedRetentionDays) || 90));
+    const parsedCapGb = Math.max(1, Math.min(500, Number(storageCapGb) || 8));
+
     try {
       await updateArtistProfileServerFn({
         data: {
@@ -475,16 +530,16 @@ export function TracksSettingsTab({
           fullAutopilot,
           defaultEditPreset,
           burnHookOverlay,
-          audioHeadroomDb: Number(audioHeadroomDb),
-          rawRetentionDays: Number(rawRetentionDays) || 7,
-          renderedRetentionDays: Number(renderedRetentionDays) || 90,
-          storageCapGb: Number(storageCapGb) || 8,
+          audioHeadroomDb: Number.isFinite(parsedHeadroom) ? parsedHeadroom : -1.5,
+          rawRetentionDays: parsedRawDays,
+          renderedRetentionDays: parsedRenderedDays,
+          storageCapGb: parsedCapGb,
           geminiModel: geminiModel.trim(),
           discordWebhookUrl: discordWebhookUrl.trim(),
         },
       });
       await onRefresh();
-      toast.success("Saved Autopilot cadence & studio defaults!");
+      toast.success("Saved Autopilot cadence & studio defaults.");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not save settings");
     } finally {
@@ -546,8 +601,7 @@ export function TracksSettingsTab({
           accountName: connAccountName.trim() || configuringPlatform,
           externalAccountId: connExternalId.trim() || "auto",
           accessToken: tokenToUse,
-          refreshToken:
-            connRefreshToken.trim() || (existing ? "__KEEP_EXISTING__" : undefined),
+          refreshToken: connRefreshToken.trim() || (existing ? "__KEEP_EXISTING__" : undefined),
           metadata: {
             tiktokPostMode: connTiktokMode,
             youtubePrivacy: connYoutubePrivacy,
@@ -555,7 +609,7 @@ export function TracksSettingsTab({
         },
       });
       await onRefresh();
-      toast.success(`Saved ${PLATFORM_META[configuringPlatform].label} connection!`);
+      toast.success(`Saved ${PLATFORM_META[configuringPlatform].label} connection.`);
       setConfiguringPlatform(null);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not save connection");
@@ -578,29 +632,34 @@ export function TracksSettingsTab({
     }
   };
 
-  const handleDisconnect = async (platform: PublishablePlatform) => {
+  const confirmDisconnect = async () => {
+    if (!disconnectingPlatform) return;
+    setIsDisconnecting(true);
     try {
-      await disconnectSocialAccountServerFn({ data: { platform } });
+      await disconnectSocialAccountServerFn({ data: { platform: disconnectingPlatform } });
       await onRefresh();
-      toast.success(`Disconnected ${PLATFORM_META[platform].label}`);
+      toast.success(`Disconnected ${PLATFORM_META[disconnectingPlatform].label}`);
+      setDisconnectingPlatform(null);
     } catch {
       toast.error("Could not disconnect account");
+    } finally {
+      setIsDisconnecting(false);
     }
   };
 
-  const resetTrackForm = () => {
+  const openAddTrackDialog = () => {
     setEditingItemId(undefined);
     setItemType("track");
     setItemTitle("");
     setItemAlbum("");
     setItemReleaseDate(new Date().toISOString().slice(0, 10));
-    setItemBpm(200);
+    setItemBpm("200");
     setItemSpotify("");
     setItemSoundcloud("");
     setItemArtwork("");
     setItemMasterAudioPath("");
     setItemAudioPreviewUrl("");
-    setShowAddTrack(false);
+    setTrackDialogOpen(true);
   };
 
   const handleEditItem = (item: ArtistCatalogItemRecord) => {
@@ -609,13 +668,13 @@ export function TracksSettingsTab({
     setItemTitle(item.title);
     setItemAlbum(item.albumOrChapter ?? "");
     setItemReleaseDate(new Date(item.releaseDate).toISOString().slice(0, 10));
-    setItemBpm(item.bpm ?? 200);
+    setItemBpm(String(item.bpm ?? 200));
     setItemSpotify(item.streamingLinks?.spotify ?? "");
     setItemSoundcloud(item.streamingLinks?.soundcloud ?? "");
     setItemArtwork(item.artworkUrl ?? "");
     setItemMasterAudioPath(item.masterAudioPath ?? "");
     setItemAudioPreviewUrl(item.audioPreviewUrl ?? "");
-    setShowAddTrack(true);
+    setTrackDialogOpen(true);
   };
 
   const handleMasterAudioUpload = async (file: File) => {
@@ -660,7 +719,9 @@ export function TracksSettingsTab({
           ? `${res.analysis.bpmRange[0]}–${res.analysis.bpmRange[1]} BPM`
           : `${res.analysis.bpm} BPM`;
         const dropsCount = res.analysis.drops.filter((d) => (d.kind ?? "drop") === "drop").length;
-        const highlightCount = res.analysis.drops.filter((d) => (d.kind ?? "drop") !== "drop").length;
+        const highlightCount = res.analysis.drops.filter(
+          (d) => (d.kind ?? "drop") !== "drop",
+        ).length;
         toast.success(
           `Analyzed "${title}": ${bpmText} • ${dropsCount} drop(s), ${highlightCount} highlight(s)`,
         );
@@ -690,7 +751,7 @@ export function TracksSettingsTab({
       toast.success(
         res.queuedCount > 0
           ? `Queued Audio Brain v2 analysis for ${res.queuedCount} track(s)`
-          : "All tracks with audio are already on Audio Brain v2!",
+          : "All tracks with audio are already up to date.",
       );
     } catch {
       toast.error("Failed to queue track analysis");
@@ -706,7 +767,7 @@ export function TracksSettingsTab({
       await onRefresh();
       toast.success(
         res.syncedCount > 0
-          ? `Imported ${res.syncedCount} release(s) from lilsbd.com!`
+          ? `Imported ${res.syncedCount} release(s) from lilsbd.com.`
           : "All site tracks are already in your catalog.",
       );
     } catch {
@@ -719,6 +780,7 @@ export function TracksSettingsTab({
   const handleSaveCatalogItem = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!itemTitle.trim()) return;
+    setIsSavingTrack(true);
     try {
       await upsertCatalogItemServerFn({
         data: {
@@ -727,7 +789,7 @@ export function TracksSettingsTab({
           title: itemTitle.trim(),
           albumOrChapter: itemAlbum.trim() || undefined,
           releaseDate: itemReleaseDate,
-          bpm: Number(itemBpm) || 200,
+          bpm: Math.max(60, Math.min(350, Number(itemBpm) || 200)),
           keySignature: "F Minor",
           genreTag: profile.genre,
           artworkUrl: itemArtwork.trim() || undefined,
@@ -741,21 +803,28 @@ export function TracksSettingsTab({
       });
       await onRefresh();
       toast.success(
-        editingItemId ? `Updated "${itemTitle.trim()}"` : `Added "${itemTitle.trim()}"!`,
+        editingItemId ? `Updated "${itemTitle.trim()}"` : `Added "${itemTitle.trim()}"`,
       );
-      resetTrackForm();
+      setTrackDialogOpen(false);
     } catch {
       toast.error("Could not save track");
+    } finally {
+      setIsSavingTrack(false);
     }
   };
 
-  const handleDeleteItem = async (id: string) => {
+  const confirmDeleteTrack = async () => {
+    if (!trackToDelete) return;
+    setIsDeletingTrack(true);
     try {
-      await deleteCatalogItemServerFn({ data: { id } });
+      await deleteCatalogItemServerFn({ data: { id: trackToDelete.id } });
       await onRefresh();
-      toast.success("Removed track from catalog");
+      toast.success(`Removed "${trackToDelete.title}" from catalog`);
+      setTrackToDelete(null);
     } catch {
-      toast.error("Could not remove item");
+      toast.error("Could not remove track");
+    } finally {
+      setIsDeletingTrack(false);
     }
   };
 
@@ -784,710 +853,1559 @@ export function TracksSettingsTab({
     }
   };
 
-  const handleDeletePreset = async (id: string) => {
+  const confirmDeletePreset = async () => {
+    if (!presetToDelete) return;
+    setIsDeletingPreset(true);
     try {
-      await deleteHashtagPresetServerFn({ data: { id } });
+      await deleteHashtagPresetServerFn({ data: { id: presetToDelete.id } });
       await onRefresh();
-      toast.success("Deleted hashtag pack");
+      toast.success(`Deleted hashtag pack "${presetToDelete.name}"`);
+      setPresetToDelete(null);
     } catch {
       toast.error("Could not delete hashtag pack");
+    } finally {
+      setIsDeletingPreset(false);
     }
   };
 
+  const expiringCount = connections.filter(
+    (c) => c.tokenHealth === "expired" || c.tokenHealth === "expiring_soon",
+  ).length;
+  const systemNeedsAction = Boolean(
+    diagnostics && (!diagnostics.ffmpegAvailable || !diagnostics.publicHttpsReady),
+  );
+
+  const sectionTabs: Array<{
+    id: SettingsSection;
+    label: string;
+    Icon: typeof IconDisc;
+    meta?: string;
+    warning?: boolean;
+  }> = [
+    {
+      id: "catalog",
+      label: "Tracks & Audio",
+      Icon: IconDisc,
+      meta: String(catalog.length),
+    },
+    {
+      id: "channels",
+      label: "Social Channels",
+      Icon: IconPlugConnected,
+      meta: expiringCount > 0 ? `${expiringCount}!` : `${connections.length}/3`,
+      warning: expiringCount > 0,
+    },
+    {
+      id: "cadence",
+      label: "Cadence & Defaults",
+      Icon: IconCalendarClock,
+      meta: `${cadenceDays.length}x/wk`,
+    },
+    {
+      id: "system",
+      label: "System & Storage",
+      Icon: IconServer,
+      meta: systemNeedsAction ? "!" : undefined,
+      warning: systemNeedsAction,
+    },
+  ];
+
+  const capGbNum = Math.max(1, Number(storageCapGb) || 8);
+
   return (
-    <div className="space-y-6">
-      {/* ====================================================================
-          1. AUTOPILOT CADENCE & AUDIO/EDIT DEFAULTS
-          ==================================================================== */}
-      <Card className="border border-primary/40 bg-card/50 backdrop-blur-md">
-        <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
-            <IconCalendarClock className="size-5 text-primary" />
-            Autopilot Cadence & Audio / Edit Defaults
-          </CardTitle>
-          <CardDescription className="text-xs">
-            Configure your weekly schedule once — every dropped clip auto-fills the next open slot
-            without manual calendar planning.
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <form onSubmit={handleSaveSettings} className="space-y-4">
-            {/* Posting Days + Time + Timezone */}
-            <div className="grid gap-4 lg:grid-cols-[1.4fr_1fr]">
-              <div className="space-y-1.5">
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Autopilot Posting Days ({cadenceDays.length}x / week)
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {WEEKDAY_OPTIONS.map((w) => {
-                    const active = cadenceDays.includes(w.day);
-                    return (
-                      <button
-                        key={w.day}
-                        type="button"
-                        onClick={() => toggleCadenceDay(w.day)}
-                        className={cn(
-                          "border px-3 py-1.5 text-xs font-bold transition-colors",
-                          active
-                            ? "border-primary bg-primary text-primary-foreground"
-                            : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {w.short}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    Post Time
-                  </label>
-                  <input
-                    type="time"
-                    value={cadenceTime}
-                    onChange={(e) => setCadenceTime(e.target.value)}
-                    className="mt-1 w-full border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    Timezone
-                  </label>
-                  <select
-                    value={timezone}
-                    onChange={(e) => setTimezone(e.target.value)}
-                    className="mt-1 w-full border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-                  >
-                    {COMMON_TIMEZONES.map((tz) => (
-                      <option key={tz} value={tz}>
-                        {tz}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            {/* Audio / Edit / Retention Grid */}
-            <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Master Headroom Trim (dB)
-                </label>
-                <input
-                  type="number"
-                  step="0.5"
-                  min={-6}
-                  max={0}
-                  value={audioHeadroomDb}
-                  onChange={(e) => setAudioHeadroomDb(Number(e.target.value))}
-                  className="mt-1 w-full border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-                />
-                <p className="mt-0.5 text-[0.65rem] text-muted-foreground">
-                  Full uptempo loudness preserved (no -14 LUFS flattening)
-                </p>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Default Dynamic Edit Preset
-                </label>
-                <select
-                  value={defaultEditPreset}
-                  onChange={(e) => setDefaultEditPreset(e.target.value as EditPreset)}
-                  className="mt-1 w-full border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
+    <div className="space-y-5">
+      {/* Section Sub-Navigation Bar */}
+      <div
+        role="tablist"
+        aria-label="Settings sections"
+        className="grid grid-cols-2 gap-1.5 border border-border/75 bg-card/55 p-1.5 backdrop-blur-md sm:grid-cols-4"
+      >
+        {sectionTabs.map((tab) => {
+          const active = currentSection === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setSection(tab.id)}
+              className={cn(
+                "flex cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-semibold transition-colors",
+                active
+                  ? "bg-primary text-primary-foreground"
+                  : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+              )}
+            >
+              <span className="inline-flex min-w-0 items-center gap-2">
+                <tab.Icon className="size-4 shrink-0" />
+                <span className="truncate">{tab.label}</span>
+              </span>
+              {tab.meta ? (
+                <span
+                  className={cn(
+                    "shrink-0 px-1.5 py-0.5 text-[0.64rem] font-bold tabular-nums",
+                    tab.warning
+                      ? "bg-amber-500/25 text-amber-200"
+                      : active
+                        ? "bg-black/25 text-primary-foreground"
+                        : "bg-background/80 text-muted-foreground",
+                  )}
                 >
-                  <option value="subtle">Subtle (light punch-zoom)</option>
-                  <option value="punchy">Punchy (recommended)</option>
-                  <option value="hard">Hard (aggressive zaag shakes)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Gemini Model Override (optional)
-                </label>
-                <input
-                  type="text"
-                  value={geminiModel}
-                  onChange={(e) => setGeminiModel(e.target.value)}
-                  placeholder="Uses GEMINI_MODEL env"
-                  className="mt-1 w-full border border-border/70 bg-background/80 px-2.5 py-1.5 font-mono text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Retention (Raw / Rendered / Cap)
-                </label>
-                <div className="mt-1 grid grid-cols-3 gap-1.5">
-                  <input
-                    type="number"
-                    min={1}
-                    max={90}
-                    value={rawRetentionDays}
-                    onChange={(e) => setRawRetentionDays(Number(e.target.value) || 7)}
-                    title="Raw takes retention (days post-publish)"
-                    className="w-full border border-border/70 bg-background/80 px-2 py-1.5 text-xs"
-                  />
-                  <input
-                    type="number"
-                    min={7}
-                    max={3650}
-                    value={renderedRetentionDays}
-                    onChange={(e) => setRenderedRetentionDays(Number(e.target.value) || 90)}
-                    title="Rendered Reels retention (days)"
-                    className="w-full border border-border/70 bg-background/80 px-2 py-1.5 text-xs"
-                  />
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    value={storageCapGb}
-                    onChange={(e) => setStorageCapGb(Number(e.target.value) || 8)}
-                    title="Storage cap (GB)"
-                    className="w-full border border-border/70 bg-background/80 px-2 py-1.5 text-xs"
-                  />
-                </div>
-                <p className="mt-0.5 text-[0.65rem] text-muted-foreground">
-                  {rawRetentionDays}d raw • {renderedRetentionDays}d final • {storageCapGb} GB cap
-                </p>
-              </div>
-            </div>
-
-            {/* Discord Webhook Alerts */}
-            <div className="space-y-1.5 border-t border-border/50 pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
-                  <IconBrandDiscord className="size-3.5 text-indigo-400" />
-                  Discord Webhook Alerts (optional)
-                </label>
-                <span className="text-[0.65rem] text-muted-foreground">
-                  Pings on held-for-review clips, publish failures, TikTok inbox-ready drafts &amp;
-                  expiring tokens
+                  {tab.meta}
                 </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* ====================================================================
+          SECTION 1: TRACK & UNRELEASED DEMO CATALOG (AUDIO BRAIN)
+          ==================================================================== */}
+      {currentSection === "catalog" ? (
+        <Card className="border border-border/75 bg-card/50">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
+                  <IconDisc className="size-5 text-violet-300" />
+                  <span>Track &amp; Demo Catalog ({catalog.length})</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  Released tracks and unreleased WAV/MP3 demos with cached BPM, beat grids, and
+                  auditionable drop markers.
+                </CardDescription>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <input
-                  type="url"
-                  value={discordWebhookUrl}
-                  onChange={(e) => setDiscordWebhookUrl(e.target.value)}
-                  placeholder="https://discord.com/api/webhooks/..."
-                  className="min-w-60 flex-1 border border-border/70 bg-background/80 px-2.5 py-1.5 font-mono text-xs"
-                />
                 <Button
-                  type="button"
                   size="xs"
-                  variant="outline"
-                  disabled={isTestingDiscord || !discordWebhookUrl.trim()}
-                  onClick={() => void handleTestDiscordWebhook()}
+                  variant={tracksNeedingV2 > 0 ? "default" : "outline"}
+                  disabled={isAnalyzingAll || catalog.length === 0 || activeAnalyzeJobs.length > 0}
+                  onClick={() => void handleAnalyzeAllTracks(tracksNeedingV2 === 0)}
+                  title={
+                    tracksNeedingV2 > 0
+                      ? "Upgrade tracks to Audio Brain v2 (precise BPM, multi-BPM, drops & kick switches)"
+                      : "Re-analyze every track in catalog with Audio Brain v2"
+                  }
                 >
-                  {isTestingDiscord ? (
+                  {activeAnalyzeJobs.length > 0 ? (
                     <IconLoader2 className="size-3.5 animate-spin" />
                   ) : (
-                    <IconBrandDiscord className="size-3.5 text-indigo-400" />
+                    <IconWaveSine className={cn("size-3.5", isAnalyzingAll && "animate-pulse")} />
                   )}
-                  <span>{isTestingDiscord ? "Sending..." : "Send Test Alert"}</span>
-                </Button>
-              </div>
-            </div>
-
-            {/* Artist Profile & Toggles Row */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/50 pt-3">
-              <div className="flex flex-wrap items-center gap-4 text-xs">
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={avoidConsecutiveTrack}
-                    onChange={(e) => setAvoidConsecutiveTrack(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Avoid back-to-back posts of the same track</span>
-                </label>
-
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={fullAutopilot}
-                    onChange={(e) => setFullAutopilot(e.target.checked)}
-                    className="accent-primary"
-                  />
                   <span>
-                    Full Autopilot by default (auto-approve &amp; schedule if sync ≥ 35% &amp;
-                    Gemini succeeds)
+                    {activeAnalyzeJobs.length > 0
+                      ? `Analyzing (${activeAnalyzeJobs.length} left)...`
+                      : isAnalyzingAll
+                        ? "Queuing..."
+                        : tracksNeedingV2 > 0
+                          ? `Analyze Pending (${tracksNeedingV2})`
+                          : "Re-Analyze All"}
                   </span>
-                </label>
-
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={burnHookOverlay}
-                    onChange={(e) => setBurnHookOverlay(e.target.checked)}
-                    className="accent-primary"
-                  />
-                  <span>Burn on-screen hook text by default</span>
-                </label>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={stageName}
-                  onChange={(e) => setStageName(e.target.value)}
-                  placeholder="Stage Name"
-                  className="w-28 border border-border/70 bg-background/80 px-2 py-1 text-xs"
-                />
-                <input
-                  type="text"
-                  value={defaultBioLink}
-                  onChange={(e) => setDefaultBioLink(e.target.value)}
-                  placeholder="https://lilsbd.com"
-                  className="w-40 border border-border/70 bg-background/80 px-2 py-1 text-xs"
-                />
-                <Button type="submit" size="sm" disabled={isSavingSettings}>
-                  <IconCheck className="size-4" />
-                  <span>{isSavingSettings ? "Saving..." : "Save Defaults"}</span>
+                </Button>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={isSyncing}
+                  onClick={handleSyncCatalog}
+                >
+                  <IconRefresh className={cn("size-3.5", isSyncing && "animate-spin")} />
+                  <span>{isSyncing ? "Syncing..." : "Sync Site Releases"}</span>
+                </Button>
+                <Button size="xs" onClick={openAddTrackDialog}>
+                  <IconPlus className="size-3.5" />
+                  <span>Add Track / Demo</span>
                 </Button>
               </div>
             </div>
-          </form>
-        </CardContent>
-      </Card>
+          </CardHeader>
+
+          <CardContent className="space-y-4">
+            {auditioning ? (
+              <div className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2 border border-violet-400/60 bg-background/95 px-3.5 py-2.5 text-xs shadow-lg backdrop-blur-md">
+                <div className="flex min-w-0 items-center gap-2">
+                  <IconPlayerPlay className="size-4 shrink-0 animate-pulse text-violet-300" />
+                  <span className="truncate font-bold text-foreground">
+                    {auditioning.trackTitle}
+                  </span>
+                  <span className="truncate text-muted-foreground">
+                    {auditioning.label} @ {formatSec(auditioning.targetSec)} (2s pre-roll)
+                  </span>
+                </div>
+                <Button size="xs" variant="outline" onClick={stopAudition}>
+                  <IconPlayerStop className="size-3.5" />
+                  <span>Stop</span>
+                </Button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span>
+                  Click any marker pill or waveform bar to audition 2 seconds before the hit.
+                </span>
+                <div className="flex flex-wrap items-center gap-3 text-[0.7rem]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block size-2 bg-primary" /> Drop
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="inline-block size-2 bg-fuchsia-400" /> Highlight
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {catalog.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-border/70 bg-background/40 py-10 text-center">
+                <p className="text-sm font-semibold text-foreground">No tracks in catalog yet</p>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  Import your released tracks from lilsbd.com or upload an unreleased WAV/MP3 demo
+                  to unlock acoustic Auto-Edit.
+                </p>
+                <div className="flex items-center gap-2">
+                  <Button size="xs" variant="outline" onClick={handleSyncCatalog}>
+                    Sync Site Releases
+                  </Button>
+                  <Button size="xs" onClick={openAddTrackDialog}>
+                    Add Track / Demo
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid gap-3 xl:grid-cols-2">
+                {catalog.map((item) => {
+                  const analysis = item.audioAnalysis;
+                  const isAnalyzing = analyzingTrackId === item.id;
+                  const isSavingMeta = savingMetaTrackId === item.id;
+                  const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
+                  const isMultiBpm = Boolean(analysis?.bpmRange);
+                  const bpmDisplay = analysis?.bpmRange
+                    ? `${analysis.bpmRange[0]}–${analysis.bpmRange[1]} BPM`
+                    : `${analysis ? analysis.bpm : (item.bpm ?? 200)} BPM`;
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={cn(
+                        "flex flex-col justify-between gap-3 border bg-background/65 p-3.5 transition-colors",
+                        auditioning?.trackId === item.id
+                          ? "border-violet-400/75 bg-primary/10"
+                          : "border-border/65",
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-2.5">
+                        <div className="flex min-w-0 items-center gap-3">
+                          {item.artworkUrl ? (
+                            <img
+                              src={item.artworkUrl}
+                              alt={item.title}
+                              className="size-11 shrink-0 border border-white/10 object-cover"
+                            />
+                          ) : (
+                            <div className="flex size-11 shrink-0 items-center justify-center border border-border/70 bg-card/80 text-muted-foreground">
+                              <IconDisc className="size-5" />
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <p className="truncate text-sm font-bold text-foreground">
+                                {item.title}
+                              </p>
+                              {analysis && (analysis.version ?? 1) < 2 ? (
+                                <span className="shrink-0 border border-amber-500/40 bg-amber-500/10 px-1 text-[0.6rem] font-semibold text-amber-300">
+                                  v1
+                                </span>
+                              ) : null}
+                            </div>
+
+                            {editingBpmTrackId === item.id ? (
+                              <div className="mt-1 flex items-center gap-1.5">
+                                <input
+                                  type="number"
+                                  aria-label="Manual BPM"
+                                  min={60}
+                                  max={350}
+                                  value={editingBpmValue}
+                                  onChange={(e) => setEditingBpmValue(e.target.value)}
+                                  className="h-6 w-16 border border-violet-400/70 bg-background px-1.5 text-xs text-foreground focus-visible:outline-none"
+                                />
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  disabled={isSavingMeta}
+                                  onClick={() =>
+                                    void handleToggleBpmLock(item, Number(editingBpmValue) || 200)
+                                  }
+                                >
+                                  Lock
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="ghost"
+                                  onClick={() => setEditingBpmTrackId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            ) : (
+                              <p className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingBpmTrackId(item.id);
+                                    setEditingBpmValue(
+                                      String(Math.round(analysis?.bpm ?? item.bpm ?? 200)),
+                                    );
+                                  }}
+                                  title="Click to edit & lock BPM manually"
+                                  className={cn(
+                                    "inline-flex cursor-pointer items-center gap-1 font-semibold transition-colors hover:text-foreground",
+                                    analysis?.bpmLocked
+                                      ? "text-amber-300"
+                                      : isMultiBpm
+                                        ? "text-fuchsia-300"
+                                        : "text-foreground/90",
+                                  )}
+                                >
+                                  {analysis?.bpmLocked ? <IconLock className="size-3" /> : null}
+                                  <span>{bpmDisplay}</span>
+                                </button>
+                                <span>• {item.albumOrChapter || "Single"}</span>
+                                {analysis ? <span>• {formatSec(analysis.durationSec)}</span> : null}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          {analysis ? (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              disabled={isSavingMeta}
+                              onClick={() => void handleToggleBpmLock(item)}
+                              aria-label={
+                                analysis.bpmLocked ? "Unlock BPM" : "Lock detected BPM"
+                              }
+                              title={
+                                analysis.bpmLocked
+                                  ? "BPM is locked (click to unlock auto-detection)"
+                                  : "Lock detected BPM"
+                              }
+                            >
+                              {analysis.bpmLocked ? (
+                                <IconLock className="size-3.5 text-amber-300" />
+                              ) : (
+                                <IconLockOpen className="size-3.5 text-muted-foreground" />
+                              )}
+                            </Button>
+                          ) : null}
+                          {hasAudio ? (
+                            <Button
+                              size="icon-xs"
+                              variant="ghost"
+                              disabled={isAnalyzing}
+                              onClick={() => void handleAnalyzeTrack(item.id, item.title)}
+                              aria-label={`Analyze ${item.title}`}
+                              title="Re-analyze BPM, beat grid, drops & kick switches"
+                            >
+                              {isAnalyzing ? (
+                                <IconLoader2 className="size-3.5 animate-spin text-violet-300" />
+                              ) : (
+                                <IconWaveSine
+                                  className={cn(
+                                    "size-3.5",
+                                    analysis && (analysis.version ?? 1) >= 2
+                                      ? "text-emerald-400"
+                                      : analysis
+                                        ? "text-amber-400"
+                                        : "text-muted-foreground",
+                                  )}
+                                />
+                              )}
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() => handleEditItem(item)}
+                            aria-label={`Edit ${item.title}`}
+                            title="Edit track"
+                          >
+                            <IconEdit className="size-3.5" />
+                          </Button>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() => setTrackToDelete(item)}
+                            aria-label={`Delete ${item.title}`}
+                            title="Delete track"
+                          >
+                            <IconTrash className="size-3.5 text-destructive" />
+                          </Button>
+                        </div>
+                      </div>
+
+                      {analysis ? (
+                        <div className="space-y-2 border-t border-border/45 pt-2.5">
+                          {/* Clickable Waveform Bar */}
+                          <div className="flex h-7 items-end gap-[1px] overflow-hidden bg-card/50 px-1 py-0.5">
+                            {analysis.energyEnvelope.slice(0, 80).map((amp, idx) => {
+                              const totalBars = Math.max(
+                                1,
+                                Math.min(80, analysis.energyEnvelope.length),
+                              );
+                              const barTime = (idx / totalBars) * analysis.durationSec;
+                              const stepSec = analysis.durationSec / totalBars;
+                              const hasHighlight = analysis.drops.some(
+                                (d) =>
+                                  (d.kind ?? "drop") !== "drop" &&
+                                  Math.abs(barTime - d.dropImpactSec) <= Math.max(1.2, stepSec),
+                              );
+                              const inDrop = analysis.drops.some(
+                                (d) =>
+                                  (d.kind ?? "drop") === "drop" &&
+                                  barTime >= d.dropImpactSec &&
+                                  barTime <= d.endSec,
+                              );
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() =>
+                                    handleAuditionTimestamp(
+                                      item,
+                                      barTime,
+                                      `wave-${idx}`,
+                                      "Waveform",
+                                      0,
+                                    )
+                                  }
+                                  aria-label={`Play ${item.title} from ${formatSec(barTime)}`}
+                                  title={`Play from ${formatSec(barTime)}`}
+                                  style={{ height: `${Math.max(12, Math.round(amp * 100))}%` }}
+                                  className={cn(
+                                    "flex-1 cursor-pointer rounded-[1px] transition-opacity hover:opacity-100",
+                                    hasHighlight
+                                      ? "bg-fuchsia-400"
+                                      : inDrop
+                                        ? "bg-violet-400"
+                                        : "bg-muted-foreground/35",
+                                  )}
+                                />
+                              );
+                            })}
+                          </div>
+
+                          {/* Auditionable Markers */}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[0.68rem] text-muted-foreground">
+                            <span className="border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-300">
+                              {analysis.barsSec.length} bars
+                            </span>
+                            {analysis.drops.map((d, i) => {
+                              const isHighlight = (d.kind ?? "drop") !== "drop";
+                              const markerKey =
+                                d.id || `${d.kind ?? "drop"}-${i}-${d.dropImpactSec}`;
+                              const isPlayingThis =
+                                auditioning?.trackId === item.id &&
+                                auditioning.markerKey === markerKey;
+                              const pillStyle = isHighlight
+                                ? isPlayingThis
+                                  ? "border-fuchsia-400 bg-fuchsia-500/35 text-white"
+                                  : "border-fuchsia-500/45 bg-fuchsia-500/12 text-fuchsia-200 hover:bg-fuchsia-500/25"
+                                : isPlayingThis
+                                  ? "border-violet-400 bg-primary/50 text-white"
+                                  : "border-violet-400/40 bg-primary/15 text-violet-100 hover:bg-primary/28";
+
+                              const shortPrefix = isHighlight
+                                ? "Highlight"
+                                : d.label.replace(/\s*\/\s*Kick Switch/i, "");
+
+                              return (
+                                <span
+                                  key={markerKey}
+                                  className={cn(
+                                    "inline-flex items-center border transition-colors",
+                                    pillStyle,
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAuditionTimestamp(
+                                        item,
+                                        d.dropImpactSec,
+                                        markerKey,
+                                        shortPrefix,
+                                      )
+                                    }
+                                    title={`Audition ${shortPrefix} (${formatSec(d.dropImpactSec)}, plays 2s early)`}
+                                    className="inline-flex cursor-pointer items-center gap-1 px-2 py-0.5"
+                                  >
+                                    {isPlayingThis ? (
+                                      <IconPlayerStop className="size-2.5 shrink-0" />
+                                    ) : (
+                                      <IconPlayerPlay className="size-2.5 shrink-0 opacity-75" />
+                                    )}
+                                    <span>
+                                      {shortPrefix}
+                                      {isMultiBpm && d.bpm ? ` · ${d.bpm}` : ""}:{" "}
+                                      {formatSec(d.dropImpactSec)}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isSavingMeta}
+                                    onClick={() =>
+                                      void handleRemoveMarker(item, d.id, i, shortPrefix)
+                                    }
+                                    aria-label={`Remove ${shortPrefix} marker`}
+                                    title="Remove marker"
+                                    className="cursor-pointer border-l border-current/20 px-1.5 py-0.5 opacity-55 transition-colors hover:bg-rose-500/25 hover:text-rose-200 hover:opacity-100"
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAddingMarkerTrackId(
+                                  addingMarkerTrackId === item.id ? null : item.id,
+                                );
+                                setNewMarkerTimeInput("");
+                              }}
+                              title="Add manual Drop or Highlight marker"
+                              className="inline-flex cursor-pointer items-center gap-0.5 border border-dashed border-border/75 px-2 py-0.5 text-muted-foreground transition-colors hover:border-violet-400/60 hover:text-foreground"
+                            >
+                              <IconPlus className="size-3" />
+                              <span>Marker</span>
+                            </button>
+                          </div>
+
+                          {addingMarkerTrackId === item.id ? (
+                            <div className="flex flex-wrap items-center gap-2 border border-violet-400/35 bg-card/65 p-2 text-xs">
+                              <StudioSelect
+                                aria-label="Marker type"
+                                value={newMarkerKind}
+                                onChange={(e) =>
+                                  setNewMarkerKind(e.target.value as TrackSectionKind)
+                                }
+                                wrapperClassName="w-28"
+                                className="h-7 text-xs"
+                              >
+                                <option value="drop">Drop</option>
+                                <option value="highlight">Highlight</option>
+                              </StudioSelect>
+                              <input
+                                type="text"
+                                aria-label="Marker timestamp"
+                                value={newMarkerTimeInput}
+                                onChange={(e) => setNewMarkerTimeInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleAddManualMarker(item);
+                                  }
+                                }}
+                                placeholder="m:ss (e.g. 1:15)"
+                                className="h-7 w-28 border border-border/75 bg-background px-2 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                              />
+                              <Button
+                                type="button"
+                                size="xs"
+                                disabled={isSavingMeta}
+                                onClick={() => void handleAddManualMarker(item)}
+                              >
+                                Add
+                              </Button>
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                onClick={() => setAddingMarkerTrackId(null)}
+                              >
+                                Cancel
+                              </Button>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : hasAudio ? (
+                        <div className="flex items-center justify-between border-t border-border/45 pt-2 text-xs text-muted-foreground">
+                          <span>Not analyzed yet</span>
+                          <button
+                            type="button"
+                            disabled={isAnalyzing}
+                            onClick={() => void handleAnalyzeTrack(item.id, item.title)}
+                            className="cursor-pointer font-semibold text-violet-300 hover:text-violet-200 hover:underline disabled:opacity-50"
+                          >
+                            {isAnalyzing ? "Analyzing..." : "Analyze beats & drops →"}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between border-t border-border/45 pt-2 text-xs text-muted-foreground">
+                          <span>No master audio attached</span>
+                          <button
+                            type="button"
+                            onClick={() => handleEditItem(item)}
+                            className="cursor-pointer font-semibold text-violet-300 hover:text-violet-200 hover:underline"
+                          >
+                            Upload WAV / MP3 →
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      ) : null}
 
       {/* ====================================================================
-          2. CONNECTED SOCIAL ACCOUNTS (WITH TOKEN HEALTH)
+          SECTION 2: CONNECTED SOCIAL CHANNELS
           ==================================================================== */}
-      <Card className="border border-border/70 bg-card/45">
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
-                <IconPlugConnected className="size-5 text-primary" />
-                Connected Social Accounts
-              </CardTitle>
-              <CardDescription className="text-xs">
-                Native direct publishing to YouTube Shorts, Instagram Reels, and TikTok with
-                automatic retry backoff.
-              </CardDescription>
+      {currentSection === "channels" ? (
+        <Card className="border border-border/75 bg-card/50">
+          <CardHeader className="pb-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
+                  <IconPlugConnected className="size-5 text-violet-300" />
+                  <span>Connected Social Channels</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  Direct publishing to Instagram Reels, TikTok, and YouTube Shorts with automatic
+                  retry backoff.
+                </CardDescription>
+              </div>
+              <Badge variant="outline" className="text-xs">
+                {connections.length} / 3 Linked
+              </Badge>
             </div>
-            <Badge variant="outline" className="text-xs">
-              {connections.length} / 3 Linked
-            </Badge>
-          </div>
-        </CardHeader>
+          </CardHeader>
 
-        <CardContent className="space-y-4">
-          <div className="grid gap-3.5 md:grid-cols-3">
-            {PUBLISHABLE_PLATFORMS.map((platform) => {
-              const meta = PLATFORM_META[platform];
-              const conn = connections.find((c) => c.platform === platform);
-              const isTesting = testingPlatform === platform;
-              const hasOAuthEnv = oauthEnvConfigured[platform];
+          <CardContent>
+            <div className="grid gap-3.5 md:grid-cols-3">
+              {PUBLISHABLE_PLATFORMS.map((platform) => {
+                const meta = PLATFORM_META[platform];
+                const conn = connections.find((c) => c.platform === platform);
+                const isTesting = testingPlatform === platform;
+                const hasOAuthEnv = oauthEnvConfigured[platform];
+                const expiryLabel =
+                  conn?.daysUntilExpiry === 0
+                    ? "Expires today"
+                    : conn?.daysUntilExpiry !== null && conn?.daysUntilExpiry !== undefined
+                      ? `Expires in ${conn.daysUntilExpiry}d`
+                      : "Expiring soon";
 
-              return (
-                <div
-                  key={platform}
-                  className={cn(
-                    "flex flex-col justify-between gap-3 border p-4 transition-colors",
-                    conn?.tokenHealth === "expired"
-                      ? "border-rose-500/50 bg-rose-500/10"
-                      : conn?.tokenHealth === "expiring_soon"
-                        ? "border-amber-500/50 bg-amber-500/10"
-                        : conn
-                          ? "border-emerald-500/40 bg-emerald-500/8"
-                          : "border-border/70 bg-background/60",
-                  )}
-                >
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 text-sm font-bold text-foreground">
-                        <meta.Icon className="size-4.5 text-primary" />
-                        {meta.label}
-                      </span>
-                      {conn ? (
-                        conn.tokenHealth === "expired" ? (
-                          <Badge className="border-rose-500/50 bg-rose-500/20 text-[0.62rem] text-rose-200">
-                            <IconAlertTriangle className="mr-1 size-3" />
-                            Expired
-                          </Badge>
-                        ) : conn.tokenHealth === "expiring_soon" ? (
-                          <Badge className="border-amber-500/50 bg-amber-500/20 text-[0.62rem] text-amber-200">
-                            Expires in {conn.daysUntilExpiry}d
-                          </Badge>
+                return (
+                  <div
+                    key={platform}
+                    className={cn(
+                      "flex flex-col justify-between gap-4 border p-4 transition-colors",
+                      conn?.tokenHealth === "expired"
+                        ? "border-rose-500/50 bg-rose-500/10"
+                        : conn?.tokenHealth === "expiring_soon"
+                          ? "border-amber-500/50 bg-amber-500/10"
+                          : conn
+                            ? "border-emerald-500/40 bg-emerald-500/8"
+                            : "border-border/75 bg-background/60",
+                    )}
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 text-sm font-bold text-foreground">
+                          <meta.Icon className="size-4.5 text-violet-300" />
+                          <span>{meta.label}</span>
+                        </span>
+                        {conn ? (
+                          conn.tokenHealth === "expired" ? (
+                            <Badge className="border-rose-500/50 bg-rose-500/20 text-[0.64rem] text-rose-200">
+                              <IconAlertTriangle className="mr-1 size-3" />
+                              Expired
+                            </Badge>
+                          ) : conn.tokenHealth === "expiring_soon" ? (
+                            <Badge className="border-amber-500/50 bg-amber-500/20 text-[0.64rem] text-amber-200">
+                              {expiryLabel}
+                            </Badge>
+                          ) : (
+                            <Badge className="border-emerald-500/40 bg-emerald-500/20 text-[0.64rem] text-emerald-200">
+                              {conn.hasRefreshToken ? "Auto-Refresh" : "Connected"}
+                            </Badge>
+                          )
                         ) : (
-                          <Badge className="border-emerald-500/40 bg-emerald-500/20 text-[0.62rem] text-emerald-200">
-                            {conn.hasRefreshToken ? "Auto-Refresh" : "Connected"}
+                          <Badge
+                            variant="outline"
+                            className="text-[0.64rem] text-muted-foreground"
+                          >
+                            Not Linked
                           </Badge>
-                        )
+                        )}
+                      </div>
+
+                      {conn ? (
+                        <div className="space-y-1 text-xs">
+                          <p className="truncate font-semibold text-foreground">
+                            {conn.accountName}
+                          </p>
+                          <p
+                            className="truncate font-mono text-[0.68rem] text-muted-foreground"
+                            title={conn.externalAccountId}
+                          >
+                            ID: {conn.externalAccountId}
+                          </p>
+                          {platform === "tiktok" ? (
+                            <p className="text-[0.7rem] text-cyan-300">
+                              Mode:{" "}
+                              {conn.metadata?.tiktokPostMode === "direct"
+                                ? "Direct Public Post"
+                                : "Inbox Draft Push"}
+                            </p>
+                          ) : null}
+                          {platform === "youtube_shorts" ? (
+                            <p className="text-[0.7rem] text-red-300 capitalize">
+                              Visibility: {conn.metadata?.youtubePrivacy ?? "public"}
+                            </p>
+                          ) : null}
+                        </div>
                       ) : (
-                        <Badge variant="outline" className="text-[0.62rem] text-muted-foreground">
-                          Not Linked
-                        </Badge>
+                        <p className="text-xs text-muted-foreground">{meta.publishModeHint}</p>
                       )}
                     </div>
 
-                    {conn ? (
-                      <div className="space-y-1 text-xs">
-                        <p className="font-semibold text-foreground">{conn.accountName}</p>
-                        <p className="font-mono text-[0.68rem] text-muted-foreground">
-                          ID: {conn.externalAccountId}
-                        </p>
-                        {platform === "tiktok" ? (
-                          <p className="text-[0.68rem] text-cyan-300">
-                            Mode:{" "}
-                            {conn.metadata?.tiktokPostMode === "direct"
-                              ? "Direct Public Post"
-                              : "TikTok Inbox Draft Push"}
-                          </p>
-                        ) : null}
-                        {platform === "youtube_shorts" ? (
-                          <p className="text-[0.68rem] text-red-300">
-                            Visibility: {conn.metadata?.youtubePrivacy ?? "public"}
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">{meta.publishModeHint}</p>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 pt-2">
-                    {hasOAuthEnv ? (
-                      <Button
-                        size="xs"
-                        variant={conn ? "outline" : "default"}
-                        nativeButton={false}
-                        render={<a href={`/api/socials/oauth/${platform}`} />}
-                      >
-                        {conn ? "Reconnect OAuth" : "Connect OAuth"}
-                      </Button>
-                    ) : null}
-
-                    <Button
-                      size="xs"
-                      variant={conn || hasOAuthEnv ? "outline" : "default"}
-                      onClick={() => openConfigurePlatform(platform)}
-                    >
-                      <IconKey className="size-3.5" />
-                      <span>{conn ? "Settings / Token" : "Setup Token"}</span>
-                    </Button>
-
-                    {conn ? (
-                      <>
+                    <div className="flex flex-wrap items-center gap-1.5 border-t border-border/45 pt-3">
+                      {hasOAuthEnv ? (
                         <Button
                           size="xs"
-                          variant="outline"
-                          disabled={isTesting}
-                          onClick={() => void handleTestConnection(platform)}
+                          variant={conn ? "outline" : "default"}
+                          nativeButton={false}
+                          render={<a href={`/api/socials/oauth/${platform}`} />}
                         >
-                          {isTesting ? (
-                            <IconLoader2 className="size-3 animate-spin" />
-                          ) : (
-                            <IconRefresh className="size-3" />
-                          )}
-                          <span>Verify</span>
+                          {conn ? "Reconnect OAuth" : "Connect OAuth"}
                         </Button>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() => void handleDisconnect(platform)}
-                          title="Disconnect account"
-                        >
-                          <IconTrash className="size-3.5 text-destructive" />
-                        </Button>
-                      </>
-                    ) : null}
+                      ) : null}
+
+                      <Button
+                        size="xs"
+                        variant={conn || hasOAuthEnv ? "outline" : "default"}
+                        onClick={() => openConfigurePlatform(platform)}
+                      >
+                        <IconKey className="size-3.5" />
+                        <span>{conn ? "Configure" : "Setup Token"}</span>
+                      </Button>
+
+                      {conn ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={isTesting}
+                            onClick={() => void handleTestConnection(platform)}
+                          >
+                            {isTesting ? (
+                              <IconLoader2 className="size-3 animate-spin" />
+                            ) : (
+                              <IconRefresh className="size-3" />
+                            )}
+                            <span>Verify</span>
+                          </Button>
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            onClick={() => setDisconnectingPlatform(platform)}
+                            aria-label={`Disconnect ${meta.label}`}
+                            title="Disconnect account"
+                          >
+                            <IconTrash className="size-3.5 text-destructive" />
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-
-          {configuringPlatform ? (
-            <form
-              onSubmit={handleSaveConnection}
-              className="space-y-4 border border-primary/50 bg-background/95 p-4"
-            >
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <h4 className="text-sm font-bold text-foreground">
-                    Configure {PLATFORM_META[configuringPlatform].label}
-                  </h4>
-                  <p className="mt-0.5 text-xs text-muted-foreground">
-                    {PLATFORM_SETUP_GUIDES[configuringPlatform].helperText}
-                  </p>
-                </div>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  onClick={() => setConfiguringPlatform(null)}
-                >
-                  <IconX className="size-4" />
-                </Button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-card/40 px-3 py-2 text-xs">
-                <div className="min-w-0">
-                  <span className="font-semibold text-muted-foreground">OAuth Redirect URI: </span>
-                  <code className="font-mono text-[0.7rem] text-foreground">
-                    {typeof window !== "undefined"
-                      ? `${window.location.origin}/api/socials/oauth/${configuringPlatform}`
-                      : `http://localhost:3000/api/socials/oauth/${configuringPlatform}`}
-                  </code>
-                </div>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    const uri =
-                      typeof window !== "undefined"
-                        ? `${window.location.origin}/api/socials/oauth/${configuringPlatform}`
-                        : `http://localhost:3000/api/socials/oauth/${configuringPlatform}`;
-                    void navigator.clipboard.writeText(uri);
-                    toast.success("Copied OAuth Redirect URI!");
-                  }}
-                >
-                  <IconCopy className="size-3.5" />
-                  <span>Copy URI</span>
-                </Button>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    Display Handle / Name
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={connAccountName}
-                    onChange={(e) => setConnAccountName(e.target.value)}
-                    placeholder="@lilsbd"
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    {PLATFORM_SETUP_GUIDES[configuringPlatform].idLabel} *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={connExternalId}
-                    onChange={(e) => setConnExternalId(e.target.value)}
-                    placeholder={PLATFORM_SETUP_GUIDES[configuringPlatform].idPlaceholder}
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 font-mono text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    {PLATFORM_SETUP_GUIDES[configuringPlatform].tokenLabel}{" "}
-                    {connections.some((c) => c.platform === configuringPlatform)
-                      ? "(leave blank to keep current)"
-                      : "*"}
-                  </label>
-                  <input
-                    type="password"
-                    value={connAccessToken}
-                    onChange={(e) => setConnAccessToken(e.target.value)}
-                    placeholder="Paste access token..."
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    Optional OAuth Refresh Token
-                  </label>
-                  <input
-                    type="password"
-                    value={connRefreshToken}
-                    onChange={(e) => setConnRefreshToken(e.target.value)}
-                    placeholder="Auto-renews access token..."
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 font-mono text-xs"
-                  />
-                </div>
-              </div>
-
-              {configuringPlatform === "tiktok" ? (
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    TikTok Delivery Mode
-                  </label>
-                  <select
-                    value={connTiktokMode}
-                    onChange={(e) => setConnTiktokMode(e.target.value as "inbox" | "direct")}
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 text-xs"
-                  >
-                    <option value="inbox">Inbox Draft Push (works without public app audit)</option>
-                    <option value="direct">Direct Public Post (requires audited TikTok app)</option>
-                  </select>
-                </div>
-              ) : null}
-
-              {configuringPlatform === "youtube_shorts" ? (
-                <div>
-                  <label className="text-xs font-semibold text-muted-foreground">
-                    Default YouTube Shorts Visibility
-                  </label>
-                  <select
-                    value={connYoutubePrivacy}
-                    onChange={(e) =>
-                      setConnYoutubePrivacy(e.target.value as "public" | "unlisted" | "private")
-                    }
-                    className="mt-1 w-full border border-border/80 bg-card/50 px-3 py-1.5 text-xs"
-                  >
-                    <option value="public">Public (verified Google project)</option>
-                    <option value="unlisted">Unlisted</option>
-                    <option value="private">Private (unverified Google project default)</option>
-                  </select>
-                </div>
-              ) : null}
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <span className="text-[0.68rem] text-muted-foreground">
-                  Set {PLATFORM_SETUP_GUIDES[configuringPlatform].oauthEnvHint} in .env for 1-click
-                  OAuth.
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setConfiguringPlatform(null)}
-                  >
-                    Cancel
-                  </Button>
-                  <Button type="submit" size="sm" disabled={isSavingConnection}>
-                    <IconCheck className="size-4" />
-                    {isSavingConnection ? "Saving..." : "Save Account"}
-                  </Button>
-                </div>
-              </div>
-            </form>
-          ) : null}
-        </CardContent>
-      </Card>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      ) : null}
 
       {/* ====================================================================
-          3. TRACK & UNRELEASED DEMO CATALOG (AUDIO BRAIN)
+          SECTION 3: CADENCE, DEFAULTS & HASHTAG PACKS
           ==================================================================== */}
-      <Card className="border border-border/70 bg-card/45">
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-base">
-                <IconDisc className="size-4.5 text-primary" />
-                Track & Demo Catalog ({catalog.length})
-              </CardTitle>
-              <CardDescription className="text-xs">
-                Released tracks + uploaded unreleased WAV/MP3 demos with cached BPM, beat grids,
-                and drop markers.
-              </CardDescription>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {storageStats ? (
-                <Badge variant="outline" className="text-[0.65rem] text-muted-foreground">
-                  {storageStats.storageMode === "s3_r2" ? "Cloudflare R2 / S3" : "Local NVMe"} •{" "}
-                  {formatMb(storageStats.totalBytes)}
-                </Badge>
-              ) : null}
-              <Button
-                size="xs"
-                variant={tracksNeedingV2 > 0 ? "default" : "outline"}
-                disabled={isAnalyzingAll || catalog.length === 0 || activeAnalyzeJobs.length > 0}
-                onClick={() => void handleAnalyzeAllTracks(tracksNeedingV2 === 0)}
-                title={
-                  tracksNeedingV2 > 0
-                    ? "Upgrade tracks to Audio Brain v2 (precise BPM, multi-BPM, unlimited drops & kick switches)"
-                    : "Re-analyze every track in catalog with Audio Brain v2"
-                }
-              >
-                {activeAnalyzeJobs.length > 0 ? (
-                  <IconLoader2 className="size-3.5 animate-spin" />
-                ) : (
-                  <IconWaveSine className={cn("size-3.5", isAnalyzingAll && "animate-pulse")} />
-                )}
-                <span>
-                  {activeAnalyzeJobs.length > 0
-                    ? `Analyzing (${activeAnalyzeJobs.length} left)...`
-                    : isAnalyzingAll
-                      ? "Queuing..."
-                      : tracksNeedingV2 > 0
-                        ? `Upgrade All to v2 (${tracksNeedingV2})`
-                        : "Re-Analyze All (v2)"}
-                </span>
-              </Button>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={isSyncing}
-                onClick={handleSyncCatalog}
-              >
-                <IconRefresh className={cn("size-3.5", isSyncing && "animate-spin")} />
-                <span>{isSyncing ? "Syncing..." : "Sync Site Releases"}</span>
-              </Button>
-              <Button
-                size="xs"
-                onClick={() => {
-                  if (showAddTrack) resetTrackForm();
-                  else setShowAddTrack(true);
-                }}
-              >
-                <IconPlus className="size-3.5" />
-                <span>{showAddTrack ? "Close" : "Add Track / Demo"}</span>
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
+      {currentSection === "cadence" ? (
+        <div className="space-y-6">
+          <Card className="border border-border/75 bg-card/50">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
+                    <IconCalendarClock className="size-5 text-violet-300" />
+                    <span>Autopilot Cadence &amp; Studio Defaults</span>
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    Set your weekly release schedule, audio mastering trim, and default editing
+                    behavior.
+                  </CardDescription>
+                </div>
+                {isSettingsDirty ? (
+                  <Badge className="border-amber-500/50 bg-amber-500/15 text-xs text-amber-200">
+                    Unsaved changes
+                  </Badge>
+                ) : null}
+              </div>
+            </CardHeader>
 
-        <CardContent className="space-y-4">
-          {showAddTrack ? (
-            <form
-              onSubmit={handleSaveCatalogItem}
-              className="grid gap-3 border border-primary/35 bg-background/80 p-4 sm:grid-cols-3"
-            >
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">Title *</label>
+            <CardContent>
+              <form onSubmit={handleSaveSettings} className="space-y-6">
+                {/* 1. Weekly Schedule */}
+                <div className="space-y-3">
+                  <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                    Weekly Posting Schedule
+                  </h4>
+                  <div className="grid gap-4 lg:grid-cols-[1.4fr_1fr]">
+                    <div className="space-y-1.5">
+                      <span className="block text-xs font-medium text-muted-foreground">
+                        Posting Days ({cadenceDays.length}x / week)
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {WEEKDAY_OPTIONS.map((w) => {
+                          const active = cadenceDays.includes(w.day);
+                          return (
+                            <button
+                              key={w.day}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => toggleCadenceDay(w.day)}
+                              className={cn(
+                                "h-9 cursor-pointer border px-3 text-xs font-bold transition-colors",
+                                active
+                                  ? "border-primary bg-primary text-primary-foreground"
+                                  : "border-border/75 bg-background/60 text-muted-foreground hover:border-border hover:text-foreground",
+                              )}
+                            >
+                              {w.short}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-cadence-time`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Post Time
+                        </label>
+                        <input
+                          id={`${idPrefix}-cadence-time`}
+                          type="time"
+                          value={cadenceTime}
+                          onChange={(e) => setCadenceTime(e.target.value)}
+                          className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-timezone`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Timezone
+                        </label>
+                        <StudioSelect
+                          id={`${idPrefix}-timezone`}
+                          value={timezone}
+                          onChange={(e) => setTimezone(e.target.value)}
+                        >
+                          {COMMON_TIMEZONES.map((tz) => (
+                            <option key={tz} value={tz}>
+                              {tz}
+                            </option>
+                          ))}
+                        </StudioSelect>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 2. Audio & Edit Defaults */}
+                <div className="space-y-3 border-t border-border/55 pt-5">
+                  <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                    Audio &amp; Edit Defaults
+                  </h4>
+                  <div className="grid gap-4 sm:grid-cols-3">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-headroom`}
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        Master Headroom Trim (dB)
+                      </label>
+                      <input
+                        id={`${idPrefix}-headroom`}
+                        type="number"
+                        step="0.5"
+                        min={-6}
+                        max={0}
+                        value={audioHeadroomDb}
+                        onChange={(e) => setAudioHeadroomDb(e.target.value)}
+                        className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                      <p className="text-[0.68rem] text-muted-foreground">
+                        Preserves uptempo loudness without -14 LUFS flattening.
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-preset`}
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        Default Beat FX Preset
+                      </label>
+                      <StudioSelect
+                        id={`${idPrefix}-preset`}
+                        value={defaultEditPreset}
+                        onChange={(e) => setDefaultEditPreset(e.target.value as EditPreset)}
+                      >
+                        <option value="subtle">Subtle (light punch-zoom)</option>
+                        <option value="punchy">Punchy (recommended)</option>
+                        <option value="hard">Hard (aggressive zaag shakes)</option>
+                      </StudioSelect>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-gemini-model`}
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        AI Model Override (optional)
+                      </label>
+                      <input
+                        id={`${idPrefix}-gemini-model`}
+                        type="text"
+                        value={geminiModel}
+                        onChange={(e) => setGeminiModel(e.target.value)}
+                        placeholder="Default from server env"
+                        className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Automation Behavior Switches */}
+                <div className="space-y-2.5 border-t border-border/55 pt-5">
+                  <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                    Automation Behavior
+                  </h4>
+                  <div className="divide-y divide-border/50 border border-border/65 bg-background/55">
+                    <label
+                      htmlFor={`${idPrefix}-rotate`}
+                      className="flex cursor-pointer items-center justify-between gap-4 p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          Track Rotation
+                        </p>
+                        <p className="text-[0.7rem] text-muted-foreground">
+                          Avoid scheduling back-to-back posts using the exact same track.
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-rotate`}
+                        checked={avoidConsecutiveTrack}
+                        onCheckedChange={setAvoidConsecutiveTrack}
+                      />
+                    </label>
+
+                    <label
+                      htmlFor={`${idPrefix}-full-autopilot`}
+                      className="flex cursor-pointer items-center justify-between gap-4 p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          Full Autopilot by Default
+                        </p>
+                        <p className="text-[0.7rem] text-muted-foreground">
+                          Auto-approve and schedule rendered edits when sync ≥ 35% and AI succeeds;
+                          hold in Review Inbox otherwise.
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-full-autopilot`}
+                        checked={fullAutopilot}
+                        onCheckedChange={setFullAutopilot}
+                      />
+                    </label>
+
+                    <label
+                      htmlFor={`${idPrefix}-burn-hook-default`}
+                      className="flex cursor-pointer items-center justify-between gap-4 p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          Burn On-Screen Hook Text
+                        </p>
+                        <p className="text-[0.7rem] text-muted-foreground">
+                          Overlay safe-zone text hooks directly onto rendered videos by default.
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-burn-hook-default`}
+                        checked={burnHookOverlay}
+                        onCheckedChange={setBurnHookOverlay}
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* 4. Artist Identity & Retention */}
+                <div className="grid gap-6 border-t border-border/55 pt-5 lg:grid-cols-2">
+                  <div className="space-y-3">
+                    <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                      Artist Identity
+                    </h4>
+                    <div className="grid gap-3 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-stage-name`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Stage Name
+                        </label>
+                        <input
+                          id={`${idPrefix}-stage-name`}
+                          type="text"
+                          value={stageName}
+                          onChange={(e) => setStageName(e.target.value)}
+                          placeholder="LIL SBD"
+                          className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-bio-link`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Default Bio Link
+                        </label>
+                        <input
+                          id={`${idPrefix}-bio-link`}
+                          type="url"
+                          value={defaultBioLink}
+                          onChange={(e) => setDefaultBioLink(e.target.value)}
+                          placeholder="https://lilsbd.com"
+                          className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                      Media Retention &amp; Cap
+                    </h4>
+                    <div className="grid grid-cols-3 gap-2.5">
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-raw-days`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Raw (days)
+                        </label>
+                        <input
+                          id={`${idPrefix}-raw-days`}
+                          type="number"
+                          min={1}
+                          max={90}
+                          value={rawRetentionDays}
+                          onChange={(e) => setRawRetentionDays(e.target.value)}
+                          className="h-9 w-full border border-border/80 bg-background/85 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-rendered-days`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Final (days)
+                        </label>
+                        <input
+                          id={`${idPrefix}-rendered-days`}
+                          type="number"
+                          min={7}
+                          max={3650}
+                          value={renderedRetentionDays}
+                          onChange={(e) => setRenderedRetentionDays(e.target.value)}
+                          className="h-9 w-full border border-border/80 bg-background/85 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor={`${idPrefix}-cap-gb`}
+                          className="block text-xs font-medium text-muted-foreground"
+                        >
+                          Cap (GB)
+                        </label>
+                        <input
+                          id={`${idPrefix}-cap-gb`}
+                          type="number"
+                          min={1}
+                          max={500}
+                          value={storageCapGb}
+                          onChange={(e) => setStorageCapGb(e.target.value)}
+                          className="h-9 w-full border border-border/80 bg-background/85 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 5. Discord Webhook Alerts */}
+                <div className="space-y-2 border-t border-border/55 pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label
+                      htmlFor={`${idPrefix}-discord`}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground"
+                    >
+                      <IconBrandDiscord className="size-4 text-indigo-400" />
+                      <span>Discord Webhook Alerts (optional)</span>
+                    </label>
+                    <span className="text-[0.68rem] text-muted-foreground">
+                      Notifies on held clips, publish failures, TikTok drafts, and expiring tokens.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      id={`${idPrefix}-discord`}
+                      type="url"
+                      value={discordWebhookUrl}
+                      onChange={(e) => setDiscordWebhookUrl(e.target.value)}
+                      placeholder="https://discord.com/api/webhooks/..."
+                      className="h-9 min-w-60 flex-1 border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isTestingDiscord || !discordWebhookUrl.trim()}
+                      onClick={() => void handleTestDiscordWebhook()}
+                    >
+                      {isTestingDiscord ? (
+                        <IconLoader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <IconBrandDiscord className="size-3.5 text-indigo-400" />
+                      )}
+                      <span>{isTestingDiscord ? "Sending..." : "Send Test"}</span>
+                    </Button>
+                  </div>
+                </div>
+
+                {/* Submit Bar */}
+                <div className="flex items-center justify-between border-t border-border/55 pt-4">
+                  <span className="text-xs text-muted-foreground">
+                    {isSettingsDirty
+                      ? "You have unsaved changes."
+                      : "All studio defaults are saved."}
+                  </span>
+                  <Button type="submit" size="sm" disabled={isSavingSettings}>
+                    {isSavingSettings ? (
+                      <IconLoader2 className="size-4 animate-spin" />
+                    ) : (
+                      <IconCheck className="size-4" />
+                    )}
+                    <span>{isSavingSettings ? "Saving..." : "Save Defaults"}</span>
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+
+          {/* Saved Hashtag Packs */}
+          <Card className="border border-border/75 bg-card/50">
+            <CardHeader className="pb-3">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base">
+                    Saved Hashtag Packs ({hashtagPresets.length})
+                  </CardTitle>
+                  <CardDescription className="text-xs">
+                    One-tap tag bundles available inside Review Inbox.
+                  </CardDescription>
+                </div>
+                <Button size="xs" variant="outline" onClick={() => setShowAddPreset((v) => !v)}>
+                  <IconPlus className="size-3.5" />
+                  <span>{showAddPreset ? "Close" : "New Pack"}</span>
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {showAddPreset ? (
+                <form
+                  onSubmit={handleCreatePreset}
+                  className="flex flex-wrap gap-2 border border-violet-400/35 bg-background/80 p-3"
+                >
+                  <input
+                    type="text"
+                    required
+                    aria-label="Hashtag pack name"
+                    value={presetName}
+                    onChange={(e) => setPresetName(e.target.value)}
+                    placeholder="Pack name (e.g., Zaag Core)"
+                    className="h-8 min-w-36 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                  <input
+                    type="text"
+                    required
+                    aria-label="Hashtags"
+                    value={presetTagsInput}
+                    onChange={(e) => setPresetTagsInput(e.target.value)}
+                    placeholder="#uptempohardcore #zaagkick #harddance"
+                    className="h-8 min-w-52 flex-2 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                  <Button type="submit" size="sm">
+                    Save Pack
+                  </Button>
+                </form>
+              ) : null}
+
+              {hashtagPresets.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No saved hashtag packs yet.</p>
+              ) : (
+                <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {hashtagPresets.map((preset) => (
+                    <div
+                      key={preset.id}
+                      className="flex items-center justify-between gap-2 border border-border/65 bg-background/65 p-3 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <p className="truncate font-bold text-foreground">{preset.name}</p>
+                        <p
+                          className="truncate text-[0.7rem] text-muted-foreground"
+                          title={preset.tags.join(" ")}
+                        >
+                          {preset.tags.join(" ")}
+                        </p>
+                      </div>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={`Delete hashtag pack ${preset.name}`}
+                        title="Delete hashtag pack"
+                        onClick={() => setPresetToDelete(preset)}
+                      >
+                        <IconTrash className="size-3.5 text-destructive" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+      ) : null}
+
+      {/* ====================================================================
+          SECTION 4: SYSTEM, STORAGE & READINESS DIAGNOSTICS
+          ==================================================================== */}
+      {currentSection === "system" ? (
+        <div className="grid gap-6 lg:grid-cols-2">
+          {storageStats ? (
+            <Card className="border border-border/75 bg-card/50">
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <IconDatabase className="size-4.5 text-violet-300" />
+                      <span>Media Storage &amp; Cleanup</span>
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Adapter:{" "}
+                      <strong className="text-foreground">
+                        {storageStats.storageMode === "s3_r2"
+                          ? "Cloudflare R2 / S3"
+                          : "Local NVMe"}
+                      </strong>{" "}
+                      • Auto-cleans every 12h
+                    </CardDescription>
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={isRunningCleanup}
+                    onClick={() => void handleRunCleanupNow()}
+                  >
+                    {isRunningCleanup ? (
+                      <IconLoader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <IconTrash className="size-3.5" />
+                    )}
+                    <span>{isRunningCleanup ? "Cleaning..." : "Run Cleanup Now"}</span>
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                {(() => {
+                  const capBytes = capGbNum * 1024 * 1024 * 1024;
+                  const pct = Math.min(100, Math.round((storageStats.totalBytes / capBytes) * 100));
+                  return (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-semibold text-foreground">
+                          {formatMb(storageStats.totalBytes)} used
+                        </span>
+                        <span className="text-muted-foreground">
+                          Cap: {capGbNum} GB ({pct}%)
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden bg-muted">
+                        <div
+                          className={cn(
+                            "h-full transition-all",
+                            pct >= 85
+                              ? "bg-rose-400"
+                              : pct >= 60
+                                ? "bg-amber-400"
+                                : "bg-primary",
+                          )}
+                          style={{ width: `${Math.max(2, pct)}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+                  {(
+                    [
+                      ["raw", "Raw Takes"],
+                      ["rendered", "Final Renders"],
+                      ["masters", "Demo Masters"],
+                      ["thumbs", "Thumbnails"],
+                    ] as const
+                  ).map(([ns, label]) => {
+                    const info = storageStats.byNamespace[ns] ?? { files: 0, bytes: 0 };
+                    return (
+                      <div
+                        key={ns}
+                        className="border border-border/65 bg-background/65 p-2.5 text-center"
+                      >
+                        <p className="text-[0.66rem] text-muted-foreground">{label}</p>
+                        <p className="mt-0.5 font-bold text-foreground">{formatMb(info.bytes)}</p>
+                        <p className="text-[0.64rem] text-muted-foreground">
+                          {info.files} file{info.files === 1 ? "" : "s"}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+
+          {diagnostics ? (
+            <Card className="border border-border/75 bg-card/50">
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <IconServer className="size-4.5 text-violet-300" />
+                  <span>Production Readiness</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  Environment health checks for auto-editing and multi-platform publishing.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-2 text-xs">
+                {(
+                  [
+                    {
+                      status: diagnostics.ffmpegAvailable ? "ready" : "action",
+                      label: "Native FFmpeg & ffprobe",
+                      detail: diagnostics.ffmpegAvailable
+                        ? "Installed & ready for audio sync + 1080×1920 rendering"
+                        : "Not found in PATH — install ffmpeg in your server environment",
+                    },
+                    {
+                      status: diagnostics.publicHttpsReady ? "ready" : "action",
+                      label: "Public HTTPS URL (Instagram Reels requirement)",
+                      detail: diagnostics.publicHttpsReady
+                        ? diagnostics.publicBaseUrl
+                        : `Currently ${diagnostics.publicBaseUrl} — set PUBLIC_APP_URL=https://... for IG Reels`,
+                    },
+                    {
+                      status: "ready",
+                      label: "Media Storage Adapter",
+                      detail:
+                        diagnostics.storageMode === "s3_r2"
+                          ? "Cloudflare R2 / S3 active"
+                          : "Local NVMe active (can switch to Cloudflare R2 via S3_* env vars)",
+                    },
+                    {
+                      status: diagnostics.geminiConfigured ? "ready" : "optional",
+                      label: `AI Director (${diagnostics.geminiModel})`,
+                      detail: diagnostics.geminiConfigured
+                        ? "API key active (360p @ 2fps proxy analysis)"
+                        : "Optional: add GEMINI_API_KEY in .env (DSP fallback is active)",
+                    },
+                    {
+                      status: diagnostics.cronSecretConfigured ? "ready" : "optional",
+                      label: "External Cron Heartbeat (/api/socials/cron)",
+                      detail: diagnostics.cronSecretConfigured
+                        ? "CRON_SECRET configured for external heartbeat pings"
+                        : "Optional: worker auto-boots on startup; add CRON_SECRET for external pings",
+                    },
+                    {
+                      status: diagnostics.discordWebhookConfigured ? "ready" : "optional",
+                      label: "Discord Autopilot Alerts",
+                      detail: diagnostics.discordWebhookConfigured
+                        ? "Webhook configured for held clips, failures, drafts & expiring tokens"
+                        : "Optional: configure a webhook URL in Cadence & Defaults",
+                    },
+                  ] as const
+                ).map((row, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start justify-between gap-3 border border-border/55 bg-background/65 p-2.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-semibold text-foreground">{row.label}</p>
+                      <p className="text-[0.7rem] text-muted-foreground">{row.detail}</p>
+                    </div>
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "shrink-0 text-[0.64rem]",
+                        row.status === "ready"
+                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                          : row.status === "action"
+                            ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                            : "border-border/70 text-muted-foreground",
+                      )}
+                    >
+                      {row.status === "ready"
+                        ? "Ready"
+                        : row.status === "action"
+                          ? "Action Needed"
+                          : "Optional"}
+                    </Badge>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* ====================================================================
+          DIALOG: ADD / EDIT TRACK OR DEMO
+          ==================================================================== */}
+      <Dialog open={trackDialogOpen} onOpenChange={setTrackDialogOpen}>
+        <DialogContent className="border border-border/80 bg-popover/98 sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="text-base font-bold">
+              {editingItemId ? "Edit Track / Demo" : "Add Track / Unreleased Demo"}
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Attach a WAV or MP3 master so Auto-Edit can acoustically sync clips and swap clean
+              audio.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSaveCatalogItem} className="space-y-4">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="space-y-1.5 sm:col-span-2">
+                <label
+                  htmlFor={`${idPrefix}-track-title`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  Title *
+                </label>
                 <input
+                  id={`${idPrefix}-track-title`}
                   type="text"
                   required
                   value={itemTitle}
                   onChange={(e) => setItemTitle(e.target.value)}
                   placeholder="UNRELEASED ID #1"
-                  className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs"
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
               </div>
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">BPM</label>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-type`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  Release Type
+                </label>
+                <StudioSelect
+                  id={`${idPrefix}-track-type`}
+                  value={itemType}
+                  onChange={(e) => setItemType(e.target.value as CatalogItemType)}
+                >
+                  <option value="track">Single / Demo</option>
+                  <option value="ep">EP / Album Track</option>
+                </StudioSelect>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-album`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  EP / Project Name (optional)
+                </label>
                 <input
+                  id={`${idPrefix}-track-album`}
+                  type="text"
+                  value={itemAlbum}
+                  onChange={(e) => setItemAlbum(e.target.value)}
+                  placeholder="Single"
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-bpm`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  BPM
+                </label>
+                <input
+                  id={`${idPrefix}-track-bpm`}
                   type="number"
+                  min={60}
+                  max={350}
                   value={itemBpm}
-                  onChange={(e) => setItemBpm(Number(e.target.value) || 200)}
-                  className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs"
+                  onChange={(e) => setItemBpm(e.target.value)}
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
               </div>
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">Release Date</label>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-date`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  Release Date
+                </label>
                 <input
+                  id={`${idPrefix}-track-date`}
                   type="date"
                   value={itemReleaseDate}
                   onChange={(e) => setItemReleaseDate(e.target.value)}
-                  className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs"
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
               </div>
-              <div className="sm:col-span-2">
-                <label className="text-xs font-semibold text-muted-foreground">
-                  Unreleased Demo / Master Audio (.WAV / .MP3)
-                </label>
-                <div className="mt-1 flex flex-wrap items-center gap-2">
+
+              <div className="space-y-1.5 sm:col-span-2">
+                <span className="block text-xs font-medium text-muted-foreground">
+                  Master Audio (.WAV / .MP3 / .FLAC)
+                </span>
+                <div className="flex flex-wrap items-center gap-2 border border-border/70 bg-background/60 p-2.5">
                   <input
                     ref={masterInputRef}
                     type="file"
@@ -1514,682 +2432,308 @@ export function TracksSettingsTab({
                       {isUploadingMaster
                         ? "Uploading..."
                         : itemMasterAudioPath
-                          ? "Replace Master WAV/MP3"
-                          : "Upload Master WAV/MP3"}
+                          ? "Replace Audio"
+                          : "Upload Master Audio"}
                     </span>
                   </Button>
                   {itemMasterAudioPath ? (
-                    <span className="truncate font-mono text-[0.68rem] text-emerald-300">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[0.7rem] text-emerald-300">
                       {itemMasterAudioPath}
                     </span>
                   ) : (
-                    <span className="text-[0.68rem] text-muted-foreground">
-                      Used for auto-sync & direct clean audio swap
+                    <span className="text-[0.7rem] text-muted-foreground">
+                      Used for acoustic sync &amp; clean audio swap
                     </span>
                   )}
                 </div>
               </div>
-              <div>
-                <label className="text-xs font-semibold text-muted-foreground">
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-spotify`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
                   Spotify Link (optional)
                 </label>
                 <input
-                  type="text"
+                  id={`${idPrefix}-track-spotify`}
+                  type="url"
                   value={itemSpotify}
                   onChange={(e) => setItemSpotify(e.target.value)}
-                  placeholder="https://open.spotify.com/track/..."
-                  className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs"
+                  placeholder="https://open.spotify.com/..."
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
               </div>
-              <div className="flex items-end justify-end gap-2 sm:col-span-3">
-                <Button type="button" size="sm" variant="ghost" onClick={resetTrackForm}>
-                  Cancel
-                </Button>
-                <Button type="submit" size="sm">
-                  {editingItemId ? "Update" : "Save Track"}
-                </Button>
-              </div>
-            </form>
-          ) : null}
 
-          {auditioning ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 border border-primary/50 bg-primary/12 px-3 py-2 text-xs">
-              <div className="flex items-center gap-2 min-w-0">
-                <IconPlayerPlay className="size-3.5 shrink-0 text-primary animate-pulse" />
-                <span className="truncate font-semibold text-foreground">
-                  {auditioning.trackTitle}
-                </span>
-                <span className="truncate text-muted-foreground">
-                  {auditioning.label} @ {formatSec(auditioning.targetSec)} (2s pre-roll)
-                </span>
+              <div className="space-y-1.5">
+                <label
+                  htmlFor={`${idPrefix}-track-soundcloud`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  SoundCloud Link (optional)
+                </label>
+                <input
+                  id={`${idPrefix}-track-soundcloud`}
+                  type="url"
+                  value={itemSoundcloud}
+                  onChange={(e) => setItemSoundcloud(e.target.value)}
+                  placeholder="https://soundcloud.com/..."
+                  className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
               </div>
-              <Button size="xs" variant="outline" onClick={stopAudition}>
-                <IconPlayerStop className="size-3.5" />
-                <span>Stop</span>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setTrackDialogOpen(false)}
+              >
+                Cancel
               </Button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[0.68rem] text-muted-foreground">
-              <span>
-                Click any marker pill or waveform spot to audition 2 seconds before the hit.
-              </span>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 bg-primary inline-block" /> Drop
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 bg-fuchsia-400 inline-block" /> Highlight
-                </span>
-              </div>
-            </div>
-          )}
-
-          {catalog.length === 0 ? (
-            <div className="flex flex-col items-center justify-center gap-2 border border-dashed border-border/60 py-6 text-center">
-              <p className="text-xs text-muted-foreground">
-                No tracks in catalog yet. Click &ldquo;Sync Site Releases&rdquo; or upload an
-                unreleased demo WAV/MP3.
-              </p>
-            </div>
-          ) : (
-            <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {catalog.map((item) => {
-                const analysis = item.audioAnalysis;
-                const isAnalyzing = analyzingTrackId === item.id;
-                const isSavingMeta = savingMetaTrackId === item.id;
-                const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
-                const isMultiBpm = Boolean(analysis?.bpmRange);
-                const bpmDisplay = analysis?.bpmRange
-                  ? `${analysis.bpmRange[0]}–${analysis.bpmRange[1]} BPM`
-                  : `${analysis ? analysis.bpm : (item.bpm ?? 200)} BPM`;
-
-                return (
-                  <div
-                    key={item.id}
-                    className={cn(
-                      "flex flex-col justify-between gap-2 border bg-background/60 p-3 transition-colors",
-                      auditioning?.trackId === item.id
-                        ? "border-primary/70 bg-primary/5"
-                        : "border-border/60",
-                    )}
-                  >
-                    <div className="flex items-center justify-between gap-2.5">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        {item.artworkUrl ? (
-                          <img
-                            src={item.artworkUrl}
-                            alt={item.title}
-                            className="size-10 shrink-0 border border-white/10 object-cover"
-                          />
-                        ) : null}
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <p className="truncate text-xs font-bold text-foreground">
-                              {item.title}
-                            </p>
-                            {analysis && (analysis.version ?? 1) < 2 ? (
-                              <span className="shrink-0 border border-amber-500/40 bg-amber-500/10 px-1 text-[0.58rem] font-semibold text-amber-300">
-                                v1
-                              </span>
-                            ) : null}
-                          </div>
-                          {editingBpmTrackId === item.id ? (
-                            <div className="mt-1 flex items-center gap-1">
-                              <input
-                                type="number"
-                                min={60}
-                                max={350}
-                                value={editingBpmValue}
-                                onChange={(e) => setEditingBpmValue(Number(e.target.value) || 200)}
-                                className="w-16 border border-primary/60 bg-background px-1.5 py-0.5 text-[0.68rem]"
-                              />
-                              <button
-                                type="button"
-                                disabled={isSavingMeta}
-                                onClick={() => void handleToggleBpmLock(item, editingBpmValue)}
-                                className="border border-primary/50 bg-primary/20 px-1.5 py-0.5 text-[0.62rem] font-semibold text-primary-foreground"
-                              >
-                                Lock
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingBpmTrackId(null)}
-                                className="text-[0.62rem] text-muted-foreground hover:text-foreground"
-                              >
-                                Cancel
-                              </button>
-                            </div>
-                          ) : (
-                            <p className="flex flex-wrap items-center gap-1 text-[0.68rem] text-muted-foreground">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingBpmTrackId(item.id);
-                                  setEditingBpmValue(
-                                    Math.round(analysis?.bpm ?? item.bpm ?? 200),
-                                  );
-                                }}
-                                title="Click to set & lock BPM manually"
-                                className={cn(
-                                  "inline-flex items-center gap-0.5 font-semibold hover:text-foreground",
-                                  analysis?.bpmLocked
-                                    ? "text-amber-300"
-                                    : isMultiBpm
-                                      ? "text-fuchsia-300"
-                                      : "text-foreground/85",
-                                )}
-                              >
-                                {analysis?.bpmLocked ? (
-                                  <IconLock className="size-2.5" />
-                                ) : null}
-                                {bpmDisplay}
-                              </button>
-                              <span>• {item.albumOrChapter || "Single"}</span>
-                              {analysis ? <span>• {formatSec(analysis.durationSec)}</span> : null}
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        {analysis ? (
-                          <Button
-                            size="icon-xs"
-                            variant="ghost"
-                            disabled={isSavingMeta}
-                            onClick={() => void handleToggleBpmLock(item)}
-                            title={
-                              analysis.bpmLocked
-                                ? "BPM is locked (click to unlock auto-detection)"
-                                : "Lock detected BPM"
-                            }
-                          >
-                            {analysis.bpmLocked ? (
-                              <IconLock className="size-3.5 text-amber-300" />
-                            ) : (
-                              <IconLockOpen className="size-3.5 text-muted-foreground" />
-                            )}
-                          </Button>
-                        ) : null}
-                        {hasAudio ? (
-                          <Button
-                            size="icon-xs"
-                            variant="ghost"
-                            disabled={isAnalyzing}
-                            onClick={() => void handleAnalyzeTrack(item.id, item.title)}
-                            title="Re-analyze BPM, beat grid, drops & kick switches (Audio Brain v2)"
-                          >
-                            {isAnalyzing ? (
-                              <IconLoader2 className="size-3.5 animate-spin text-primary" />
-                            ) : (
-                              <IconWaveSine
-                                className={cn(
-                                  "size-3.5",
-                                  analysis && (analysis.version ?? 1) >= 2
-                                    ? "text-emerald-400"
-                                    : analysis
-                                      ? "text-amber-400"
-                                      : "text-muted-foreground",
-                                )}
-                              />
-                            )}
-                          </Button>
-                        ) : null}
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() => handleEditItem(item)}
-                          title="Edit track"
-                        >
-                          <IconEdit className="size-3.5" />
-                        </Button>
-                        <Button
-                          size="icon-xs"
-                          variant="ghost"
-                          onClick={() => void handleDeleteItem(item.id)}
-                          title="Delete track"
-                        >
-                          <IconTrash className="size-3.5 text-destructive" />
-                        </Button>
-                      </div>
-                    </div>
-
-                    {analysis ? (
-                      <div className="space-y-1.5 border-t border-border/40 pt-2">
-                        {/* Clickable Waveform Bar with Drop / Kick Switch / Kickroll highlights */}
-                        <div className="flex h-6 items-end gap-[1px] overflow-hidden bg-card/40 px-1 py-0.5">
-                          {analysis.energyEnvelope.slice(0, 80).map((amp, idx) => {
-                            const totalBars = Math.max(
-                              1,
-                              Math.min(80, analysis.energyEnvelope.length),
-                            );
-                            const barTime = (idx / totalBars) * analysis.durationSec;
-                            const stepSec = analysis.durationSec / totalBars;
-                            const hasHighlight = analysis.drops.some(
-                              (d) =>
-                                (d.kind ?? "drop") !== "drop" &&
-                                Math.abs(barTime - d.dropImpactSec) <= Math.max(1.2, stepSec),
-                            );
-                            const inDrop = analysis.drops.some(
-                              (d) =>
-                                (d.kind ?? "drop") === "drop" &&
-                                barTime >= d.dropImpactSec &&
-                                barTime <= d.endSec,
-                            );
-                            return (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() =>
-                                  handleAuditionTimestamp(
-                                    item,
-                                    barTime,
-                                    `wave-${idx}`,
-                                    "Waveform",
-                                    0,
-                                  )
-                                }
-                                title={`Play from ${formatSec(barTime)}`}
-                                style={{ height: `${Math.max(12, Math.round(amp * 100))}%` }}
-                                className={cn(
-                                  "flex-1 cursor-pointer rounded-[1px] transition-opacity hover:opacity-100",
-                                  hasHighlight
-                                    ? "bg-fuchsia-400"
-                                    : inDrop
-                                      ? "bg-primary"
-                                      : "bg-muted-foreground/35",
-                                )}
-                              />
-                            );
-                          })}
-                        </div>
-
-                        {/* Unlimited Color-Coded Auditionable Markers */}
-                        <div className="flex flex-wrap items-center gap-1 text-[0.63rem] text-muted-foreground">
-                          <span className="border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-300">
-                            {analysis.barsSec.length} bars
-                          </span>
-                          {analysis.drops.map((d, i) => {
-                            const isHighlight = (d.kind ?? "drop") !== "drop";
-                            const markerKey = d.id || `${d.kind ?? "drop"}-${i}-${d.dropImpactSec}`;
-                            const isPlayingThis =
-                              auditioning?.trackId === item.id &&
-                              auditioning.markerKey === markerKey;
-                            const pillStyle = isHighlight
-                              ? isPlayingThis
-                                ? "border-fuchsia-400 bg-fuchsia-500/35 text-white"
-                                : "border-fuchsia-500/45 bg-fuchsia-500/12 text-fuchsia-200 hover:bg-fuchsia-500/25"
-                              : isPlayingThis
-                                ? "border-primary bg-primary/40 text-white"
-                                : "border-primary/40 bg-primary/12 text-primary-foreground hover:bg-primary/25";
-
-                            const shortPrefix = isHighlight
-                              ? "Highlight"
-                              : d.label.replace(/\s*\/\s*Kick Switch/i, "");
-
-                            return (
-                              <span
-                                key={markerKey}
-                                className={cn(
-                                  "inline-flex items-center border transition-colors",
-                                  pillStyle,
-                                )}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleAuditionTimestamp(
-                                      item,
-                                      d.dropImpactSec,
-                                      markerKey,
-                                      shortPrefix,
-                                    )
-                                  }
-                                  title={`Audition ${shortPrefix} (${formatSec(d.dropImpactSec)}, plays 2s early)`}
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 cursor-pointer"
-                                >
-                                  {isPlayingThis ? (
-                                    <IconPlayerStop className="size-2.5 shrink-0" />
-                                  ) : (
-                                    <IconPlayerPlay className="size-2.5 shrink-0 opacity-70" />
-                                  )}
-                                  <span>
-                                    {shortPrefix}
-                                    {isMultiBpm && d.bpm ? ` · ${d.bpm}` : ""}:{" "}
-                                    {formatSec(d.dropImpactSec)}
-                                  </span>
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isSavingMeta}
-                                  onClick={() => void handleRemoveMarker(item, d.id, i)}
-                                  title="Remove marker"
-                                  className="border-l border-current/20 px-1 py-0.5 opacity-60 hover:opacity-100"
-                                >
-                                  ×
-                                </button>
-                              </span>
-                            );
-                          })}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAddingMarkerTrackId(
-                                addingMarkerTrackId === item.id ? null : item.id,
-                              );
-                              setNewMarkerTimeInput("");
-                            }}
-                            title="Add manual Drop or Highlight marker"
-                            className="inline-flex items-center gap-0.5 border border-dashed border-border/70 px-1.5 py-0.5 text-muted-foreground hover:border-primary/60 hover:text-foreground"
-                          >
-                            <IconPlus className="size-2.5" />
-                            <span>Marker</span>
-                          </button>
-                        </div>
-
-                        {addingMarkerTrackId === item.id ? (
-                          <div className="flex flex-wrap items-center gap-1.5 border border-primary/35 bg-card/60 p-1.5 text-[0.65rem]">
-                            <select
-                              value={newMarkerKind}
-                              onChange={(e) =>
-                                setNewMarkerKind(e.target.value as TrackSectionKind)
-                              }
-                              className="border border-border/70 bg-background px-1.5 py-0.5 text-[0.65rem]"
-                            >
-                              <option value="drop">Drop</option>
-                              <option value="highlight">Highlight</option>
-                            </select>
-                            <input
-                              type="text"
-                              value={newMarkerTimeInput}
-                              onChange={(e) => setNewMarkerTimeInput(e.target.value)}
-                              placeholder="m:ss (e.g. 1:15)"
-                              className="w-24 border border-border/70 bg-background px-1.5 py-0.5 font-mono text-[0.65rem]"
-                            />
-                            <button
-                              type="button"
-                              disabled={isSavingMeta}
-                              onClick={() => void handleAddManualMarker(item)}
-                              className="border border-primary/50 bg-primary/20 px-2 py-0.5 font-semibold text-primary-foreground hover:bg-primary/35"
-                            >
-                              Add
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setAddingMarkerTrackId(null)}
-                              className="px-1 text-muted-foreground hover:text-foreground"
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : hasAudio ? (
-                      <div className="flex items-center justify-between border-t border-border/40 pt-1.5 text-[0.65rem] text-muted-foreground">
-                        <span>Not analyzed yet</span>
-                        <button
-                          type="button"
-                          disabled={isAnalyzing}
-                          onClick={() => void handleAnalyzeTrack(item.id, item.title)}
-                          className="font-semibold text-primary hover:underline"
-                        >
-                          {isAnalyzing ? "Analyzing..." : "Analyze beats & drops →"}
-                        </button>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+              <Button type="submit" size="sm" disabled={isSavingTrack || isUploadingMaster}>
+                {isSavingTrack ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
+                <span>{editingItemId ? "Update Track" : "Save Track"}</span>
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {/* ====================================================================
-          4. SAVED HASHTAG PACKS
+          DIALOG: CONFIGURE SOCIAL CHANNEL
           ==================================================================== */}
-      <Card className="border border-border/70 bg-card/45">
-        <CardHeader className="pb-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle className="text-base">
-                Saved Hashtag Packs ({hashtagPresets.length})
-              </CardTitle>
-              <CardDescription className="text-xs">
-                1-tap tag bundles available inside Quick Tweak.
-              </CardDescription>
-            </div>
-            <Button size="xs" variant="outline" onClick={() => setShowAddPreset((v) => !v)}>
-              <IconPlus className="size-3.5" />
-              New Pack
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          {showAddPreset ? (
-            <form
-              onSubmit={handleCreatePreset}
-              className="flex flex-wrap gap-2 border border-primary/35 bg-background/80 p-3"
-            >
-              <input
-                type="text"
-                required
-                value={presetName}
-                onChange={(e) => setPresetName(e.target.value)}
-                placeholder="Pack name (e.g., Zaag Core)"
-                className="flex-1 min-w-36 border border-border/70 bg-card/50 px-2.5 py-1 text-xs"
-              />
-              <input
-                type="text"
-                required
-                value={presetTagsInput}
-                onChange={(e) => setPresetTagsInput(e.target.value)}
-                placeholder="#uptempohardcore #zaagkick #harddance"
-                className="flex-2 min-w-52 border border-border/70 bg-card/50 px-2.5 py-1 text-xs"
-              />
-              <Button type="submit" size="xs">
-                Save Pack
-              </Button>
-            </form>
-          ) : null}
+      <Dialog
+        open={Boolean(configuringPlatform)}
+        onOpenChange={(open) => !open && setConfiguringPlatform(null)}
+      >
+        <DialogContent className="border border-border/80 bg-popover/98 sm:max-w-lg">
+          {configuringPlatform ? (
+            <>
+              <DialogHeader>
+                <DialogTitle className="text-base font-bold">
+                  Configure {PLATFORM_META[configuringPlatform].label}
+                </DialogTitle>
+                <DialogDescription className="text-xs leading-relaxed">
+                  {PLATFORM_SETUP_GUIDES[configuringPlatform].helperText}
+                </DialogDescription>
+              </DialogHeader>
 
-          {hashtagPresets.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No saved hashtag packs yet.</p>
-          ) : (
-            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {hashtagPresets.map((preset) => (
-                <div
-                  key={preset.id}
-                  className="flex items-center justify-between gap-2 border border-border/60 bg-background/60 p-2.5 text-xs"
-                >
-                  <div className="min-w-0">
-                    <p className="font-bold text-foreground">{preset.name}</p>
-                    <p className="truncate text-[0.68rem] text-muted-foreground">
-                      {preset.tags.join(" ")}
-                    </p>
+              <form onSubmit={handleSaveConnection} className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border border-border/70 bg-background/60 px-3 py-2 text-xs">
+                  <div className="min-w-0 flex-1">
+                    <span className="font-semibold text-muted-foreground">Redirect URI: </span>
+                    <code className="block truncate font-mono text-[0.7rem] text-foreground">
+                      {typeof window !== "undefined"
+                        ? `${window.location.origin}/api/socials/oauth/${configuringPlatform}`
+                        : `http://localhost:3000/api/socials/oauth/${configuringPlatform}`}
+                    </code>
                   </div>
                   <Button
-                    size="icon-xs"
-                    variant="ghost"
-                    onClick={() => void handleDeletePreset(preset.id)}
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      const uri =
+                        typeof window !== "undefined"
+                          ? `${window.location.origin}/api/socials/oauth/${configuringPlatform}`
+                          : `http://localhost:3000/api/socials/oauth/${configuringPlatform}`;
+                      void navigator.clipboard.writeText(uri);
+                      toast.success("Copied OAuth Redirect URI");
+                    }}
                   >
-                    <IconTrash className="size-3.5 text-destructive" />
+                    <IconCopy className="size-3.5" />
+                    <span>Copy</span>
                   </Button>
                 </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-conn-handle`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Display Handle / Name *
+                    </label>
+                    <input
+                      id={`${idPrefix}-conn-handle`}
+                      type="text"
+                      required
+                      value={connAccountName}
+                      onChange={(e) => setConnAccountName(e.target.value)}
+                      placeholder="@lilsbd"
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-conn-ext-id`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      {PLATFORM_SETUP_GUIDES[configuringPlatform].idLabel} *
+                    </label>
+                    <input
+                      id={`${idPrefix}-conn-ext-id`}
+                      type="text"
+                      required
+                      value={connExternalId}
+                      onChange={(e) => setConnExternalId(e.target.value)}
+                      placeholder={PLATFORM_SETUP_GUIDES[configuringPlatform].idPlaceholder}
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-conn-token`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      {PLATFORM_SETUP_GUIDES[configuringPlatform].tokenLabel}{" "}
+                      {connections.some((c) => c.platform === configuringPlatform)
+                        ? "(blank = keep)"
+                        : "*"}
+                    </label>
+                    <input
+                      id={`${idPrefix}-conn-token`}
+                      type="password"
+                      value={connAccessToken}
+                      onChange={(e) => setConnAccessToken(e.target.value)}
+                      placeholder="Paste access token..."
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-conn-refresh`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Refresh Token (optional)
+                    </label>
+                    <input
+                      id={`${idPrefix}-conn-refresh`}
+                      type="password"
+                      value={connRefreshToken}
+                      onChange={(e) => setConnRefreshToken(e.target.value)}
+                      placeholder="Auto-renews access token..."
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {configuringPlatform === "tiktok" ? (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-tiktok-mode`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      TikTok Delivery Mode
+                    </label>
+                    <StudioSelect
+                      id={`${idPrefix}-tiktok-mode`}
+                      value={connTiktokMode}
+                      onChange={(e) => setConnTiktokMode(e.target.value as "inbox" | "direct")}
+                    >
+                      <option value="inbox">Inbox Draft Push (no app audit required)</option>
+                      <option value="direct">Direct Public Post (requires audited app)</option>
+                    </StudioSelect>
+                  </div>
+                ) : null}
+
+                {configuringPlatform === "youtube_shorts" ? (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-yt-privacy`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Default YouTube Shorts Visibility
+                    </label>
+                    <StudioSelect
+                      id={`${idPrefix}-yt-privacy`}
+                      value={connYoutubePrivacy}
+                      onChange={(e) =>
+                        setConnYoutubePrivacy(
+                          e.target.value as "public" | "unlisted" | "private",
+                        )
+                      }
+                    >
+                      <option value="public">Public (verified Google project)</option>
+                      <option value="unlisted">Unlisted</option>
+                      <option value="private">Private (unverified project default)</option>
+                    </StudioSelect>
+                  </div>
+                ) : null}
+
+                <p className="text-[0.68rem] text-muted-foreground">
+                  Tip: Set {PLATFORM_SETUP_GUIDES[configuringPlatform].oauthEnvHint} in your
+                  environment for 1-click OAuth.
+                </p>
+
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setConfiguringPlatform(null)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button type="submit" size="sm" disabled={isSavingConnection}>
+                    {isSavingConnection ? (
+                      <IconLoader2 className="size-4 animate-spin" />
+                    ) : (
+                      <IconCheck className="size-4" />
+                    )}
+                    <span>{isSavingConnection ? "Saving..." : "Save Channel"}</span>
+                  </Button>
+                </DialogFooter>
+              </form>
+            </>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       {/* ====================================================================
-          5. STORAGE METER, CONVEYOR-BELT CLEANUP & COOLIFY READINESS
+          CONFIRMATION DIALOGS FOR DESTRUCTIVE ACTIONS
           ==================================================================== */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        {storageStats ? (
-          <Card className="border border-border/70 bg-card/45">
-            <CardHeader className="pb-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <CardTitle className="text-base">
-                    Storage & Conveyor-Belt Retention
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    Mode:{" "}
-                    <strong>
-                      {storageStats.storageMode === "s3_r2"
-                        ? "Cloudflare R2 / S3"
-                        : "Local Hetzner NVMe"}
-                    </strong>{" "}
-                    • Auto-cleans every 12h
-                  </CardDescription>
-                </div>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  disabled={isRunningCleanup}
-                  onClick={() => void handleRunCleanupNow()}
-                >
-                  {isRunningCleanup ? (
-                    <IconLoader2 className="size-3.5 animate-spin" />
-                  ) : (
-                    <IconTrash className="size-3.5" />
-                  )}
-                  <span>{isRunningCleanup ? "Cleaning..." : "Run Cleanup Now"}</span>
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {(() => {
-                const capBytes = Math.max(1, storageCapGb) * 1024 * 1024 * 1024;
-                const pct = Math.min(100, Math.round((storageStats.totalBytes / capBytes) * 100));
-                return (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-foreground">
-                        {formatMb(storageStats.totalBytes)} used
-                      </span>
-                      <span className="text-muted-foreground">
-                        Cap: {storageCapGb} GB ({pct}%)
-                      </span>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden bg-muted">
-                      <div
-                        className={cn(
-                          "h-full transition-all",
-                          pct >= 85 ? "bg-rose-400" : pct >= 60 ? "bg-amber-400" : "bg-primary",
-                        )}
-                        style={{ width: `${Math.max(2, pct)}%` }}
-                      />
-                    </div>
-                  </div>
-                );
-              })()}
+      <ConfirmActionDialog
+        open={Boolean(disconnectingPlatform)}
+        onOpenChange={(open) => !open && setDisconnectingPlatform(null)}
+        title={
+          disconnectingPlatform
+            ? `Disconnect ${PLATFORM_META[disconnectingPlatform].label}?`
+            : "Disconnect channel?"
+        }
+        description="Stored OAuth tokens will be removed and scheduled posts will no longer publish to this channel until you reconnect."
+        confirmLabel="Disconnect"
+        variant="destructive"
+        isPending={isDisconnecting}
+        onConfirm={confirmDisconnect}
+      />
 
-              <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
-                {(
-                  [
-                    ["raw", "Raw Takes"],
-                    ["rendered", "Final Renders"],
-                    ["masters", "Demo Masters"],
-                    ["thumbs", "Thumbnails"],
-                  ] as const
-                ).map(([ns, label]) => {
-                  const info = storageStats.byNamespace[ns] ?? { files: 0, bytes: 0 };
-                  return (
-                    <div
-                      key={ns}
-                      className="border border-border/60 bg-background/60 p-2 text-center"
-                    >
-                      <p className="text-[0.64rem] text-muted-foreground">{label}</p>
-                      <p className="font-bold text-foreground">{formatMb(info.bytes)}</p>
-                      <p className="text-[0.62rem] text-muted-foreground">{info.files} file(s)</p>
-                    </div>
-                  );
-                })}
-              </div>
-            </CardContent>
-          </Card>
-        ) : null}
+      <ConfirmActionDialog
+        open={Boolean(trackToDelete)}
+        onOpenChange={(open) => !open && setTrackToDelete(null)}
+        title="Remove track from catalog?"
+        description={`"${trackToDelete?.title || "This track"}" and its cached beat grid / drop markers will be removed from your studio catalog.`}
+        confirmLabel="Remove Track"
+        variant="destructive"
+        isPending={isDeletingTrack}
+        onConfirm={confirmDeleteTrack}
+      />
 
-        {diagnostics ? (
-          <Card className="border border-border/70 bg-card/45">
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base">Production Readiness Diagnostics</CardTitle>
-              <CardDescription className="text-xs">
-                Live checks for Coolify / Hetzner auto-editing and multi-platform publishing.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="space-y-2 text-xs">
-              {[
-                {
-                  ok: diagnostics.ffmpegAvailable,
-                  label: "Native FFmpeg & ffprobe",
-                  detail: diagnostics.ffmpegAvailable
-                    ? "Installed & ready for audio sync + 1080×1920 rendering"
-                    : "Not found in PATH — install ffmpeg in Docker image",
-                },
-                {
-                  ok: diagnostics.geminiConfigured,
-                  label: `Gemini AI Director (${diagnostics.geminiModel})`,
-                  detail: diagnostics.geminiConfigured
-                    ? "API key active (360p @ 2fps token-efficient proxy)"
-                    : "Optional: set GEMINI_API_KEY in .env (DSP fallback active)",
-                },
-                {
-                  ok: diagnostics.publicHttpsReady,
-                  label: "Public HTTPS URL (Instagram Reels requirement)",
-                  detail: diagnostics.publicHttpsReady
-                    ? diagnostics.publicBaseUrl
-                    : `Currently ${diagnostics.publicBaseUrl} — set PUBLIC_APP_URL=https://... in Coolify for IG Reels`,
-                },
-                {
-                  ok: diagnostics.storageMode === "s3_r2" || true,
-                  label: "Media Storage Adapter",
-                  detail:
-                    diagnostics.storageMode === "s3_r2"
-                      ? "Cloudflare R2 / S3 active"
-                      : "Local NVMe active (flip to Cloudflare R2 anytime via S3_* env vars)",
-                },
-                {
-                  ok: Boolean(diagnostics.cronSecretConfigured),
-                  label: "Unattended Cron Heartbeat (/api/socials/cron)",
-                  detail: diagnostics.cronSecretConfigured
-                    ? "CRON_SECRET set — worker auto-boots on server start + accepts Bearer/secret pings"
-                    : "Worker auto-boots on startup. Set CRON_SECRET in Coolify to enable external POST /api/socials/cron pings",
-                },
-                {
-                  ok: Boolean(diagnostics.discordWebhookConfigured),
-                  label: "Discord Autopilot Alerts",
-                  detail: diagnostics.discordWebhookConfigured
-                    ? "Webhook configured for held clips, failures, TikTok drafts & expiring tokens"
-                    : "Optional: paste a Discord webhook URL above to get phone pings while away",
-                },
-              ].map((row, idx) => (
-                <div
-                  key={idx}
-                  className="flex items-start justify-between gap-3 border border-border/50 bg-background/60 p-2.5"
-                >
-                  <div className="min-w-0">
-                    <p className="font-semibold text-foreground">{row.label}</p>
-                    <p className="text-[0.68rem] text-muted-foreground">{row.detail}</p>
-                  </div>
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      "shrink-0 text-[0.62rem]",
-                      row.ok
-                        ? "border-emerald-500/40 text-emerald-300"
-                        : "border-amber-500/40 text-amber-200",
-                    )}
-                  >
-                    {row.ok ? "Ready" : "Action"}
-                  </Badge>
-                </div>
-              ))}
-            </CardContent>
-          </Card>
-        ) : null}
-      </div>
+      <ConfirmActionDialog
+        open={Boolean(presetToDelete)}
+        onOpenChange={(open) => !open && setPresetToDelete(null)}
+        title="Delete hashtag pack?"
+        description={`"${presetToDelete?.name || "This pack"}" will be removed from your saved presets.`}
+        confirmLabel="Delete Pack"
+        variant="destructive"
+        isPending={isDeletingPreset}
+        onConfirm={confirmDeletePreset}
+      />
     </div>
   );
 }

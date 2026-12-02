@@ -136,6 +136,7 @@ body {
 }
 
 .dark {
+  color-scheme: dark;
   --background: oklch(0.15 0.01 286);
   --foreground: oklch(0.98 0.01 293);
   --card: oklch(0.21 0.012 286);

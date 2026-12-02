@@ -195,10 +195,18 @@ export async function runMediaLifecycleCleanup(options?: {
 
       for (const clip of clips) {
         const bytes = getManagedLocalByteSize(clip.storageKey) || clip.sizeBytes || 0;
-        await deleteMediaObject(clip.storageKey).catch(() => {});
         await db.delete(socialRawClips).where(eq(socialRawClips.id, clip.id));
+        // Only delete the underlying media object if no other post still references this shared raw take
+        const remainingRefs = await db
+          .select({ id: socialRawClips.id })
+          .from(socialRawClips)
+          .where(eq(socialRawClips.storageKey, clip.storageKey))
+          .limit(1);
+        if (remainingRefs.length === 0) {
+          await deleteMediaObject(clip.storageKey).catch(() => {});
+          summary.bytesFreed += bytes;
+        }
         summary.rawClipsDeleted++;
-        summary.bytesFreed += bytes;
       }
 
       await db

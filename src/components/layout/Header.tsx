@@ -119,7 +119,7 @@ function ListenNowPanel({
           <p className="mt-3 truncate text-lg md:text-xl font-bold">
             {latestSong?.title ?? m["header.no_song_title"]()}
           </p>
-          <p className="truncate text-sm text-background text-foreground">
+          <p className="truncate text-sm text-foreground/80">
             {latestSong?.artists.join(" & ") ?? m["header.no_song_description"]()}
           </p>
         </div>

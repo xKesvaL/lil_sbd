@@ -1,14 +1,20 @@
 import {
   IconAlertTriangle,
+  IconArrowRight,
   IconArrowsShuffle,
   IconBolt,
   IconCalendarClock,
+  IconCamera,
   IconCheck,
+  IconChevronDown,
+  IconDeviceFloppy,
   IconDisc,
   IconEdit,
   IconLoader2,
+  IconPlus,
   IconRefresh,
   IconRocket,
+  IconShieldCheck,
   IconSparkles,
   IconTrash,
   IconUpload,
@@ -17,10 +23,11 @@ import {
   IconWaveSine,
   IconX,
 } from "@tabler/icons-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "#/components/ui/badge";
 import { Button } from "#/components/ui/button";
+import { Switch } from "#/components/ui/switch";
 import type {
   ArtistCatalogItemRecord,
   ArtistProfileRecord,
@@ -33,9 +40,11 @@ import type {
 } from "#/db/schema";
 import { cn } from "#/lib/utils";
 import {
+  approveAllReviewPostsServerFn,
   approveReviewPostServerFn,
   createAutoEditPostServerFn,
   createAutopilotDraftServerFn,
+  createContentPackServerFn,
   deleteSocialPostServerFn,
   publishPostNowServerFn,
   rerenderPostServerFn,
@@ -47,7 +56,15 @@ import {
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
   type SafeSocialConnection,
+  type SettingsSection,
 } from "./social-constants";
+import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
+import {
+  InAppCameraStudio,
+  type PackCountOption,
+  type RecordedTakePayload,
+  type StudioOutputBehavior,
+} from "./in-app-camera-studio";
 
 interface CreateReviewTabProps {
   profile: ArtistProfileRecord;
@@ -60,7 +77,7 @@ interface CreateReviewTabProps {
   nextAvailableSlot: string;
   geminiStatus?: { configured: boolean; model: string };
   onRefresh: () => Promise<void>;
-  onNavigateTab: (tab: "queue" | "settings") => void;
+  onNavigateTab: (tab: "queue" | "settings", section?: SettingsSection) => void;
 }
 
 const PRESET_LABELS: Record<EditPreset, { label: string; hint: string }> = {
@@ -122,22 +139,35 @@ function ReviewInboxCard({
   lastFailedJob?: BackgroundJobRecord;
   onRefresh: () => Promise<void>;
 }) {
-  const [title, setTitle] = useState(post.title);
-  const [caption, setCaption] = useState(post.captionEn || post.captionFr || "");
-  const [hashtags, setHashtags] = useState<string[]>(post.hashtags ?? []);
-  const [customTag, setCustomTag] = useState("");
-  const [platforms, setPlatforms] = useState<PublishablePlatform[]>(() => {
+  const idPrefix = useId();
+  const initialCaption = post.captionEn || post.captionFr || "";
+  const initialHashtags = post.hashtags ?? [];
+  const initialPlatforms: PublishablePlatform[] = (() => {
     const valid = (post.platforms ?? []).filter((p): p is PublishablePlatform =>
       PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform),
     );
     return valid.length > 0 ? valid : ["youtube_shorts", "instagram_reels", "tiktok"];
-  });
+  })();
+
+  const [title, setTitle] = useState(post.title);
+  const [caption, setCaption] = useState(initialCaption);
+  const [hashtags, setHashtags] = useState<string[]>(initialHashtags);
+  const [customTag, setCustomTag] = useState("");
+  const [platforms, setPlatforms] = useState<PublishablePlatform[]>(initialPlatforms);
   const [catalogItemId, setCatalogItemId] = useState(post.catalogItemId ?? "");
   const [scheduledForLocal, setScheduledForLocal] = useState(() =>
     toDateTimeLocal(post.scheduledFor),
   );
 
-  // Re-render / Auto-Edit tweak state
+  // Track last server snapshot so background polling NEVER wipes unsaved user typing
+  const serverCopySnapshot = JSON.stringify({
+    title: post.title,
+    caption: initialCaption,
+    hashtags: initialHashtags,
+  });
+  const lastServerSnapshotRef = useRef(serverCopySnapshot);
+  const tagInputRef = useRef<HTMLInputElement | null>(null);
+
   const primaryClip = postRawClips[0] ?? null;
   const [editPreset, setEditPreset] = useState<EditPreset>(post.editRecipe?.preset ?? "punchy");
   const [tweakOffsetSec, setTweakOffsetSec] = useState<string>(
@@ -150,7 +180,10 @@ function ReviewInboxCard({
   );
   const [tweakDurationSec, setTweakDurationSec] = useState<string>(
     post.editRecipe
-      ? Math.max(4, Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)).toString()
+      ? Math.max(
+          4,
+          Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec),
+        ).toString()
       : "18",
   );
   const [burnHookOverlay, setBurnHookOverlay] = useState<boolean>(
@@ -166,19 +199,37 @@ function ReviewInboxCard({
   const [isSaving, setIsSaving] = useState(false);
   const [isRerendering, setIsRerendering] = useState(false);
   const [isRerollingCopy, setIsRerollingCopy] = useState(false);
+  const [isDiscarding, setIsDiscarding] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
 
-  // Keep synced copy, offset & recipe fields fresh after AI Director or re-roll finishes
+  const isDirty =
+    title !== post.title ||
+    caption !== initialCaption ||
+    JSON.stringify(hashtags) !== JSON.stringify(initialHashtags) ||
+    JSON.stringify([...platforms].sort()) !== JSON.stringify([...initialPlatforms].sort()) ||
+    catalogItemId !== (post.catalogItemId ?? "") ||
+    scheduledForLocal !== toDateTimeLocal(post.scheduledFor);
+
+  // Sync only when server copy genuinely changes (e.g. AI Director or Re-roll finished)
   useEffect(() => {
-    setTitle(post.title);
-    setCaption(post.captionEn || post.captionFr || "");
-    setHashtags(post.hashtags ?? []);
-  }, [post.title, post.captionEn, post.captionFr, post.hashtags]);
+    if (serverCopySnapshot !== lastServerSnapshotRef.current) {
+      lastServerSnapshotRef.current = serverCopySnapshot;
+      setTitle(post.title);
+      setCaption(post.captionEn || post.captionFr || "");
+      setHashtags(post.hashtags ?? []);
+    }
+  }, [serverCopySnapshot, post.title, post.captionEn, post.captionFr, post.hashtags]);
+
   useEffect(() => {
     if (post.editRecipe) {
       setEditPreset(post.editRecipe.preset);
       setTweakStartSec(post.editRecipe.masterStartSec.toFixed(1));
       setTweakDurationSec(
-        Math.max(4, Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)).toString(),
+        Math.max(
+          4,
+          Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec),
+        ).toString(),
       );
       setBurnHookOverlay(post.editRecipe.burnHookOverlay);
       if (post.editRecipe.hookOverlayText) {
@@ -195,6 +246,7 @@ function ReviewInboxCard({
 
   const track = catalog.find((c) => c.id === catalogItemId) ?? null;
   const connectedPlatforms = new Set(connections.map((c) => c.platform));
+  const linkedSelectedTargets = platforms.filter((p) => connectedPlatforms.has(p));
   const isProcessing = post.reviewStatus === "processing" || Boolean(activeJob);
   const isFailed = post.reviewStatus === "failed";
 
@@ -254,7 +306,8 @@ function ReviewInboxCard({
       setEditPreset(targetPreset);
       const parsedOffset = tweakOffsetSec.trim() !== "" ? Number(tweakOffsetSec) : undefined;
       const parsedStart = tweakStartSec.trim() !== "" ? Number(tweakStartSec) : undefined;
-      const parsedDuration = tweakDurationSec.trim() !== "" ? Number(tweakDurationSec) : undefined;
+      const parsedDuration =
+        tweakDurationSec.trim() !== "" ? Number(tweakDurationSec) : undefined;
 
       await rerenderPostServerFn({
         data: {
@@ -263,7 +316,9 @@ function ReviewInboxCard({
           ...(parsedOffset !== undefined && Number.isFinite(parsedOffset)
             ? { overrideOffsetSec: parsedOffset }
             : {}),
-          ...(overridePreset === undefined && parsedStart !== undefined && Number.isFinite(parsedStart)
+          ...(overridePreset === undefined &&
+          parsedStart !== undefined &&
+          Number.isFinite(parsedStart)
             ? { overrideMasterStartSec: parsedStart }
             : {}),
           ...(overridePreset === undefined &&
@@ -304,9 +359,9 @@ function ReviewInboxCard({
   };
 
   const handlePublishNow = async () => {
-    const linkedTargets = platforms.filter((p) => connectedPlatforms.has(p));
-    if (linkedTargets.length === 0) {
-      toast.error("Connect at least one selected platform in Tracks & Settings first.");
+    if (linkedSelectedTargets.length === 0) {
+      toast.error("Connect at least one selected channel in Tracks & Settings first.");
+      setConfirmPublishOpen(false);
       return;
     }
 
@@ -314,13 +369,14 @@ function ReviewInboxCard({
     try {
       await saveChanges(true);
       const res = await publishPostNowServerFn({
-        data: { postId: post.id, platforms: linkedTargets },
+        data: { postId: post.id, platforms: linkedSelectedTargets },
       });
       await onRefresh();
+      setConfirmPublishOpen(false);
       if (res.allSucceeded) {
         toast.success(`Published "${title}" live!`);
       } else if (res.anySucceeded) {
-        toast.success("Published to connected platform(s); check Queue for any errors.");
+        toast.success("Published to connected channel(s); check Queue for any errors.");
       } else {
         const firstErr = Object.values(res.deliveries).find((d) => d?.error)?.error;
         toast.error(firstErr || "Publishing failed");
@@ -333,12 +389,16 @@ function ReviewInboxCard({
   };
 
   const handleDiscard = async () => {
+    setIsDiscarding(true);
     try {
       await deleteSocialPostServerFn({ data: { id: post.id } });
       await onRefresh();
+      setConfirmDiscardOpen(false);
       toast.success("Discarded draft");
     } catch {
       toast.error("Could not delete draft");
+    } finally {
+      setIsDiscarding(false);
     }
   };
 
@@ -349,8 +409,8 @@ function ReviewInboxCard({
       await onRefresh();
       toast.success(
         res.source === "gemini"
-          ? `Fresh copy generated by ${res.model}`
-          : "Generated fresh copy variation!",
+          ? "Generated fresh copy with AI Director"
+          : "Generated fresh copy variation",
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not re-roll copy");
@@ -364,7 +424,7 @@ function ReviewInboxCard({
     try {
       await rerollPostEditServerFn({ data: { postId: post.id } });
       await onRefresh();
-      toast.success("AI Director picking an alternate cut & re-rendering...");
+      toast.success("Picking an alternate cut & re-rendering...");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not re-roll edit");
     } finally {
@@ -400,7 +460,7 @@ function ReviewInboxCard({
       : null;
 
   return (
-    <div className="grid gap-4 border border-border/70 bg-card/45 p-4 backdrop-blur-md md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]">
+    <div className="grid gap-5 border border-border/75 bg-card/55 p-4 backdrop-blur-md md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]">
       {/* Left: Vertical 9:16 Video Preview */}
       <div className="flex flex-col gap-2">
         <div className="relative overflow-hidden border border-border/80 bg-black">
@@ -434,18 +494,18 @@ function ReviewInboxCard({
                       onClick={() => void handleRerender()}
                     >
                       <IconRefresh className="size-3.5" />
-                      Retry Render
+                      <span>Retry Render</span>
                     </Button>
                   ) : null}
                 </>
               ) : (
                 <>
-                  <IconLoader2 className="size-8 animate-spin text-primary" />
+                  <IconLoader2 className="size-8 animate-spin text-violet-300" />
                   <p className="font-semibold text-foreground">
                     {activeJob?.stageLabel || "Preparing auto-edit..."}
                   </p>
                   <p className="text-[0.68rem] text-muted-foreground">
-                    Syncing audio & rendering beat-synced 1080×1920 video
+                    Syncing audio &amp; rendering beat-synced 1080×1920 video
                   </p>
                 </>
               )}
@@ -453,12 +513,14 @@ function ReviewInboxCard({
           )}
 
           {activeJob ? (
-            <div className="absolute inset-x-0 bottom-0 bg-background/90 p-2.5 backdrop-blur-md">
+            <div className="absolute inset-x-0 bottom-0 bg-background/92 p-2.5 backdrop-blur-md">
               <div className="flex items-center justify-between text-[0.68rem]">
                 <span className="truncate font-semibold text-foreground">
                   {activeJob.stageLabel}
                 </span>
-                <span className="ml-2 shrink-0 font-mono text-primary">{activeJob.progress}%</span>
+                <span className="ml-2 shrink-0 font-mono font-semibold text-violet-300">
+                  {activeJob.progress}%
+                </span>
               </div>
               <div className="mt-1 h-1.5 w-full overflow-hidden bg-muted">
                 <div
@@ -470,8 +532,8 @@ function ReviewInboxCard({
           ) : null}
         </div>
 
-        <div className="flex items-center justify-between text-[0.68rem] text-muted-foreground">
-          <span className="truncate">
+        <div className="flex items-center justify-between gap-2 text-[0.68rem] text-muted-foreground">
+          <span className="truncate" title={post.videoFileName || primaryClip?.fileName || ""}>
             {post.videoFileName || primaryClip?.fileName || "Uploaded clip"}
           </span>
           {post.videoSizeBytes ? (
@@ -481,18 +543,18 @@ function ReviewInboxCard({
       </div>
 
       {/* Right: Quick Review Controls & 1-Tap Approve */}
-      <div className="flex flex-col justify-between gap-4">
-        <div className="space-y-3">
+      <div className="flex min-w-0 flex-col justify-between gap-4">
+        <div className="space-y-3.5">
           {/* Header Badges */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <Badge className="border-amber-500/40 bg-amber-500/15 text-[0.68rem] text-amber-200">
                 <IconCalendarClock className="mr-1 size-3" />
-                Auto-slot: {formatSlot(scheduledForLocal || post.scheduledFor)}
+                Slot: {formatSlot(scheduledForLocal || post.scheduledFor)}
               </Badge>
               {track ? (
                 <Badge variant="outline" className="text-[0.68rem]">
-                  <IconDisc className="mr-1 size-3 text-primary" />
+                  <IconDisc className="mr-1 size-3 text-violet-300" />
                   {track.title} ({track.bpm ?? 200} BPM)
                 </Badge>
               ) : null}
@@ -513,15 +575,18 @@ function ReviewInboxCard({
                 </Badge>
               ) : null}
               {isMultiTake ? (
-                <Badge className="border-fuchsia-500/40 bg-fuchsia-500/15 text-[0.65rem] text-fuchsia-200">
+                <Badge className="border-violet-400/40 bg-violet-500/15 text-[0.65rem] text-violet-200">
                   <IconArrowsShuffle className="mr-1 size-3" />
-                  {postRawClips.length} Angles{cutCount > 1 ? ` · ${cutCount} Beat Cuts` : ""}
+                  {postRawClips.length} Angles{cutCount > 1 ? ` · ${cutCount} Cuts` : ""}
                 </Badge>
               ) : null}
               {post.editRecipe ? (
-                <Badge variant="outline" className="border-primary/40 text-[0.65rem] text-primary">
+                <Badge
+                  variant="outline"
+                  className="border-violet-400/40 bg-primary/15 text-[0.65rem] text-violet-200"
+                >
                   <IconBolt className="mr-0.5 size-3" />
-                  {PRESET_LABELS[post.editRecipe.preset]?.label ?? post.editRecipe.preset} •{" "}
+                  {PRESET_LABELS[post.editRecipe.preset]?.label ?? post.editRecipe.preset} ·{" "}
                   {Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)}s
                 </Badge>
               ) : null}
@@ -530,12 +595,13 @@ function ReviewInboxCard({
             <div className="flex items-center gap-1">
               <Button size="xs" variant="ghost" onClick={() => setShowTweak((v) => !v)}>
                 <IconEdit className="size-3.5" />
-                <span>{showTweak ? "Hide Tweak" : "Quick Tweak"}</span>
+                <span>{showTweak ? "Hide Tweak" : "Tweak"}</span>
               </Button>
               <Button
                 size="icon-xs"
                 variant="ghost"
-                onClick={handleDiscard}
+                onClick={() => setConfirmDiscardOpen(true)}
+                aria-label="Discard draft"
                 title="Discard draft"
               >
                 <IconTrash className="size-3.5 text-destructive" />
@@ -544,38 +610,43 @@ function ReviewInboxCard({
           </div>
 
           {/* 1-Click Preset & AI Re-Roll Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-border/50 bg-background/50 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-border/55 bg-background/60 px-3 py-2 text-xs">
             {primaryClip ? (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
-                  <IconWand className="size-3.5 text-primary" />
-                  Beat FX:
+                  <IconWand className="size-3.5 text-violet-300" />
+                  <span>Beat FX</span>
                 </span>
-                {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
-                  const active = (post.editRecipe?.preset ?? editPreset) === p;
-                  return (
-                    <button
-                      key={p}
-                      type="button"
-                      disabled={isProcessing || isRerendering}
-                      onClick={() => void handleRerender(p)}
-                      className={cn(
-                        "border px-2 py-0.5 text-[0.68rem] font-semibold transition-colors",
-                        active
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-border/60 bg-card/50 text-muted-foreground hover:border-primary/50 hover:text-foreground",
-                      )}
-                    >
-                      {PRESET_LABELS[p].label}
-                    </button>
-                  );
-                })}
+                <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+                  {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
+                    const active = (post.editRecipe?.preset ?? editPreset) === p;
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        disabled={isProcessing || isRerendering}
+                        onClick={() => void handleRerender(p)}
+                        title={PRESET_LABELS[p].hint}
+                        className={cn(
+                          "cursor-pointer px-2.5 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {PRESET_LABELS[p].label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
-              <span className="text-[0.68rem] text-muted-foreground">Direct Upload</span>
+              <span className="text-[0.7rem] font-medium text-muted-foreground">
+                Direct Upload
+              </span>
             )}
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 size="xs"
@@ -586,7 +657,7 @@ function ReviewInboxCard({
                 {isRerollingCopy ? (
                   <IconLoader2 className="size-3 animate-spin" />
                 ) : (
-                  <IconSparkles className="size-3 text-primary" />
+                  <IconSparkles className="size-3 text-violet-300" />
                 )}
                 <span>Re-roll Copy</span>
               </Button>
@@ -598,7 +669,7 @@ function ReviewInboxCard({
                   disabled={isProcessing || isRerendering}
                   onClick={() => void handleShuffleMultiTakeCuts()}
                 >
-                  <IconArrowsShuffle className="size-3 text-fuchsia-300" />
+                  <IconArrowsShuffle className="size-3 text-violet-300" />
                   <span>Shuffle Cuts</span>
                 </Button>
               ) : null}
@@ -618,7 +689,7 @@ function ReviewInboxCard({
           </div>
 
           {isMultiTake && postRawClips.length > 1 ? (
-            <div className="flex flex-wrap items-center gap-1.5 text-[0.65rem]">
+            <div className="flex flex-wrap items-center gap-1.5 text-[0.68rem]">
               {postRawClips.map((c, idx) => {
                 const pct =
                   c.syncConfidence !== null && c.syncConfidence !== undefined
@@ -642,11 +713,11 @@ function ReviewInboxCard({
           {post.editRecipe?.autopilotEvaluation?.requested &&
           !post.editRecipe.autopilotEvaluation.approved &&
           post.editRecipe.autopilotEvaluation.holdReason ? (
-            <div className="flex items-start gap-2 border border-amber-500/45 bg-amber-500/12 px-2.5 py-2 text-[0.7rem] text-amber-100">
+            <div className="flex items-start gap-2 border border-amber-500/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-100">
               <IconAlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-300" />
               <div>
                 <span className="font-semibold text-amber-200">
-                  Held by Full Autopilot safety check:{" "}
+                  Held by Autopilot safety check:{" "}
                 </span>
                 <span>{post.editRecipe.autopilotEvaluation.holdReason}</span>
               </div>
@@ -654,12 +725,12 @@ function ReviewInboxCard({
           ) : null}
 
           {post.editRecipe?.aiDirector?.directorNotes ? (
-            <div className="flex items-start gap-2 border-l-2 border-primary/60 bg-primary/8 px-2.5 py-1.5 text-[0.68rem] text-muted-foreground">
-              <IconSparkles className="mt-0.5 size-3.5 shrink-0 text-primary" />
+            <div className="flex items-start gap-2 border-l-2 border-violet-400/70 bg-primary/10 px-3 py-2 text-xs text-muted-foreground">
+              <IconSparkles className="mt-0.5 size-3.5 shrink-0 text-violet-300" />
               <div>
                 <span className="font-semibold text-foreground">
                   {post.editRecipe.aiDirector.source === "gemini"
-                    ? `Gemini Director (${post.editRecipe.aiDirector.model})`
+                    ? "AI Director"
                     : "DSP Director"}
                   :{" "}
                 </span>
@@ -669,139 +740,206 @@ function ReviewInboxCard({
           ) : null}
 
           {/* Title */}
-          <input
-            type="text"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Video / YouTube Shorts title..."
-            className="w-full border border-border/70 bg-background/80 px-3 py-2 text-sm font-bold text-foreground focus:border-primary focus:outline-none"
-          />
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor={`${idPrefix}-title`}
+                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+              >
+                Title
+              </label>
+              <span
+                className={cn(
+                  "font-mono text-[0.65rem]",
+                  title.length > 100
+                    ? "text-rose-300"
+                    : title.length > 85
+                      ? "text-amber-300"
+                      : "text-muted-foreground/80",
+                )}
+              >
+                {title.length}/100
+              </span>
+            </div>
+            <input
+              id={`${idPrefix}-title`}
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Video / YouTube Shorts title..."
+              className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+            />
+          </div>
 
           {/* Caption */}
-          <div>
-            <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-              Caption
-            </label>
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <label
+                htmlFor={`${idPrefix}-caption`}
+                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+              >
+                Caption
+              </label>
+              <span className="font-mono text-[0.65rem] text-muted-foreground/80">
+                {caption.length} chars
+              </span>
+            </div>
             <textarea
+              id={`${idPrefix}-caption`}
               rows={3}
               value={caption}
               onChange={(e) => setCaption(e.target.value)}
               placeholder="Direct, human caption..."
-              className="mt-1 w-full resize-none border border-border/70 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground focus:border-primary focus:outline-none"
+              className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
             />
           </div>
 
           {/* Target Platform Toggles */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {PUBLISHABLE_PLATFORMS.map((p) => {
-              const meta = PLATFORM_META[p];
-              const active = platforms.includes(p);
-              const isLinked = connectedPlatforms.has(p);
-              return (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => togglePlatform(p)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 border px-2.5 py-1 text-xs font-medium transition-colors",
-                    active
-                      ? meta.badgeClass
-                      : "border-border/60 bg-background/40 text-muted-foreground opacity-60 hover:opacity-100",
-                  )}
-                >
-                  <meta.Icon className="size-3.5" />
-                  <span>{meta.shortLabel}</span>
-                  <span
+          <div className="space-y-1.5">
+            <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+              Publish To
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {PUBLISHABLE_PLATFORMS.map((p) => {
+                const meta = PLATFORM_META[p];
+                const active = platforms.includes(p);
+                const isLinked = connectedPlatforms.has(p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => togglePlatform(p)}
+                    title={
+                      isLinked
+                        ? `${meta.label} — Connected`
+                        : `${meta.label} — Not connected yet (link in Settings)`
+                    }
                     className={cn(
-                      "size-1.5 rounded-full",
-                      isLinked ? "bg-emerald-400" : "bg-slate-500",
+                      "inline-flex h-8 cursor-pointer items-center gap-1.5 border px-2.5 text-xs font-medium transition-colors",
+                      active
+                        ? meta.badgeClass
+                        : "border-border/65 bg-background/50 text-muted-foreground hover:border-border hover:text-foreground",
                     )}
-                    title={isLinked ? "Account connected" : "Account not connected yet"}
-                  />
-                </button>
-              );
-            })}
+                  >
+                    {active ? <IconCheck className="size-3 shrink-0" /> : null}
+                    <meta.Icon className="size-3.5 shrink-0" />
+                    <span>{meta.shortLabel}</span>
+                    {!isLinked ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                        title="Account not connected yet"
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Hashtags Preview */}
-          <div className="flex flex-wrap items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1.5">
             {hashtags.map((tag) => (
               <span
                 key={tag}
-                className="inline-flex items-center gap-1 border border-border/60 bg-background/60 px-2 py-0.5 text-[0.68rem] text-muted-foreground"
+                className="inline-flex items-center gap-1 border border-border/65 bg-background/65 px-2 py-0.5 text-[0.7rem] text-muted-foreground"
               >
-                {tag}
+                <span>{tag}</span>
                 <button
                   type="button"
                   onClick={() => setHashtags((prev) => prev.filter((t) => t !== tag))}
-                  className="hover:text-foreground"
+                  aria-label={`Remove ${tag}`}
+                  className="cursor-pointer p-0.5 transition-colors hover:text-foreground"
                 >
                   <IconX className="size-2.5" />
                 </button>
               </span>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setShowTweak(true);
+                setTimeout(() => tagInputRef.current?.focus(), 50);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1 border border-dashed border-border/70 px-2 py-0.5 text-[0.7rem] text-muted-foreground transition-colors hover:border-violet-400/60 hover:text-foreground"
+            >
+              <IconPlus className="size-2.5" />
+              <span>{hashtags.length === 0 ? "Add hashtags" : "Add"}</span>
+            </button>
           </div>
 
           {/* Collapsible Quick Tweak Section */}
           {showTweak ? (
-            <div className="space-y-3 border border-primary/35 bg-background/70 p-3">
+            <div className="space-y-3.5 border border-violet-400/35 bg-background/80 p-3.5">
               {primaryClip ? (
-                <div className="space-y-2.5 border-b border-border/50 pb-3">
-                  <p className="text-[0.68rem] font-bold uppercase tracking-wider text-primary">
-                    Sync, Trim & Beat FX Re-Render
+                <div className="space-y-2.5 border-b border-border/55 pb-3.5">
+                  <p className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                    Sync, Trim &amp; Re-Render
                   </p>
                   <div className="grid gap-2.5 sm:grid-cols-3">
                     <div>
-                      <label className="text-[0.65rem] font-semibold text-muted-foreground">
-                        Sync Offset (sec in track)
+                      <label
+                        htmlFor={`${idPrefix}-offset`}
+                        className="block text-[0.68rem] font-semibold text-muted-foreground"
+                      >
+                        Sync Offset (sec)
                       </label>
                       <input
+                        id={`${idPrefix}-offset`}
                         type="number"
                         step="0.05"
                         value={tweakOffsetSec}
                         onChange={(e) => setTweakOffsetSec(e.target.value)}
-                        className="mt-1 w-full border border-border/70 bg-card/50 px-2 py-1 text-xs"
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                       />
                     </div>
                     <div>
-                      <label className="text-[0.65rem] font-semibold text-muted-foreground">
-                        Clip Start (sec in track)
+                      <label
+                        htmlFor={`${idPrefix}-start`}
+                        className="block text-[0.68rem] font-semibold text-muted-foreground"
+                      >
+                        Clip Start (sec)
                       </label>
                       <input
+                        id={`${idPrefix}-start`}
                         type="number"
                         step="0.5"
                         value={tweakStartSec}
                         onChange={(e) => setTweakStartSec(e.target.value)}
-                        className="mt-1 w-full border border-border/70 bg-card/50 px-2 py-1 text-xs"
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                       />
                     </div>
                     <div>
-                      <label className="text-[0.65rem] font-semibold text-muted-foreground">
-                        Length (sec)
+                      <label
+                        htmlFor={`${idPrefix}-duration`}
+                        className="block text-[0.68rem] font-semibold text-muted-foreground"
+                      >
+                        Length (4–35 sec)
                       </label>
                       <input
+                        id={`${idPrefix}-duration`}
                         type="number"
                         min={4}
                         max={35}
                         value={tweakDurationSec}
                         onChange={(e) => setTweakDurationSec(e.target.value)}
-                        className="mt-1 w-full border border-border/70 bg-card/50 px-2 py-1 text-xs"
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                       />
                     </div>
                   </div>
 
                   {track?.audioAnalysis?.drops?.length ? (
-                    <div className="flex flex-wrap items-center gap-1.5 text-[0.66rem]">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[0.68rem]">
                       <span className="text-muted-foreground">Snap to drop:</span>
                       {track.audioAnalysis.drops.map((d, idx) => (
                         <button
-                          key={idx}
+                          key={d.id || idx}
                           type="button"
                           onClick={() => {
                             setTweakOffsetSec(d.startSec.toFixed(2));
                             setTweakStartSec(d.startSec.toFixed(1));
                           }}
-                          className="border border-primary/40 bg-primary/10 px-2 py-0.5 text-primary-foreground hover:bg-primary/25"
+                          className="cursor-pointer border border-violet-400/40 bg-primary/15 px-2 py-0.5 text-violet-200 transition-colors hover:bg-primary/30"
                         >
                           {d.label} ({formatSec(d.dropImpactSec)})
                         </button>
@@ -809,23 +947,27 @@ function ReviewInboxCard({
                     </div>
                   ) : null}
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs">
-                      <input
-                        type="checkbox"
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <label
+                      htmlFor={`${idPrefix}-burn-hook`}
+                      className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground"
+                    >
+                      <Switch
+                        id={`${idPrefix}-burn-hook`}
+                        size="sm"
                         checked={burnHookOverlay}
-                        onChange={(e) => setBurnHookOverlay(e.target.checked)}
-                        className="accent-primary"
+                        onCheckedChange={(checked) => setBurnHookOverlay(checked)}
                       />
                       <span>Burn hook text</span>
                     </label>
                     {burnHookOverlay ? (
                       <input
                         type="text"
+                        aria-label="On-screen hook text"
                         value={hookOverlayText}
                         onChange={(e) => setHookOverlayText(e.target.value)}
                         placeholder="On-screen safe-zone hook text..."
-                        className="flex-1 min-w-44 border border-border/70 bg-card/50 px-2.5 py-1 text-xs"
+                        className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                       />
                     ) : null}
                     <Button
@@ -847,24 +989,33 @@ function ReviewInboxCard({
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <label
+                    htmlFor={`${idPrefix}-slot`}
+                    className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  >
                     Override Auto-Slot
                   </label>
                   <input
+                    id={`${idPrefix}-slot`}
                     type="datetime-local"
                     value={scheduledForLocal}
                     onChange={(e) => setScheduledForLocal(e.target.value)}
-                    className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs text-foreground"
+                    className="mt-1 h-9 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                  <label
+                    htmlFor={`${idPrefix}-track`}
+                    className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  >
                     Linked Track
                   </label>
-                  <select
+                  <StudioSelect
+                    id={`${idPrefix}-track`}
                     value={catalogItemId}
                     onChange={(e) => setCatalogItemId(e.target.value)}
-                    className="mt-1 w-full border border-border/70 bg-card/50 px-2.5 py-1.5 text-xs text-foreground"
+                    wrapperClassName="mt-1"
+                    className="bg-card/60"
                   >
                     <option value="">No track linked</option>
                     {catalog.map((item) => (
@@ -872,13 +1023,15 @@ function ReviewInboxCard({
                         {item.title} ({item.bpm ?? 200} BPM)
                       </option>
                     ))}
-                  </select>
+                  </StudioSelect>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <input
+                  ref={tagInputRef}
                   type="text"
+                  aria-label="Add hashtags"
                   value={customTag}
                   onChange={(e) => setCustomTag(e.target.value)}
                   onKeyDown={(e) => {
@@ -887,8 +1040,8 @@ function ReviewInboxCard({
                       addTags();
                     }
                   }}
-                  placeholder="Add #hashtags..."
-                  className="flex-1 min-w-36 border border-border/70 bg-card/50 px-2.5 py-1 text-xs"
+                  placeholder="Add #hashtags (press Enter)..."
+                  className="h-8 min-w-36 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
                 <Button type="button" size="xs" variant="outline" onClick={addTags}>
                   Add Tags
@@ -907,37 +1060,51 @@ function ReviewInboxCard({
                   </Button>
                 ))}
               </div>
-
-              <div className="flex justify-end">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={isSaving}
-                  onClick={() => void saveChanges(false)}
-                >
-                  {isSaving ? "Saving..." : "Save Copy & Slot"}
-                </Button>
-              </div>
             </div>
           ) : null}
         </div>
 
-        {/* Bottom 1-Tap Action Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={isProcessing || isPublishing || isApproving || !post.videoUrl}
-            onClick={handlePublishNow}
-          >
-            {isPublishing ? (
-              <IconLoader2 className="size-4 animate-spin" />
-            ) : (
-              <IconRocket className="size-4" />
-            )}
-            <span>{isPublishing ? "Publishing..." : "Publish Now"}</span>
-          </Button>
+        {/* Bottom Action Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/55 pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={isProcessing || isPublishing || isApproving || !post.videoUrl}
+              onClick={() => {
+                if (linkedSelectedTargets.length === 0) {
+                  toast.error("Connect at least one selected channel in Tracks & Settings first.");
+                  return;
+                }
+                setConfirmPublishOpen(true);
+              }}
+            >
+              {isPublishing ? (
+                <IconLoader2 className="size-4 animate-spin" />
+              ) : (
+                <IconRocket className="size-4" />
+              )}
+              <span>{isPublishing ? "Publishing..." : "Publish Now"}</span>
+            </Button>
+
+            {isDirty ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={isSaving}
+                onClick={() => void saveChanges(false)}
+                className="text-violet-300 hover:text-violet-200"
+              >
+                {isSaving ? (
+                  <IconLoader2 className="size-3.5 animate-spin" />
+                ) : (
+                  <IconDeviceFloppy className="size-3.5" />
+                )}
+                <span>{isSaving ? "Saving..." : "Save Draft"}</span>
+              </Button>
+            ) : null}
+          </div>
 
           <Button
             size="sm"
@@ -954,6 +1121,30 @@ function ReviewInboxCard({
           </Button>
         </div>
       </div>
+
+      <ConfirmActionDialog
+        open={confirmDiscardOpen}
+        onOpenChange={setConfirmDiscardOpen}
+        title="Discard this draft?"
+        description={`"${title || "Untitled draft"}" and its rendered preview will be permanently removed from your Review Inbox.`}
+        confirmLabel="Discard Draft"
+        variant="destructive"
+        isPending={isDiscarding}
+        onConfirm={handleDiscard}
+      />
+
+      <ConfirmActionDialog
+        open={confirmPublishOpen}
+        onOpenChange={setConfirmPublishOpen}
+        title="Publish live right now?"
+        description={`This will immediately upload "${title || "this video"}" to ${linkedSelectedTargets
+          .map((p) => PLATFORM_META[p].label)
+          .join(", ")} without waiting for the scheduled slot.`}
+        confirmLabel="Publish Now"
+        variant="default"
+        isPending={isPublishing}
+        onConfirm={handlePublishNow}
+      />
     </div>
   );
 }
@@ -962,12 +1153,15 @@ const DROP_PREFS_STORAGE_KEY = "lil-sbd:studio-drop-prefs:v1";
 
 interface SavedDropPrefs {
   selectedTrackId?: string;
-  ingestMode?: "auto_edit" | "direct_upload";
-  multiFileBehavior?: "mashup" | "separate";
+  ingestMode?: "auto_edit" | "record" | "direct_upload";
+  multiFileBehavior?: StudioOutputBehavior;
+  packCount?: PackCountOption;
   selectedPreset?: EditPreset;
   selectedPlatforms?: PublishablePlatform[];
   fullAutopilot?: boolean;
 }
+
+const PACK_COUNT_OPTIONS: PackCountOption[] = ["auto", 2, 4, 6, 8];
 
 function loadSavedDropPrefs(): SavedDropPrefs {
   if (typeof window === "undefined") return {};
@@ -993,36 +1187,21 @@ export function CreateReviewTab({
   onRefresh,
   onNavigateTab,
 }: CreateReviewTabProps) {
-  const [selectedTrackId, setSelectedTrackId] = useState<string>(() => {
-    const saved = loadSavedDropPrefs().selectedTrackId;
-    if (saved && catalog.some((c) => c.id === saved)) return saved;
-    return catalog[0]?.id ?? "";
-  });
-  const [ingestMode, setIngestMode] = useState<"auto_edit" | "direct_upload">(() => {
-    const saved = loadSavedDropPrefs().ingestMode;
-    if (saved === "auto_edit" || saved === "direct_upload") return saved;
-    return catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)
-      ? "auto_edit"
-      : "direct_upload";
-  });
-  const [multiFileBehavior, setMultiFileBehavior] = useState<"mashup" | "separate">(() => {
-    const saved = loadSavedDropPrefs().multiFileBehavior;
-    return saved === "separate" ? "separate" : "mashup";
-  });
-  const [selectedPreset, setSelectedPreset] = useState<EditPreset>(() => {
-    const saved = loadSavedDropPrefs().selectedPreset;
-    if (saved === "subtle" || saved === "punchy" || saved === "hard") return saved;
-    return profile.defaultEditPreset || "punchy";
-  });
-  const [fullAutopilot, setFullAutopilot] = useState<boolean>(() => {
-    const saved = loadSavedDropPrefs().fullAutopilot;
-    return typeof saved === "boolean" ? saved : Boolean(profile.fullAutopilot);
-  });
+  const dropZoneId = useId();
+  const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
+  const [ingestMode, setIngestMode] = useState<"auto_edit" | "record" | "direct_upload">(() =>
+    catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl) ? "auto_edit" : "direct_upload",
+  );
+  const [cameraStudioOpen, setCameraStudioOpen] = useState(false);
+  const [multiFileBehavior, setMultiFileBehavior] = useState<StudioOutputBehavior>("mashup");
+  const [packCount, setPackCount] = useState<PackCountOption>("auto");
+  const [confirmApproveAllOpen, setConfirmApproveAllOpen] = useState(false);
+  const [isApprovingAll, setIsApprovingAll] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState<EditPreset>(
+    profile.defaultEditPreset || "punchy",
+  );
+  const [fullAutopilot, setFullAutopilot] = useState<boolean>(Boolean(profile.fullAutopilot));
   const [selectedPlatforms, setSelectedPlatforms] = useState<PublishablePlatform[]>(() => {
-    const saved = loadSavedDropPrefs().selectedPlatforms?.filter((p): p is PublishablePlatform =>
-      PUBLISHABLE_PLATFORMS.includes(p),
-    );
-    if (saved && saved.length > 0) return saved;
     const connected = connections.map((c) => c.platform);
     if (connected.length > 0) return connected;
     const fromProfile = (profile.targetPlatforms ?? []).filter((p): p is PublishablePlatform =>
@@ -1030,20 +1209,71 @@ export function CreateReviewTab({
     );
     return fromProfile.length > 0 ? fromProfile : ["youtube_shorts", "instagram_reels", "tiktok"];
   });
+
   const [showMobileOptions, setShowMobileOptions] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadCountText, setUploadCountText] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prefsHydratedRef = useRef(false);
 
-  // Persist Drop Zone preferences so phone/desktop sessions remember last track & settings
+  // Hydrate saved drop zone preferences client-side only (avoids SSR hydration mismatches)
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    const saved = loadSavedDropPrefs();
+    if (saved.selectedTrackId && catalog.some((c) => c.id === saved.selectedTrackId)) {
+      setSelectedTrackId(saved.selectedTrackId);
+    }
+    if (
+      saved.ingestMode === "auto_edit" ||
+      saved.ingestMode === "record" ||
+      saved.ingestMode === "direct_upload"
+    ) {
+      setIngestMode(saved.ingestMode);
+    }
+    if (
+      saved.multiFileBehavior === "mashup" ||
+      saved.multiFileBehavior === "pack" ||
+      saved.multiFileBehavior === "separate"
+    ) {
+      setMultiFileBehavior(saved.multiFileBehavior);
+    }
+    if (
+      saved.packCount === "auto" ||
+      saved.packCount === 2 ||
+      saved.packCount === 4 ||
+      saved.packCount === 6 ||
+      saved.packCount === 8
+    ) {
+      setPackCount(saved.packCount);
+    }
+    if (
+      saved.selectedPreset === "subtle" ||
+      saved.selectedPreset === "punchy" ||
+      saved.selectedPreset === "hard"
+    ) {
+      setSelectedPreset(saved.selectedPreset);
+    }
+    if (typeof saved.fullAutopilot === "boolean") {
+      setFullAutopilot(saved.fullAutopilot);
+    }
+    const savedPlatforms = saved.selectedPlatforms?.filter((p): p is PublishablePlatform =>
+      PUBLISHABLE_PLATFORMS.includes(p),
+    );
+    if (savedPlatforms && savedPlatforms.length > 0) {
+      setSelectedPlatforms(savedPlatforms);
+    }
+    prefsHydratedRef.current = true;
+  }, [catalog]);
+
+  // Persist Drop Zone preferences after initial client hydration
+  useEffect(() => {
+    if (!prefsHydratedRef.current || typeof window === "undefined") return;
     try {
       const prefs: SavedDropPrefs = {
         selectedTrackId,
         ingestMode,
         multiFileBehavior,
+        packCount,
         selectedPreset,
         selectedPlatforms,
         fullAutopilot,
@@ -1056,6 +1286,7 @@ export function CreateReviewTab({
     selectedTrackId,
     ingestMode,
     multiFileBehavior,
+    packCount,
     selectedPreset,
     selectedPlatforms,
     fullAutopilot,
@@ -1088,6 +1319,180 @@ export function CreateReviewTab({
   const trackHasMasterAudio = Boolean(
     selectedTrack?.masterAudioPath || selectedTrack?.audioPreviewUrl,
   );
+  const needsMasterAudio = ingestMode === "auto_edit" || ingestMode === "record";
+  const autoEditBlockedByTrack = needsMasterAudio && !trackHasMasterAudio;
+
+  const handleSubmitRecordedTakes = async (
+    takes: RecordedTakePayload[],
+    options: {
+      behavior: StudioOutputBehavior;
+      packCount: PackCountOption;
+      trimMode: "exact" | "ai";
+    },
+  ) => {
+    if (!selectedTrack || !trackHasMasterAudio) {
+      throw new Error("Select a track with master audio first.");
+    }
+    if (takes.length === 0) return;
+
+    setIsUploading(true);
+    try {
+      const uploaded: Array<{
+        storageKey: string;
+        fileName: string;
+        sizeBytes: number;
+        durationSec: number;
+        width?: number | null;
+        height?: number | null;
+        fps?: number | null;
+        detectedOffsetSec: number;
+        syncConfidence: number;
+        exactWindow: boolean;
+      }> = [];
+
+      for (let i = 0; i < takes.length; i++) {
+        const take = takes[i]!;
+        setUploadCountText(
+          takes.length > 1
+            ? `Uploading recorded take ${i + 1}/${takes.length}...`
+            : "Uploading recorded take...",
+        );
+        const file = new File([take.blob], take.fileName, {
+          type: take.blob.type || "video/webm",
+        });
+        const formData = new FormData();
+        formData.append("video", file);
+        formData.append("durationSec", String(take.durationSec));
+        const res = await fetch("/api/socials/raw-upload", {
+          method: "POST",
+          body: formData,
+        });
+        const json = (await res.json()) as {
+          storageKey?: string;
+          fileName?: string;
+          sizeBytes?: number;
+          durationSec?: number;
+          width?: number | null;
+          height?: number | null;
+          fps?: number | null;
+          error?: string;
+        };
+        if (!res.ok || !json.storageKey) {
+          throw new Error(json.error || `Failed to upload take ${i + 1}`);
+        }
+        uploaded.push({
+          storageKey: json.storageKey,
+          fileName: json.fileName || take.fileName,
+          sizeBytes: json.sizeBytes ?? file.size,
+          durationSec:
+            json.durationSec && json.durationSec > 0 ? json.durationSec : take.durationSec,
+          width: json.width ?? take.width ?? null,
+          height: json.height ?? take.height ?? null,
+          fps: json.fps ?? null,
+          detectedOffsetSec: take.detectedOffsetSec,
+          syncConfidence: 1,
+          exactWindow: take.exactWindow,
+        });
+      }
+
+      if (options.behavior === "pack") {
+        const res = await createContentPackServerFn({
+          data: {
+            catalogItemId: selectedTrack.id,
+            rawClips: uploaded.map(({ exactWindow: _ew, ...clip }) => clip),
+            packCount: options.packCount,
+            preset: selectedPreset,
+            platforms: selectedPlatforms,
+            fullAutopilot,
+          },
+        });
+        await onRefresh();
+        toast.success(
+          `Queued Content Pack: ${res.count} distinct videos from ${uploaded.length} pre-synced take${uploaded.length > 1 ? "s" : ""} of ${selectedTrack.title}.`,
+        );
+        return;
+      }
+
+      const useMashup = uploaded.length >= 2 && options.behavior === "mashup";
+      if (useMashup) {
+        const minOffset = Math.min(...uploaded.map((u) => u.detectedOffsetSec));
+        const minDur = Math.min(...uploaded.map((u) => u.durationSec));
+        const preserveExact =
+          options.trimMode === "exact" &&
+          uploaded.every((u) => u.exactWindow) &&
+          minDur >= 4 &&
+          minDur <= 24;
+
+        await createAutoEditPostServerFn({
+          data: {
+            catalogItemId: selectedTrack.id,
+            rawClips: uploaded.map(({ exactWindow: _ew, ...clip }) => clip),
+            preset: selectedPreset,
+            platforms: selectedPlatforms,
+            fullAutopilot,
+            ...(preserveExact
+              ? {
+                  overrideMasterStartSec: minOffset,
+                  overrideDurationSec: Math.max(4, Math.min(24, Number(minDur.toFixed(2)))),
+                }
+              : {}),
+          },
+        });
+        await onRefresh();
+        toast.success(
+          `Queued ${uploaded.length}-angle pre-synced mashup (${PRESET_LABELS[selectedPreset].label}) for ${selectedTrack.title}.`,
+        );
+      } else {
+        for (const u of uploaded) {
+          const preserveExact =
+            options.trimMode === "exact" && u.exactWindow && u.durationSec >= 4 && u.durationSec <= 24;
+          const { exactWindow: _ew, ...clip } = u;
+          await createAutoEditPostServerFn({
+            data: {
+              catalogItemId: selectedTrack.id,
+              rawClips: [clip],
+              preset: selectedPreset,
+              platforms: selectedPlatforms,
+              fullAutopilot,
+              ...(preserveExact
+                ? {
+                    overrideMasterStartSec: u.detectedOffsetSec,
+                    overrideDurationSec: Math.max(4, Math.min(24, Number(u.durationSec.toFixed(2)))),
+                  }
+                : {}),
+            },
+          });
+        }
+        await onRefresh();
+        toast.success(
+          uploaded.length > 1
+            ? `Queued ${uploaded.length} pre-synced clips for ${selectedTrack.title}.`
+            : `Queued clock-synced ${PRESET_LABELS[selectedPreset].label} edit for ${selectedTrack.title}.`,
+        );
+      }
+    } finally {
+      setIsUploading(false);
+      setUploadCountText("");
+    }
+  };
+
+  const handleApproveAllReady = async () => {
+    setIsApprovingAll(true);
+    try {
+      const res = await approveAllReviewPostsServerFn();
+      await onRefresh();
+      setConfirmApproveAllOpen(false);
+      toast.success(
+        res.approvedCount > 0
+          ? `Approved & scheduled ${res.approvedCount} post(s) into Autopilot Queue.`
+          : "No finished drafts ready to approve.",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not approve posts");
+    } finally {
+      setIsApprovingAll(false);
+    }
+  };
 
   const togglePlatform = (p: PublishablePlatform) => {
     setSelectedPlatforms((prev) =>
@@ -1116,11 +1521,15 @@ export function CreateReviewTab({
 
     setIsUploading(true);
     let createdCount = 0;
+    const isContentPack = useAutoEdit && multiFileBehavior === "pack" && videoFiles.length <= 6;
     const isMultiTakeMashup =
-      useAutoEdit && videoFiles.length >= 2 && videoFiles.length <= 6 && multiFileBehavior === "mashup";
+      useAutoEdit &&
+      videoFiles.length >= 2 &&
+      videoFiles.length <= 6 &&
+      multiFileBehavior === "mashup";
 
     try {
-      if (isMultiTakeMashup && selectedTrack) {
+      if ((isContentPack || isMultiTakeMashup) && selectedTrack) {
         const uploadedTakes: Array<{
           storageKey: string;
           fileName: string;
@@ -1134,7 +1543,7 @@ export function CreateReviewTab({
         for (let i = 0; i < videoFiles.length; i++) {
           const file = videoFiles[i]!;
           setUploadCountText(
-            `Uploading take ${i + 1}/${videoFiles.length} for mashup: ${file.name}...`,
+            `Uploading take ${i + 1}/${videoFiles.length}${isContentPack ? " for Content Pack" : " for mashup"}: ${file.name}...`,
           );
           const formData = new FormData();
           formData.append("video", file);
@@ -1166,6 +1575,24 @@ export function CreateReviewTab({
           });
         }
 
+        if (isContentPack) {
+          const res = await createContentPackServerFn({
+            data: {
+              catalogItemId: selectedTrack.id,
+              rawClips: uploadedTakes,
+              packCount,
+              preset: selectedPreset,
+              platforms: selectedPlatforms,
+              fullAutopilot,
+            },
+          });
+          await onRefresh();
+          toast.success(
+            `Queued Content Pack: ${res.count} distinct videos from ${uploadedTakes.length} clip${uploadedTakes.length > 1 ? "s" : ""} of ${selectedTrack.title}.`,
+          );
+          return;
+        }
+
         await createAutoEditPostServerFn({
           data: {
             catalogItemId: selectedTrack.id,
@@ -1178,8 +1605,8 @@ export function CreateReviewTab({
         await onRefresh();
         toast.success(
           fullAutopilot
-            ? `Queued ${uploadedTakes.length}-angle mashup on Full Autopilot — auto-schedules if sync & AI pass!`
-            : `Queued ${uploadedTakes.length}-angle beat-cut mashup (${PRESET_LABELS[selectedPreset].label}) for ${selectedTrack.title}!`,
+            ? `Queued ${uploadedTakes.length}-angle mashup on Full Autopilot.`
+            : `Queued ${uploadedTakes.length}-angle beat-cut mashup (${PRESET_LABELS[selectedPreset].label}) for ${selectedTrack.title}.`,
         );
         return;
       }
@@ -1266,9 +1693,9 @@ export function CreateReviewTab({
       toast.success(
         useAutoEdit
           ? fullAutopilot
-            ? `Queued ${createdCount} clip(s) on Full Autopilot — auto-schedules if sync & AI pass!`
-            : `Queued auto-sync & ${PRESET_LABELS[selectedPreset].label} edit for ${createdCount} clip(s)!`
-          : `Added ${createdCount} clip(s) to Review Inbox!`,
+            ? `Queued ${createdCount} clip(s) on Full Autopilot.`
+            : `Queued auto-sync & ${PRESET_LABELS[selectedPreset].label} edit for ${createdCount} clip(s).`
+          : `Added ${createdCount} clip(s) to Review Inbox.`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Upload failed");
@@ -1284,160 +1711,230 @@ export function CreateReviewTab({
       {/* ====================================================================
           1. FAST DROP ZONE (AUTO-EDIT OR DIRECT UPLOAD)
           ==================================================================== */}
-      <div className="space-y-4 border border-primary/40 bg-linear-to-br from-primary/12 via-card/65 to-card/45 p-4 backdrop-blur-md sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge className="bg-primary text-[0.65rem] text-primary-foreground">
-                <IconSparkles className="mr-1 size-3" />
-                Zero-Planning Drop Zone
-              </Badge>
-              {geminiStatus ? (
-                <Badge
-                  variant="outline"
-                  className={cn(
-                    "text-[0.65rem]",
-                    geminiStatus.configured
-                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                      : "text-muted-foreground",
-                  )}
-                >
-                  {geminiStatus.configured
-                    ? `Gemini AI: ${geminiStatus.model}`
-                    : "DSP Mode (add GEMINI_API_KEY for AI)"}
-                </Badge>
-              ) : null}
-              <span className="text-xs text-muted-foreground">
-                Next slot:{" "}
+      <section className="space-y-4 border border-border/80 bg-card/55 p-4 backdrop-blur-md sm:p-5">
+        {/* Header Row: Context + Distinct Mode Controls */}
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                <IconCalendarClock className="size-3.5 text-violet-300" />
+                <span>Next slot:</span>
                 <strong className="text-foreground">{formatSlot(nextAvailableSlot)}</strong>
               </span>
+              {geminiStatus ? (
+                <>
+                  <span className="text-border">•</span>
+                  <span
+                    title={
+                      geminiStatus.configured
+                        ? `Active AI model: ${geminiStatus.model}`
+                        : "Set GEMINI_API_KEY in .env to enable AI Director"
+                    }
+                    className={cn(
+                      "inline-flex items-center gap-1.5 text-[0.7rem] font-medium",
+                      geminiStatus.configured ? "text-emerald-300" : "text-muted-foreground",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "size-1.5 rounded-full",
+                        geminiStatus.configured ? "bg-emerald-400" : "bg-slate-500",
+                      )}
+                    />
+                    <span>{geminiStatus.configured ? "AI Director Ready" : "DSP Mode"}</span>
+                  </span>
+                </>
+              ) : null}
             </div>
-            <h2 className="mt-1.5 text-base font-bold text-foreground sm:text-xl">
-              Drop raw dancing clip(s) → Auto-Sync &amp; Edit
+
+            <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
+              {ingestMode === "record"
+                ? "Record Synced Clip In-App"
+                : ingestMode === "auto_edit"
+                  ? "Auto-Sync & Edit Raw Clips"
+                  : "Direct Upload Edited Clips"}
             </h2>
-            <p className="hidden text-xs text-muted-foreground sm:block">
-              Auto-Edit matches your room audio to the master WAV/MP3, swaps clean audio at full
-              uptempo loudness ({profile.audioHeadroomDb ?? -1.5} dB trim), and renders beat-synced
-              zooms &amp; shakes.
+            <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+              {ingestMode === "record"
+                ? "Plays your track directly at full speaker loudness while capturing video-only takes with exact clock-locked sync — no room-mic detection errors."
+                : ingestMode === "auto_edit"
+                  ? `Matches room audio to your master track, swaps clean audio (${profile.audioHeadroomDb ?? -1.5} dB trim), and renders beat-synced zooms & shakes.`
+                  : "Uploads your finished vertical videos directly into Review Inbox without re-encoding."}
             </p>
           </div>
 
-          {/* Mode Toggle + Full Autopilot Switch */}
-          <div className="flex flex-wrap items-center gap-2">
-            {ingestMode === "auto_edit" ? (
+          {/* Right Controls: Ingest Mode Switcher + Separate Auto-Approve Toggle */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              role="group"
+              aria-label="Upload mode"
+              className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5 text-xs"
+            >
               <button
                 type="button"
-                onClick={() => setFullAutopilot((v) => !v)}
-                title={
-                  fullAutopilot
-                    ? "Full Autopilot ON: skips Review and auto-schedules when sync >= 35% and Gemini AI succeeds; holds in Review otherwise"
-                    : "Review First: every rendered edit lands in Review Inbox for 1-tap approval"
-                }
-                className={cn(
-                  "inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-semibold transition-colors",
-                  fullAutopilot
-                    ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
-                    : "border-border/70 bg-background/80 text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconRocket className="size-3.5" />
-                <span>{fullAutopilot ? "Full Autopilot: ON" : "Review First"}</span>
-              </button>
-            ) : null}
-
-            <div className="inline-flex border border-border/70 bg-background/80 p-0.5 text-xs">
-              <button
-                type="button"
+                aria-pressed={ingestMode === "auto_edit"}
                 onClick={() => setIngestMode("auto_edit")}
                 className={cn(
-                  "inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold transition-colors",
+                  "inline-flex h-full cursor-pointer items-center gap-1.5 px-3 font-semibold transition-colors",
                   ingestMode === "auto_edit"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <IconWand className="size-3.5" />
-                Auto-Edit
+                <span>Auto-Edit</span>
               </button>
               <button
                 type="button"
+                aria-pressed={ingestMode === "record"}
+                onClick={() => setIngestMode("record")}
+                className={cn(
+                  "inline-flex h-full cursor-pointer items-center gap-1.5 px-3 font-semibold transition-colors",
+                  ingestMode === "record"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconCamera className="size-3.5" />
+                <span>Record</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={ingestMode === "direct_upload"}
                 onClick={() => setIngestMode("direct_upload")}
                 className={cn(
-                  "inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold transition-colors",
+                  "inline-flex h-full cursor-pointer items-center gap-1.5 px-3 font-semibold transition-colors",
                   ingestMode === "direct_upload"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <IconVideo className="size-3.5" />
-                Direct Upload
+                <span>Direct Upload</span>
               </button>
             </div>
+
+            {needsMasterAudio ? (
+              <label
+                htmlFor={`${dropZoneId}-autopilot`}
+                title={
+                  fullAutopilot
+                    ? "Auto-Approve ON: skips Review and auto-schedules when sync ≥ 35% and AI succeeds; holds in Review otherwise"
+                    : "Review First: every rendered edit lands in Review Inbox for approval"
+                }
+                className={cn(
+                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
+                  fullAutopilot
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {fullAutopilot ? (
+                  <IconRocket className="size-3.5 text-emerald-300" />
+                ) : (
+                  <IconShieldCheck className="size-3.5 text-muted-foreground" />
+                )}
+                <span>{fullAutopilot ? "Full Autopilot" : "Review First"}</span>
+                <Switch
+                  id={`${dropZoneId}-autopilot`}
+                  size="sm"
+                  checked={fullAutopilot}
+                  onCheckedChange={(checked) => setFullAutopilot(checked)}
+                />
+              </label>
+            ) : null}
           </div>
         </div>
 
-        {/* Track + FX Preset + Platforms Selector Row (compact collapsible options on mobile) */}
-        <div className="space-y-2.5 sm:space-y-0 sm:grid sm:gap-3 lg:grid-cols-[1fr_auto_auto]">
-          <div className="space-y-1">
+        {/* Track + FX Preset + Multi-Clip + Channels Row (Uniform h-9 Baseline) */}
+        <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-end">
+          {/* Track Selector */}
+          <div className="min-w-[220px] flex-1 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-                Track / Demo {ingestMode === "auto_edit" ? "(required for sync)" : ""}
+              <label
+                htmlFor={`${dropZoneId}-track`}
+                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+              >
+                Track / Demo {needsMasterAudio ? "(Required)" : "(Optional)"}
               </label>
               <button
                 type="button"
                 onClick={() => setShowMobileOptions((v) => !v)}
-                className="text-[0.68rem] font-semibold text-primary hover:underline sm:hidden"
+                className="inline-flex cursor-pointer items-center gap-1 text-[0.7rem] font-semibold text-violet-300 hover:underline sm:hidden"
               >
-                {showMobileOptions
-                  ? "Hide options"
-                  : `${PRESET_LABELS[selectedPreset].label} · ${selectedPlatforms.length} ch ▾`}
+                <span>
+                  {showMobileOptions
+                    ? "Hide options"
+                    : `${PRESET_LABELS[selectedPreset].label} · ${selectedPlatforms.length} ch`}
+                </span>
+                <IconChevronDown
+                  className={cn("size-3 transition-transform", showMobileOptions && "rotate-180")}
+                />
               </button>
             </div>
             <div className="flex items-center gap-2">
-              <select
+              <StudioSelect
+                id={`${dropZoneId}-track`}
                 value={selectedTrackId}
                 onChange={(e) => setSelectedTrackId(e.target.value)}
-                className="w-full border border-border/80 bg-background/85 px-3 py-2 text-xs font-semibold text-foreground focus:border-primary focus:outline-none"
+                className="font-semibold"
               >
                 <option value="">No track linked</option>
-                {catalog.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.title} ({item.bpm ?? 200} BPM)
-                    {item.audioAnalysis ? " ✓ Analyzed" : ""}
-                  </option>
-                ))}
-              </select>
+                {catalog.map((item) => {
+                  const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
+                  return (
+                    <option key={item.id} value={item.id}>
+                      {item.title} ({item.bpm ?? 200} BPM)
+                      {item.audioAnalysis
+                        ? " — Analyzed"
+                        : !hasAudio
+                          ? " — No audio"
+                          : ""}
+                    </option>
+                  );
+                })}
+              </StudioSelect>
               {catalog.length === 0 ? (
-                <Button size="xs" variant="outline" onClick={() => onNavigateTab("settings")}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onNavigateTab("settings", "catalog")}
+                >
                   Sync Tracks
                 </Button>
               ) : null}
             </div>
           </div>
 
-          {ingestMode === "auto_edit" ? (
-            <div
-              className={cn(
-                "flex-wrap items-end gap-3",
-                showMobileOptions ? "flex" : "hidden sm:flex",
-              )}
-            >
-              <div className="space-y-1">
-                <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+          {needsMasterAudio ? (
+            <>
+              {/* Beat FX Preset */}
+              <div
+                className={cn(
+                  "space-y-1.5",
+                  showMobileOptions ? "block" : "hidden sm:block",
+                )}
+              >
+                <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
                   Beat FX Preset
-                </label>
-                <div className="flex items-center gap-1">
+                </span>
+                <div
+                  role="group"
+                  aria-label="Beat FX Preset"
+                  className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
+                >
                   {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => (
                     <button
                       key={p}
                       type="button"
+                      aria-pressed={selectedPreset === p}
                       title={PRESET_LABELS[p].hint}
                       onClick={() => setSelectedPreset(p)}
                       className={cn(
-                        "border px-2.5 py-2 text-xs font-semibold transition-colors",
+                        "h-full cursor-pointer px-3 text-xs font-semibold transition-colors",
                         selectedPreset === p
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
                       )}
                     >
                       {PRESET_LABELS[p].label}
@@ -1446,46 +1943,113 @@ export function CreateReviewTab({
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-                  2–6 Clips Dropped
-                </label>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setMultiFileBehavior("mashup")}
-                    title="Sync all takes to the track and beat-cut between angles into 1 video"
-                    className={cn(
-                      "border px-2.5 py-2 text-xs font-semibold transition-colors",
-                      multiFileBehavior === "mashup"
-                        ? "border-fuchsia-500/60 bg-fuchsia-500/20 text-fuchsia-200"
-                        : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
-                    )}
+              {/* Output Mode (Single Edit / Content Pack / Separate) */}
+              <div
+                className={cn(
+                  "space-y-1.5",
+                  showMobileOptions ? "block" : "hidden sm:block",
+                )}
+              >
+                <span
+                  className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  title="Choose 1 edit, a multi-video Content Pack across drops & highlights, or separate posts per clip"
+                >
+                  Output Mode
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label="Output mode"
+                    className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
                   >
-                    Beat-Cut Mashup
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setMultiFileBehavior("separate")}
-                    title="Create one separate single-take post per uploaded video"
-                    className={cn(
-                      "border px-2.5 py-2 text-xs font-semibold transition-colors",
-                      multiFileBehavior === "separate"
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
-                    )}
-                  >
-                    Separate Posts
-                  </button>
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "mashup"}
+                      onClick={() => setMultiFileBehavior("mashup")}
+                      title="1 clip = Single-Take edit; 2–6 clips = 1 Beat-Cut Mashup video"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "mashup"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      1 Mashup
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "pack"}
+                      onClick={() => setMultiFileBehavior("pack")}
+                      title="Mine 1–6 full-song takes into multiple distinct videos across drops & kick switches"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "pack"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Content Pack
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "separate"}
+                      onClick={() => setMultiFileBehavior("separate")}
+                      title="Create one separate single-take post per uploaded video"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "separate"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Separate
+                    </button>
+                  </div>
+
+                  {multiFileBehavior === "pack" ? (
+                    <div
+                      role="group"
+                      aria-label="Content Pack video count"
+                      className="inline-flex h-9 items-center border border-violet-400/50 bg-background/80 p-0.5"
+                    >
+                      {PACK_COUNT_OPTIONS.map((cnt) => (
+                        <button
+                          key={String(cnt)}
+                          type="button"
+                          aria-pressed={packCount === cnt}
+                          onClick={() => setPackCount(cnt)}
+                          title={
+                            cnt === "auto"
+                              ? "Auto-pick count from detected drops & highlights (2–8 videos)"
+                              : `Generate ${cnt} distinct videos`
+                          }
+                          className={cn(
+                            "h-full cursor-pointer px-2 text-xs font-semibold transition-colors",
+                            packCount === cnt
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {cnt === "auto" ? "Auto" : cnt}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               </div>
-            </div>
+            </>
           ) : null}
 
-          <div className={cn("space-y-1", showMobileOptions ? "block" : "hidden sm:block")}>
-            <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+          {/* Target Channels */}
+          <div
+            className={cn(
+              "space-y-1.5 sm:col-span-2 lg:col-span-1",
+              showMobileOptions ? "block" : "hidden sm:block",
+            )}
+          >
+            <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
               Target Channels
-            </label>
+            </span>
             <div className="flex flex-wrap items-center gap-1.5">
               {PUBLISHABLE_PLATFORMS.map((p) => {
                 const meta = PLATFORM_META[p];
@@ -1495,22 +2059,29 @@ export function CreateReviewTab({
                   <button
                     key={p}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => togglePlatform(p)}
+                    title={
+                      isLinked
+                        ? `${meta.label} (${active ? "Selected" : "Click to include"} • Connected)`
+                        : `${meta.label} (${active ? "Selected" : "Click to include"} • Not connected yet)`
+                    }
                     className={cn(
-                      "inline-flex items-center gap-1.5 border px-2.5 py-2 text-xs font-semibold transition-colors",
+                      "inline-flex h-9 cursor-pointer items-center gap-1.5 border px-3 text-xs font-semibold transition-colors",
                       active
                         ? meta.badgeClass
-                        : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                        : "border-border/75 bg-background/60 text-muted-foreground hover:border-border hover:text-foreground",
                     )}
                   >
-                    <meta.Icon className="size-3.5" />
+                    {active ? <IconCheck className="size-3.5 shrink-0" /> : null}
+                    <meta.Icon className="size-3.5 shrink-0" />
                     <span>{meta.shortLabel}</span>
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        isLinked ? "bg-emerald-400" : "bg-slate-500",
-                      )}
-                    />
+                    {!isLinked ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                        title="Not connected in Channels settings"
+                      />
+                    ) : null}
                   </button>
                 );
               })}
@@ -1518,112 +2089,218 @@ export function CreateReviewTab({
           </div>
         </div>
 
-        {/* Drag & Drop / Mobile Tap Target */}
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept="video/mp4,video/quicktime,video/*"
-          className="hidden"
-          onChange={(e) => {
-            if (e.target.files?.length) void handleFilesSelected(e.target.files);
-          }}
-        />
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => !isUploading && fileInputRef.current?.click()}
-          onKeyDown={(e) => {
-            if ((e.key === "Enter" || e.key === " ") && !isUploading) {
-              e.preventDefault();
-              fileInputRef.current?.click();
-            }
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            if (!isUploading && e.dataTransfer.files?.length) {
-              void handleFilesSelected(e.dataTransfer.files);
-            }
-          }}
-          className={cn(
-            "flex cursor-pointer flex-col items-center justify-center gap-2 border-2 border-dashed px-4 py-8 text-center transition-all",
-            isDragging
-              ? "border-primary bg-primary/15"
-              : "border-border/70 bg-background/50 hover:border-primary/60 hover:bg-background/75",
-            isUploading && "pointer-events-none opacity-80",
-          )}
-        >
-          {isUploading ? (
-            <>
-              <IconLoader2 className="size-8 animate-spin text-primary" />
-              <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
-              <p className="text-xs text-muted-foreground">
-                {ingestMode === "auto_edit"
-                  ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
-                  : "Uploading video & reserving next Autopilot slot..."}
-              </p>
-            </>
-          ) : (
-            <>
-              <div className="flex size-11 items-center justify-center border border-primary/40 bg-primary/15 text-primary">
-                <IconUpload className="size-5" />
-              </div>
-              <p className="text-sm font-bold text-foreground">
-                {ingestMode === "auto_edit"
-                  ? "Drop raw dancing clip(s) here or tap to pick from phone"
-                  : "Drop edited vertical video(s) here or tap to pick"}
-              </p>
-              <p className="max-w-lg text-xs text-muted-foreground">
-                MP4 / MOV up to 250 MB •{" "}
-                {ingestMode === "auto_edit"
-                  ? selectedTrack && trackHasMasterAudio
-                    ? multiFileBehavior === "mashup"
-                      ? `Drop 1 clip for Single-Take or 2–6 takes of ${selectedTrack.title} for a Beat-Cut Mashup`
-                      : `Auto-syncs each clip to ${selectedTrack.title} as separate posts`
-                    : "Select a track with audio above (or sync site releases in Settings)"
-                  : "Uploads directly into Review Inbox without re-encoding"}
-              </p>
-            </>
-          )}
-        </div>
-      </div>
+        {/* Inline Warning when Auto-Edit / Record lacks master audio */}
+        {autoEditBlockedByTrack ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+            <div className="flex items-center gap-2">
+              <IconAlertTriangle className="size-4 shrink-0 text-amber-300" />
+              <span>
+                {ingestMode === "record"
+                  ? "In-App Recording needs a track with master audio so you can dance along in sync."
+                  : "Auto-Edit needs a track with master audio for acoustic sync."}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => onNavigateTab("settings", "catalog")}
+              >
+                Manage Tracks
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setIngestMode("direct_upload")}
+              >
+                Use Direct Upload
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {ingestMode === "record" ? (
+          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
+            {isUploading ? (
+              <>
+                <IconLoader2 className="size-8 animate-spin text-violet-300" />
+                <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
+                <p className="text-xs text-muted-foreground">
+                  Uploading pre-synced take(s) &amp; queuing beat-synced FFmpeg render...
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="flex size-12 items-center justify-center border border-rose-500/45 bg-rose-500/15 text-rose-300">
+                  <IconCamera className="size-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-foreground">
+                    {selectedTrack && trackHasMasterAudio
+                      ? `Ready to film with ${selectedTrack.title}`
+                      : "Select a track with audio above to start filming"}
+                  </p>
+                  <p className="max-w-lg text-xs text-muted-foreground">
+                    Pick any drop or timestamp on the waveform, set a countdown with 2s music
+                    lead-in, and capture 1–6 synced angles straight into Auto-Edit.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="lg"
+                  disabled={!selectedTrack || !trackHasMasterAudio}
+                  onClick={() => setCameraStudioOpen(true)}
+                  className="mt-1 bg-rose-600 px-6 font-bold text-white hover:bg-rose-500 border-rose-500"
+                >
+                  <IconCamera className="size-4.5" />
+                  <span>Open Camera Studio</span>
+                </Button>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Drag & Drop / Mobile Tap Target */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="video/mp4,video/quicktime,video/*"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) void handleFilesSelected(e.target.files);
+              }}
+            />
+            <div
+              role="button"
+              tabIndex={0}
+              aria-disabled={isUploading}
+              onClick={() => !isUploading && fileInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === " ") && !isUploading) {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (!isUploading && e.dataTransfer.files?.length) {
+                  void handleFilesSelected(e.dataTransfer.files);
+                }
+              }}
+              className={cn(
+                "flex cursor-pointer flex-col items-center justify-center gap-2 border border-dashed px-4 py-8 text-center transition-all focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none",
+                isDragging
+                  ? "border-violet-400 bg-primary/18"
+                  : "border-border/80 bg-background/55 hover:border-violet-400/65 hover:bg-background/80",
+                isUploading && "pointer-events-none opacity-80",
+              )}
+            >
+              {isUploading ? (
+                <>
+                  <IconLoader2 className="size-8 animate-spin text-violet-300" />
+                  <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {ingestMode === "auto_edit"
+                      ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
+                      : "Uploading video & reserving next Autopilot slot..."}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex size-11 items-center justify-center border border-violet-400/35 bg-primary/18 text-violet-200">
+                    <IconUpload className="size-5" />
+                  </div>
+                  <p className="text-sm font-semibold text-foreground">
+                    {ingestMode === "auto_edit"
+                      ? "Drop raw clip(s) here or click to browse"
+                      : "Drop edited vertical video(s) here or click to browse"}
+                  </p>
+                  <p className="max-w-lg text-xs text-muted-foreground">
+                    MP4 / MOV up to 250 MB •{" "}
+                    {ingestMode === "auto_edit"
+                      ? selectedTrack && trackHasMasterAudio
+                        ? multiFileBehavior === "pack"
+                          ? `Drop 1–6 takes of ${selectedTrack.title} to generate ${packCount === "auto" ? "an Auto Content Pack (2–8 videos)" : `${packCount} distinct videos`} across drops & kick switches`
+                          : multiFileBehavior === "mashup"
+                            ? `1 clip for Single-Take, or 2–6 takes of ${selectedTrack.title} for a Beat-Cut Mashup`
+                            : `Auto-syncs each clip to ${selectedTrack.title} as separate posts`
+                        : "Select a track with master audio above to enable Auto-Edit"
+                      : "Adds directly to Review Inbox without re-encoding"}
+                  </p>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </section>
 
       {/* ====================================================================
           2. 1-TAP VERTICAL REVIEW INBOX
           ==================================================================== */}
-      <div className="space-y-3">
+      <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold text-foreground">
               Review Inbox ({reviewPosts.length})
             </h3>
             <p className="text-xs text-muted-foreground">
-              Watch your finished beat-synced edit, switch FX preset in 1 click if desired, and tap{" "}
-              <strong className="text-foreground">Approve for Autopilot</strong>.
+              Preview your finished beat-synced edit, adjust FX or copy if needed, and approve for
+              Autopilot.
             </p>
           </div>
-          {hasActiveRender ? (
-            <Badge className="border-primary/40 bg-primary/15 text-xs text-primary">
-              <IconLoader2 className="mr-1.5 size-3.5 animate-spin" />
-              Rendering in background...
-            </Badge>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {hasActiveRender ? (
+              <Badge className="border-violet-400/40 bg-primary/20 text-xs text-violet-200">
+                <IconLoader2 className="mr-1.5 size-3.5 animate-spin" />
+                Rendering in background...
+              </Badge>
+            ) : null}
+            {(() => {
+              const readyCount = reviewPosts.filter(
+                (p) => p.reviewStatus === "needs_review" && Boolean(p.videoUrl),
+              ).length;
+              if (readyCount < 2) return null;
+              return (
+                <Button
+                  type="button"
+                  size="xs"
+                  onClick={() => setConfirmApproveAllOpen(true)}
+                >
+                  <IconCheck className="size-3.5" />
+                  <span>Approve All Ready ({readyCount})</span>
+                </Button>
+              );
+            })()}
+          </div>
         </div>
 
         {reviewPosts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 border border-dashed border-border/60 bg-card/25 py-10 text-center">
-            <IconCheck className="size-7 text-emerald-400/70" />
-            <p className="text-sm font-semibold text-foreground">Review Inbox is clear</p>
-            <p className="max-w-md text-xs text-muted-foreground">
-              Drop a raw phone clip above to auto-sync and edit it, or view scheduled drops in your
-              Autopilot Queue.
-            </p>
+          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-border/70 bg-card/30 px-4 py-10 text-center">
+            <div className="flex size-10 items-center justify-center border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
+              <IconCheck className="size-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-foreground">Review Inbox is clear</p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                Drop a clip above to create a new edit, or check your scheduled drops in the
+                Autopilot Queue.
+              </p>
+            </div>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => onNavigateTab("queue")}
+            >
+              <span>View Autopilot Queue</span>
+              <IconArrowRight className="size-3.5" />
+            </Button>
           </div>
         ) : (
           <div className="space-y-4">
@@ -1652,7 +2329,29 @@ export function CreateReviewTab({
             })}
           </div>
         )}
-      </div>
+      </section>
+
+      {cameraStudioOpen && selectedTrack && trackHasMasterAudio ? (
+        <InAppCameraStudio
+          track={selectedTrack}
+          preset={selectedPreset}
+          multiFileBehavior={multiFileBehavior}
+          packCount={packCount}
+          onSubmitTakes={handleSubmitRecordedTakes}
+          onClose={() => setCameraStudioOpen(false)}
+        />
+      ) : null}
+
+      <ConfirmActionDialog
+        open={confirmApproveAllOpen}
+        onOpenChange={setConfirmApproveAllOpen}
+        title="Approve all ready edits?"
+        description="Every finished draft in your Review Inbox will be approved and staggered across your upcoming Autopilot cadence slots."
+        confirmLabel="Approve All"
+        variant="default"
+        isPending={isApprovingAll}
+        onConfirm={handleApproveAllReady}
+      />
     </div>
   );
 }

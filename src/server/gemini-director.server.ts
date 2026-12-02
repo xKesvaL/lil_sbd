@@ -93,6 +93,7 @@ function runFfmpegProxy(args: string[]): Promise<void> {
 export async function createGeminiVideoProxy(
   rawClipLocalPath: string,
   maxDurationSec = 75,
+  startSec = 0,
 ): Promise<{ proxyPath: string; sizeBytes: number }> {
   const scratch = getScratchDir();
   const proxyPath = join(
@@ -100,10 +101,12 @@ export async function createGeminiVideoProxy(
     `gemini-proxy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.mp4`,
   );
 
+  const safeStart = Math.max(0, Number(startSec.toFixed(2)));
   await runFfmpegProxy([
     "-y",
     "-v",
     "error",
+    ...(safeStart > 0 ? ["-ss", String(safeStart)] : []),
     "-t",
     String(maxDurationSec),
     "-i",
@@ -190,7 +193,7 @@ export function buildDeterministicDirectionFallback(params: {
       caption: isUnreleased
         ? `Unreleased ${trackContext.bpm} BPM cut: ${trackContext.title}. Still dialing in the final kick balance.`
         : `Main drop from ${trackContext.title}. Full track on all streaming platforms — ${link}`,
-      hookOverlayText: `Wait for the switch — ${trackContext.title}`,
+      hookOverlayText: `Kick switch — ${trackContext.title}`,
       hashtags: ["#uptempo", "#zaagkicks", "#hardcore", "#lilsbd"],
     },
     {
@@ -200,6 +203,46 @@ export function buildDeterministicDirectionFallback(params: {
         : `${trackContext.title} — sharp zaag kicks, zero filler. Listen at ${link}`,
       hookOverlayText: `${trackContext.bpm} BPM zaag pressure`,
       hashtags: ["#uptempohardcore", "#harddance", "#rawtempo", "#lilsbd"],
+    },
+    {
+      title: `${trackContext.title} — Second Half Switch (${trackContext.bpm} BPM)`,
+      caption: isUnreleased
+        ? `Another section from ${trackContext.title} (${trackContext.bpm} BPM). Built for heavy club systems.`
+        : `Favorite kick switch on ${trackContext.title}. Full track live now — ${link}`,
+      hookOverlayText: `${trackContext.title} — switch`,
+      hashtags: ["#uptempohardcore", "#zaag", "#hardcoremusic", "#lilsbd"],
+    },
+    {
+      title: `${trackContext.title} · Zaag Cut (${trackContext.bpm} BPM)`,
+      caption: isUnreleased
+        ? `WIP check on ${trackContext.title}. Heavy distortion on top, clean melody underneath.`
+        : `Heavy cut from ${trackContext.title} (${trackContext.bpm} BPM). Stream it at ${link}`,
+      hookOverlayText: `Zaag cut · ${trackContext.bpm} BPM`,
+      hashtags: ["#zaagkick", "#uptempo", "#hardstyle", "#lilsbd"],
+    },
+    {
+      title: `${trackContext.title} — Peak Drop (${trackContext.stageName})`,
+      caption: isUnreleased
+        ? `Late drop section of ${trackContext.title} (${trackContext.bpm} BPM). Final mix almost locked.`
+        : `Peak section from ${trackContext.title}. Out on Spotify, SoundCloud & YouTube — ${link}`,
+      hookOverlayText: `${trackContext.stageName} — ${trackContext.title}`,
+      hashtags: ["#uptempohardcore", "#harddance", "#kickroll", "#lilsbd"],
+    },
+    {
+      title: `${trackContext.bpm} BPM — ${trackContext.title}`,
+      caption: isUnreleased
+        ? `New uptempo ID: ${trackContext.title}. Let me know which drop hits harder.`
+        : `Still one of my favorite drops to play out: ${trackContext.title}. Full track — ${link}`,
+      hookOverlayText: `${trackContext.bpm} BPM · ${trackContext.title}`,
+      hashtags: ["#uptempo", "#hardcore", "#zaagkicks", "#lilsbd"],
+    },
+    {
+      title: `${trackContext.title} — Live Energy Cut`,
+      caption: isUnreleased
+        ? `Testing how ${trackContext.title} translates on full volume before release day.`
+        : `${trackContext.title} (${trackContext.bpm} BPM) — loud, sharp, musical. ${link}`,
+      hookOverlayText: `Out now — ${trackContext.title}`,
+      hashtags: ["#uptempohardcore", "#zaagkick", "#rawtempo", "#lilsbd"],
     },
   ];
 
@@ -324,6 +367,9 @@ export async function directClipWithGemini(params: {
   variationSeed?: number;
   previousTitle?: string | null;
   takeCount?: number;
+  packSectionHint?: string;
+  targetMasterStartSec?: number;
+  targetDurationSec?: number;
 }): Promise<DirectClipResult> {
   const { apiKey, model } = resolveGeminiConfig(params.profileGeminiModel);
   const fallback = () =>
@@ -351,7 +397,15 @@ export async function directClipWithGemini(params: {
 
   let proxyPath: string | null = null;
   try {
-    const proxy = await createGeminiVideoProxy(clipLocal.localPath, 75);
+    const proxyStartSec =
+      typeof params.targetMasterStartSec === "number" && Number.isFinite(params.targetMasterStartSec)
+        ? Math.max(0, params.targetMasterStartSec - params.detectedOffsetSec - 2)
+        : 0;
+    const proxyMaxDur =
+      typeof params.targetDurationSec === "number" && Number.isFinite(params.targetDurationSec)
+        ? Math.max(24, Math.min(45, params.targetDurationSec + 10))
+        : 75;
+    const proxy = await createGeminiVideoProxy(clipLocal.localPath, proxyMaxDur, proxyStartSec);
     proxyPath = proxy.proxyPath;
 
     // Inline upload cap (~14 MB safety ceiling; 360p@2fps is normally < 1.5 MB)
@@ -393,6 +447,9 @@ export async function directClipWithGemini(params: {
         : "",
       params.variationSeed
         ? `- VARIATION REQUEST #${params.variationSeed}: Pick a fresh angle/caption different from "${params.previousTitle || "previous draft"}".`
+        : "",
+      params.packSectionHint
+        ? `- CONTENT PACK SLICE: This video is specifically highlighting "${params.packSectionHint}". Write a unique, non-repetitive title, caption, and hook tailored to this specific moment of the track.`
         : "",
       ``,
       `EDITING & TONE RULES:`,
