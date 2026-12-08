@@ -35,7 +35,11 @@ const config = defineConfig({
       strategy: ["url", "cookie", "preferredLanguage", "baseLocale"],
       urlPatterns: translatedPathnames,
     }),
-    nitro({ preset: "bun", rollupConfig: { external: [/^@sentry\//] } }),
+    nitro({
+      preset: "bun",
+      serverEntry: "./src/nitro-server.ts",
+      rollupConfig: { external: [/^@sentry\//] },
+    }),
     tailwindcss(),
     tanstackStart({
       router: {

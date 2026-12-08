@@ -10,8 +10,16 @@ export type VideoUploadPurpose = Exclude<UploadPurpose, "master">;
 
 export const UPLOAD_PURPOSES: readonly UploadPurpose[] = ["raw", "vault", "direct", "master"];
 
-/** Client chunk size. Keeps every request far below Bun (128 MB) and Cloudflare (100 MB) caps. */
-export const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+/**
+ * Initial client chunk size (2 MB). Small enough to complete quickly on slow uplinks
+ * without hitting proxy/server timeouts; the client dynamically ramps up on fast links
+ * or steps down to `MIN_UPLOAD_CHUNK_BYTES` on slow/unstable connections.
+ */
+export const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+/** Minimum adaptive chunk size (256 KB) for very slow or unstable connections. */
+export const MIN_UPLOAD_CHUNK_BYTES = 256 * 1024;
+/** Maximum adaptive chunk size (8 MB) used when the connection proves fast. */
+export const MAX_ADAPTIVE_CHUNK_BYTES = 8 * 1024 * 1024;
 /** Hard server-side ceiling per chunk request. */
 export const MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 

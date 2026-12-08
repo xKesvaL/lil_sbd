@@ -1,0 +1,309 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { computeNextChunkSize, uploadMediaWithOptimization } from "./chunked-uploader";
+
+interface MockXhrInstance {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  timeout: number;
+  status: number;
+  responseText: string;
+  aborted: boolean;
+  body: Blob | null;
+  upload: {
+    onprogress: ((ev: { lengthComputable: boolean; loaded: number; total: number }) => void) | null;
+    onload: (() => void) | null;
+  };
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  ontimeout: (() => void) | null;
+  onabort: (() => void) | null;
+  open: (method: string, url: string) => void;
+  setRequestHeader: (name: string, value: string) => void;
+  send: (body: Blob) => void;
+  abort: () => void;
+}
+
+describe("chunked uploader resilience", () => {
+  const originalXhr = globalThis.XMLHttpRequest;
+  const originalFetch = globalThis.fetch;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    globalThis.XMLHttpRequest = originalXhr;
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("adapts chunk sizes down on failures or slow links and up on fast links", () => {
+    const bounds = { min: 256 * 1024, max: 8 * 1024 * 1024 };
+
+    // Fast full chunk doubles up to max
+    expect(
+      computeNextChunkSize(2 * 1024 * 1024, { ok: true, elapsedMs: 500, wasFullChunk: true }, bounds),
+    ).toBe(4 * 1024 * 1024);
+    expect(
+      computeNextChunkSize(8 * 1024 * 1024, { ok: true, elapsedMs: 400, wasFullChunk: true }, bounds),
+    ).toBe(8 * 1024 * 1024);
+
+    // Partial trailing chunk does not falsely scale up
+    expect(
+      computeNextChunkSize(2 * 1024 * 1024, { ok: true, elapsedMs: 100, wasFullChunk: false }, bounds),
+    ).toBe(2 * 1024 * 1024);
+
+    // Slow chunk (>12s) halves toward min
+    expect(
+      computeNextChunkSize(2 * 1024 * 1024, { ok: true, elapsedMs: 18_000, wasFullChunk: true }, bounds),
+    ).toBe(1024 * 1024);
+
+    // Failed chunk immediately halves down to min floor
+    expect(computeNextChunkSize(1024 * 1024, { ok: false }, bounds)).toBe(512 * 1024);
+    expect(computeNextChunkSize(256 * 1024, { ok: false }, bounds)).toBe(256 * 1024);
+  });
+
+  it("halves chunk size on network timeouts, reconciles server offset, and retries finalize", async () => {
+    const chunkSizesSent: number[] = [];
+    const offsetsSent: number[] = [];
+    let serverReceivedBytes = 0;
+    let putCall = 0;
+    let finalizeCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/socials/uploads/init" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            uploadId: "00c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+            chunkSize: 1024 * 1024,
+            minChunkSize: 256 * 1024,
+            maxChunkSize: 8 * 1024 * 1024,
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.startsWith("/api/socials/uploads/") && method === "GET") {
+        return new Response(
+          JSON.stringify({
+            uploadId: "00c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+            status: "uploading",
+            receivedBytes: serverReceivedBytes,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.startsWith("/api/socials/uploads/") && method === "POST") {
+        finalizeCalls++;
+        if (finalizeCalls === 1) {
+          throw new TypeError("Failed to fetch");
+        }
+        return new Response(
+          JSON.stringify({
+            status: "ready",
+            result: { masterAudioPath: "masters/test.wav", sizeBytes: serverReceivedBytes },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    class FakeXHR implements MockXhrInstance {
+      method = "";
+      url = "";
+      headers: Record<string, string> = {};
+      timeout = 0;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      body: Blob | null = null;
+      upload: MockXhrInstance["upload"] = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+
+      setRequestHeader(name: string, value: string) {
+        this.headers[name.toLowerCase()] = value;
+      }
+
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+
+      send(body: Blob) {
+        this.body = body;
+        const offset = Number(this.headers["x-chunk-offset"]);
+        offsetsSent.push(offset);
+        chunkSizesSent.push(body.size);
+        putCall++;
+
+        setTimeout(() => {
+          if (this.aborted) return;
+
+          // Call 1: Simulate connection drop before server persisted anything
+          if (putCall === 1) {
+            this.onerror?.();
+            return;
+          }
+
+          // Call 2: Simulate server saving the chunk, then the response dropping
+          if (putCall === 2) {
+            serverReceivedBytes = Math.max(serverReceivedBytes, offset + body.size);
+            this.onerror?.();
+            return;
+          }
+
+          // Subsequent calls succeed
+          serverReceivedBytes = Math.max(serverReceivedBytes, offset + body.size);
+          this.status = 200;
+          this.responseText = JSON.stringify({
+            receivedBytes: serverReceivedBytes,
+            complete: false,
+          });
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.onload?.();
+        }, 50);
+      }
+    }
+
+    globalThis.XMLHttpRequest = FakeXHR as unknown as typeof XMLHttpRequest;
+
+    const totalSize = 1536 * 1024; // 1.5 MB
+    const file = new File([new Uint8Array(totalSize)], "master.wav", { type: "audio/wav" });
+
+    const uploadPromise = uploadMediaWithOptimization<{ masterAudioPath: string; sizeBytes: number }>({
+      file,
+      purpose: "master",
+    });
+
+    await vi.runAllTimersAsync();
+    const result = await uploadPromise;
+
+    expect(result.masterAudioPath).toBe("masters/test.wav");
+    expect(serverReceivedBytes).toBe(totalSize);
+    // Call 1 tried 1 MB (failed -> halved to 512 KB).
+    // Call 2 sent 512 KB (response dropped, but GET reconciled serverReceivedBytes=512 KB -> halved to 256 KB).
+    // Remaining 1024 KB uploaded without re-sending the first 512 KB!
+    expect(chunkSizesSent[0]).toBe(1024 * 1024);
+    expect(chunkSizesSent[1]).toBe(512 * 1024);
+    expect(offsetsSent[2]).toBe(512 * 1024);
+    expect(finalizeCalls).toBe(2);
+  });
+
+  it("never times out a slow upload as long as bytes keep advancing, but recovers when stalled", async () => {
+    let putCall = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/socials/uploads/init") {
+        return new Response(
+          JSON.stringify({
+            uploadId: "11c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+            chunkSize: 512 * 1024,
+            minChunkSize: 256 * 1024,
+            maxChunkSize: 8 * 1024 * 1024,
+          }),
+          { status: 201 },
+        );
+      }
+      if (method === "GET") {
+        return new Response(JSON.stringify({ receivedBytes: 0, status: "uploading" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ status: "ready", result: { masterAudioPath: "masters/slow.wav" } }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    class SlowThenStallXHR implements MockXhrInstance {
+      method = "";
+      url = "";
+      headers: Record<string, string> = {};
+      timeout = 0;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      body: Blob | null = null;
+      upload: MockXhrInstance["upload"] = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+
+      setRequestHeader(name: string, value: string) {
+        this.headers[name.toLowerCase()] = value;
+      }
+
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+
+      send(body: Blob) {
+        this.body = body;
+        putCall++;
+
+        if (putCall === 1) {
+          // Stall completely (never emit progress) -> stall watchdog should abort after 60s and retry
+          return;
+        }
+
+        // Call 2: Very slow steady trickle lasting 150 seconds total (10 steps x 15s) — must NOT time out!
+        let step = 0;
+        const steps = 10;
+        const tick = () => {
+          if (this.aborted) return;
+          step++;
+          const loaded = Math.min(body.size, Math.round((body.size * step) / steps));
+          this.upload.onprogress?.({ lengthComputable: true, loaded, total: body.size });
+          if (step < steps) {
+            setTimeout(tick, 15_000);
+          } else {
+            this.status = 200;
+            this.responseText = JSON.stringify({
+              receivedBytes: Number(this.headers["x-chunk-offset"]) + body.size,
+              complete: true,
+            });
+            this.onload?.();
+          }
+        };
+        setTimeout(tick, 15_000);
+      }
+    }
+
+    globalThis.XMLHttpRequest = SlowThenStallXHR as unknown as typeof XMLHttpRequest;
+
+    const file = new File([new Uint8Array(256 * 1024)], "slow.wav", { type: "audio/wav" });
+    const uploadPromise = uploadMediaWithOptimization<{ masterAudioPath: string }>({
+      file,
+      purpose: "master",
+    });
+
+    await vi.runAllTimersAsync();
+    const res = await uploadPromise;
+    expect(res.masterAudioPath).toBe("masters/slow.wav");
+    expect(putCall).toBe(2);
+  });
+});

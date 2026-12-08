@@ -11,7 +11,9 @@ import {
   hasAllowedExtension,
   isDurationWithinLimit,
   isVideoPurpose,
+  MAX_ADAPTIVE_CHUNK_BYTES,
   MAX_VIDEO_DURATION_SEC,
+  MIN_UPLOAD_CHUNK_BYTES,
   UPLOAD_CHUNK_BYTES,
   type UploadPurpose,
 } from "#/lib/upload-policy";
@@ -57,8 +59,29 @@ export interface UploadMediaOptions {
   onController?: (controller: UploadController) => void;
 }
 
-const MAX_CHUNK_RETRIES = 3;
+const MAX_INIT_RETRIES = 4;
+const MAX_CHUNK_RETRIES = 8;
+const MAX_FINALIZE_RETRIES = 5;
+const MAX_POLL_CONSECUTIVE_ERRORS = 10;
 const POLL_INTERVAL_MS = 1200;
+
+/**
+ * Inactivity watchdog while request bytes are being uploaded.
+ * Resets every time progress advances, so steady slow uplinks NEVER time out.
+ */
+const CHUNK_STALL_TIMEOUT_MS = 60_000;
+/**
+ * Generous wait after the browser hands the chunk to the OS TCP buffer, giving
+ * slow uplinks plenty of time to drain buffered bytes and receive the server ACK.
+ */
+const CHUNK_RESPONSE_TIMEOUT_MS = 120_000;
+const STATUS_SYNC_TIMEOUT_MS = 15_000;
+const FINALIZE_TIMEOUT_MS = 180_000;
+
+/** Chunk duration targets for adaptive sizing. */
+const FAST_CHUNK_THRESHOLD_MS = 2_000;
+const SLOW_CHUNK_THRESHOLD_MS = 12_000;
+const MAX_BACKOFF_MS = 30_000;
 
 function makeAbortError(): Error {
   const err = new Error("Upload cancelled");
@@ -71,6 +94,34 @@ export function isUploadAbortError(err: unknown): boolean {
     (err instanceof DOMException && err.name === "AbortError") ||
     (err instanceof Error && err.name === "AbortError")
   );
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status >= 500 || status === 429 || status === 408;
+}
+
+function computeBackoffMs(attempt: number): number {
+  const base = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** Math.max(0, attempt - 1));
+  const jitter = 0.85 + Math.random() * 0.3;
+  return Math.round(base * jitter);
+}
+
+export function computeNextChunkSize(
+  currentSize: number,
+  outcome: { ok: true; elapsedMs: number; wasFullChunk: boolean } | { ok: false },
+  bounds: { min: number; max: number },
+): number {
+  const clamp = (size: number) => Math.max(bounds.min, Math.min(bounds.max, size));
+  if (!outcome.ok) {
+    return clamp(Math.floor(currentSize / 2));
+  }
+  if (outcome.elapsedMs > SLOW_CHUNK_THRESHOLD_MS) {
+    return clamp(Math.floor(currentSize / 2));
+  }
+  if (outcome.wasFullChunk && outcome.elapsedMs < FAST_CHUNK_THRESHOLD_MS) {
+    return clamp(currentSize * 2);
+  }
+  return clamp(currentSize);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -91,6 +142,145 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function isBrowserOffline(): boolean {
+  return typeof navigator !== "undefined" && navigator.onLine === false;
+}
+
+function waitForOnline(signal: AbortSignal, onOffline?: () => void): Promise<void> {
+  if (!isBrowserOffline()) return Promise.resolve();
+  onOffline?.();
+
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const cleanup = () => {
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
+      }
+      clearInterval(recheckTimer);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const onOnline = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(makeAbortError());
+    };
+
+    const recheckTimer = setInterval(() => {
+      if (!isBrowserOffline()) {
+        onOnline();
+      }
+    }, 2500);
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", onOnline, { once: true });
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Response> {
+  if (signal.aborted) throw makeAbortError();
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => controller.abort();
+  signal.addEventListener("abort", onParentAbort, { once: true });
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (signal.aborted) throw makeAbortError();
+    if (timedOut) throw new Error("Request timed out");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onParentAbort);
+  }
+}
+
+async function fetchJsonWithRetry<T extends Record<string, unknown>>(
+  url: string,
+  init: RequestInit,
+  options: {
+    signal: AbortSignal;
+    maxRetries: number;
+    timeoutMs: number;
+    fallbackError: string;
+    onRetry?: (attempt: number, maxRetries: number) => void;
+    onOffline?: () => void;
+  },
+): Promise<{ status: number; ok: boolean; body: T }> {
+  let attempt = 0;
+
+  while (true) {
+    await waitForOnline(options.signal, options.onOffline);
+    if (options.signal.aborted) throw makeAbortError();
+
+    try {
+      const res = await fetchWithTimeout(url, init, options.signal, options.timeoutMs);
+      const body = (await res.json().catch(() => ({}))) as T;
+
+      if (res.ok || !isRetryableStatus(res.status) || attempt >= options.maxRetries) {
+        return { status: res.status, ok: res.ok, body };
+      }
+    } catch (err) {
+      if (isUploadAbortError(err) || options.signal.aborted) throw makeAbortError();
+      if (attempt >= options.maxRetries) {
+        throw err instanceof Error ? err : new Error(options.fallbackError);
+      }
+    }
+
+    attempt++;
+    options.onRetry?.(attempt, options.maxRetries);
+    await waitForOnline(options.signal, options.onOffline);
+    await sleep(computeBackoffMs(attempt), options.signal);
+  }
+}
+
+async function reconcileRemoteOffset(
+  sessionUrl: string,
+  signal: AbortSignal,
+): Promise<number | null> {
+  if (signal.aborted || isBrowserOffline()) return null;
+  try {
+    const res = await fetchWithTimeout(
+      sessionUrl,
+      { method: "GET" },
+      signal,
+      STATUS_SYNC_TIMEOUT_MS,
+    );
+    if (!res.ok) return null;
+    const body = (await res.json().catch(() => null)) as { receivedBytes?: unknown } | null;
+    if (body && typeof body.receivedBytes === "number" && Number.isFinite(body.receivedBytes)) {
+      return body.receivedBytes;
+    }
+    return null;
+  } catch (err) {
+    if (isUploadAbortError(err) || signal.aborted) throw makeAbortError();
+    return null;
+  }
+}
+
 function sendChunkXhr(
   url: string,
   offset: number,
@@ -106,26 +296,84 @@ function sendChunkXhr(
 
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
+    // Keep xhr.timeout = 0 so steady slow uploads never hit a fixed wall-clock cutoff;
+    // inactivity is enforced by the progress-resetting watchdog below.
+    xhr.timeout = 0;
     xhr.setRequestHeader("x-chunk-offset", String(offset));
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
 
+    let settled = false;
+    let lastLoaded = 0;
+    let watchdog: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (watchdog !== null) {
+        clearTimeout(watchdog);
+        watchdog = null;
+      }
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const armWatchdog = (timeoutMs: number, message: string) => {
+      if (settled) return;
+      if (watchdog !== null) clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          xhr.abort();
+        } catch {
+          // Ignore abort errors on already-closed XHR
+        }
+        reject(new Error(message));
+      }, timeoutMs);
+    };
+
     const onAbort = () => {
-      xhr.abort();
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        xhr.abort();
+      } catch {
+        // Ignore
+      }
       reject(makeAbortError());
     };
     signal.addEventListener("abort", onAbort, { once: true });
 
-    const cleanup = () => {
-      signal.removeEventListener("abort", onAbort);
-    };
+    armWatchdog(CHUNK_STALL_TIMEOUT_MS, "Upload stalled waiting for network");
 
     xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        onChunkBytesLoaded(Math.min(chunk.size, ev.loaded));
+      if (settled || !ev.lengthComputable) return;
+      const loaded = Math.min(chunk.size, ev.loaded);
+      onChunkBytesLoaded(loaded);
+      if (loaded > lastLoaded) {
+        lastLoaded = loaded;
+        if (loaded >= chunk.size) {
+          armWatchdog(CHUNK_RESPONSE_TIMEOUT_MS, "Timed out waiting for server response");
+        } else {
+          armWatchdog(CHUNK_STALL_TIMEOUT_MS, "Upload stalled waiting for network");
+        }
       }
     };
 
+    xhr.upload.onload = () => {
+      if (settled) return;
+      armWatchdog(CHUNK_RESPONSE_TIMEOUT_MS, "Timed out waiting for server response");
+    };
+
     xhr.onload = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       let body: Record<string, unknown> | null = null;
       try {
@@ -137,13 +385,15 @@ function sendChunkXhr(
     };
 
     xhr.onerror = () => {
-      cleanup();
-      reject(new Error("Network error while uploading chunk"));
+      fail(new Error("Network error while uploading chunk"));
+    };
+
+    xhr.ontimeout = () => {
+      fail(new Error("Chunk upload timed out"));
     };
 
     xhr.onabort = () => {
-      cleanup();
-      reject(makeAbortError());
+      fail(signal.aborted ? makeAbortError() : new Error("Upload connection aborted"));
     };
 
     xhr.send(chunk);
@@ -163,8 +413,9 @@ function abortRemoteSession(uploadId: string): void {
  *
  * 1. Client metadata probe + instant duration/size guardrail check
  * 2. Optional hardware WebCodecs optimization (`mediabunny`) with Skip & Cancel
- * 3. Resumable 8 MB chunked streaming upload (never hits Bun/Cloudflare body caps)
- * 4. Instant 200 finalize for compact clips, or 202 live-polled FFmpeg fallback
+ * 3. Adaptive chunked streaming upload (256 KB–8 MB) with progress-based stall
+ *    detection, offline waiting, server offset reconciliation, and generous retries
+ * 4. Idempotent finalize (instant 200 for compact clips, or 202 live-polled FFmpeg fallback)
  */
 export async function uploadMediaWithOptimization<TResult = unknown>(
   options: UploadMediaOptions,
@@ -239,7 +490,9 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     let uploadFile = file;
     let optimizedOnDevice = false;
     let clientDurationSec: number | undefined =
-      options.clientDurationSec && Number.isFinite(options.clientDurationSec) && options.clientDurationSec > 0
+      options.clientDurationSec &&
+      Number.isFinite(options.clientDurationSec) &&
+      options.clientDurationSec > 0
         ? options.clientDurationSec
         : undefined;
 
@@ -297,54 +550,109 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
 
     if (cancelController.signal.aborted) throw makeAbortError();
 
-    // 1. Initialize server-side chunked session
+    // 1. Initialize server-side chunked session (with transient retry)
     emit("uploading", 0, `Uploading (${formatUploadBytes(uploadFile.size)})...`, {
       uploadSizeBytes: uploadFile.size,
       uploadedBytes: 0,
     });
 
-    const initRes = await fetch("/api/socials/uploads/init", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: cancelController.signal,
-      body: JSON.stringify({
-        purpose,
-        fileName: uploadFile.name,
-        totalSize: uploadFile.size,
-        mimeType: uploadFile.type,
-        clientDurationSec: clientDurationSec ?? null,
-        optimizedOnDevice,
-        ...(purpose === "vault" && options.vault ? { vault: options.vault } : {}),
-      }),
-    });
-
-    const initJson = (await initRes.json().catch(() => ({}))) as {
+    const initResponse = await fetchJsonWithRetry<{
       uploadId?: string;
       chunkSize?: number;
+      minChunkSize?: number;
+      maxChunkSize?: number;
       error?: string;
-    };
-    if (!initRes.ok || !initJson.uploadId) {
-      throw new Error(initJson.error || `Could not start upload (${initRes.status})`);
+    }>(
+      "/api/socials/uploads/init",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          purpose,
+          fileName: uploadFile.name,
+          totalSize: uploadFile.size,
+          mimeType: uploadFile.type,
+          clientDurationSec: clientDurationSec ?? null,
+          optimizedOnDevice,
+          ...(purpose === "vault" && options.vault ? { vault: options.vault } : {}),
+        }),
+      },
+      {
+        signal: cancelController.signal,
+        maxRetries: MAX_INIT_RETRIES,
+        timeoutMs: 30_000,
+        fallbackError: "Could not start upload",
+        onRetry: (attempt, maxRetries) => {
+          emit("uploading", 0, `Connection unstable — starting upload (${attempt}/${maxRetries})...`, {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: 0,
+          });
+        },
+        onOffline: () => {
+          emit("uploading", 0, "Offline — waiting for connection...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: 0,
+          });
+        },
+      },
+    );
+
+    const initJson = initResponse.body;
+    if (!initResponse.ok || !initJson.uploadId) {
+      throw new Error(initJson.error || `Could not start upload (${initResponse.status})`);
     }
 
     uploadId = initJson.uploadId;
-    const chunkSize =
+    const minChunkSize =
+      typeof initJson.minChunkSize === "number" && initJson.minChunkSize > 0
+        ? initJson.minChunkSize
+        : MIN_UPLOAD_CHUNK_BYTES;
+    const serverMaxChunk =
+      typeof initJson.maxChunkSize === "number" && initJson.maxChunkSize > 0
+        ? initJson.maxChunkSize
+        : MAX_ADAPTIVE_CHUNK_BYTES;
+    const maxAdaptiveChunkSize = Math.max(
+      minChunkSize,
+      Math.min(serverMaxChunk, MAX_ADAPTIVE_CHUNK_BYTES),
+    );
+    const initialChunkSize =
       typeof initJson.chunkSize === "number" && initJson.chunkSize > 0
         ? initJson.chunkSize
         : UPLOAD_CHUNK_BYTES;
+    let currentChunkSize = Math.max(minChunkSize, Math.min(initialChunkSize, maxAdaptiveChunkSize));
+
     const sessionUrl = `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
 
-    // 2. Stream sequential chunks with automatic retries & offset reconciliation
+    // 2. Stream sequential adaptive chunks with stall watchdog, retries & offset reconciliation
     let offset = 0;
+    let highWaterBytes = 0;
+
     while (offset < uploadFile.size) {
       if (cancelController.signal.aborted) throw makeAbortError();
-      const end = Math.min(offset + chunkSize, uploadFile.size);
-      const chunk = uploadFile.slice(offset, end);
       let attempt = 0;
       let chunkSent = false;
 
       while (!chunkSent) {
         if (cancelController.signal.aborted) throw makeAbortError();
+
+        const currentPct = Math.min(
+          99,
+          Math.round((Math.max(offset, highWaterBytes) / uploadFile.size) * 100),
+        );
+        await waitForOnline(cancelController.signal, () => {
+          emit("uploading", currentPct, "Offline — waiting for connection...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+        });
+
+        const end = Math.min(offset + currentChunkSize, uploadFile.size);
+        const chunk = uploadFile.slice(offset, end);
+        const wasFullChunk = chunk.size === currentChunkSize;
+        const attemptStartMs = Date.now();
+        let lastFailureError: Error | null = null;
+        let nonRetryableError: Error | null = null;
+
         try {
           const res = await sendChunkXhr(
             sessionUrl,
@@ -353,19 +661,30 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
             cancelController.signal,
             (loaded) => {
               const totalLoaded = Math.min(uploadFile.size, offset + loaded);
-              const pct = Math.round((totalLoaded / uploadFile.size) * 100);
+              highWaterBytes = Math.max(highWaterBytes, totalLoaded);
+              const pct = Math.min(99, Math.round((highWaterBytes / uploadFile.size) * 100));
               emit("uploading", pct, `Uploading (${pct}%)...`, {
                 uploadSizeBytes: uploadFile.size,
-                uploadedBytes: totalLoaded,
+                uploadedBytes: highWaterBytes,
               });
             },
           );
 
           if (res.status >= 200 && res.status < 300) {
+            const elapsedMs = Date.now() - attemptStartMs;
+            currentChunkSize = computeNextChunkSize(
+              currentChunkSize,
+              { ok: true, elapsedMs, wasFullChunk },
+              { min: minChunkSize, max: maxAdaptiveChunkSize },
+            );
             const received =
               typeof res.body?.receivedBytes === "number" ? res.body.receivedBytes : end;
             offset = received;
-            const pct = Math.round((offset / uploadFile.size) * 100);
+            highWaterBytes = Math.max(highWaterBytes, offset);
+            const pct =
+              offset >= uploadFile.size
+                ? 100
+                : Math.min(99, Math.round((offset / uploadFile.size) * 100));
             emit("uploading", pct, `Uploading (${pct}%)...`, {
               uploadSizeBytes: uploadFile.size,
               uploadedBytes: offset,
@@ -376,48 +695,125 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
 
           if (res.status === 409 && typeof res.body?.receivedBytes === "number") {
             offset = res.body.receivedBytes;
+            highWaterBytes = Math.max(highWaterBytes, offset);
             chunkSent = true;
             continue;
           }
 
-          const retryable = res.status >= 500 || res.status === 429 || res.status === 408;
-          if (!retryable || attempt >= MAX_CHUNK_RETRIES) {
-            const serverMsg =
-              typeof res.body?.error === "string"
-                ? res.body.error
-                : `Upload failed (${res.status})`;
-            throw new Error(serverMsg);
+          const serverMsg =
+            typeof res.body?.error === "string"
+              ? res.body.error
+              : `Upload failed (${res.status})`;
+          if (!isRetryableStatus(res.status)) {
+            nonRetryableError = new Error(serverMsg);
+          } else {
+            lastFailureError = new Error(serverMsg);
           }
         } catch (err) {
-          if (isUploadAbortError(err)) throw err;
-          if (attempt >= MAX_CHUNK_RETRIES) throw err;
+          if (isUploadAbortError(err) || cancelController.signal.aborted) throw makeAbortError();
+          lastFailureError = err instanceof Error ? err : new Error("Network error while uploading chunk");
+        }
+
+        if (nonRetryableError) {
+          throw nonRetryableError;
+        }
+
+        // Shrink chunk size so slow or flaky connections succeed on the next attempt
+        currentChunkSize = computeNextChunkSize(
+          currentChunkSize,
+          { ok: false },
+          { min: minChunkSize, max: maxAdaptiveChunkSize },
+        );
+
+        // Before re-uploading, ask the server whether it already persisted our bytes
+        // (common when the response is lost on an unstable link).
+        const remoteReceived = await reconcileRemoteOffset(sessionUrl, cancelController.signal);
+        if (remoteReceived !== null && remoteReceived > offset) {
+          offset = remoteReceived;
+          highWaterBytes = Math.max(highWaterBytes, offset);
+          const pct =
+            offset >= uploadFile.size
+              ? 100
+              : Math.min(99, Math.round((offset / uploadFile.size) * 100));
+          emit("uploading", pct, `Uploading (${pct}%)...`, {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+          chunkSent = true;
+          continue;
+        }
+
+        if (attempt >= MAX_CHUNK_RETRIES) {
+          throw lastFailureError ?? new Error("Upload timed out after multiple retries");
         }
 
         attempt++;
-        const backoffMs = 500 * 2 ** (attempt - 1);
-        await sleep(backoffMs, cancelController.signal);
+        const retryPct = Math.min(
+          99,
+          Math.round((Math.max(offset, highWaterBytes) / uploadFile.size) * 100),
+        );
+        emit(
+          "uploading",
+          retryPct,
+          `Connection unstable — retrying (${attempt}/${MAX_CHUNK_RETRIES})...`,
+          {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          },
+        );
+
+        await waitForOnline(cancelController.signal, () => {
+          emit("uploading", retryPct, "Offline — waiting for connection...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+        });
+        await sleep(computeBackoffMs(attempt), cancelController.signal);
       }
     }
 
-    // 3. Finalize (instant 200 for compact clips, or 202 async FFmpeg fallback)
+    // 3. Finalize (idempotent; retried automatically on transient network/5xx errors)
     emit("finalizing", 100, "Finalizing upload...", {
       uploadSizeBytes: uploadFile.size,
       uploadedBytes: uploadFile.size,
     });
 
-    const finRes = await fetch(sessionUrl, {
-      method: "POST",
-      signal: cancelController.signal,
-    });
-    const finJson = (await finRes.json().catch(() => ({}))) as {
+    const finResponse = await fetchJsonWithRetry<{
       status?: string;
       result?: TResult;
       progressPct?: number;
       error?: string;
-    };
+    }>(
+      sessionUrl,
+      { method: "POST" },
+      {
+        signal: cancelController.signal,
+        maxRetries: MAX_FINALIZE_RETRIES,
+        timeoutMs: FINALIZE_TIMEOUT_MS,
+        fallbackError: "Could not finish upload",
+        onRetry: (attempt, maxRetries) => {
+          emit(
+            "finalizing",
+            100,
+            `Connection unstable — retrying finalization (${attempt}/${maxRetries})...`,
+            {
+              uploadSizeBytes: uploadFile.size,
+              uploadedBytes: uploadFile.size,
+            },
+          );
+        },
+        onOffline: () => {
+          emit("finalizing", 100, "Offline — waiting to finish upload...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: uploadFile.size,
+          });
+        },
+      },
+    );
 
-    if (!finRes.ok) {
-      throw new Error(finJson.error || `Could not finish upload (${finRes.status})`);
+    const finJson = finResponse.body;
+    if (!finResponse.ok) {
+      throw new Error(finJson.error || `Could not finish upload (${finResponse.status})`);
     }
 
     if (finJson.status === "ready") {
@@ -425,19 +821,44 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       return finJson.result as TResult;
     }
 
-    // 4. Server-side FFmpeg fallback: poll until ready or failed
+    // 4. Server-side FFmpeg fallback: poll until ready or failed (resilient to transient glitches)
     let lastPct = finJson.progressPct ?? 0;
     emit("optimizing_server", lastPct, `Optimizing on server (${lastPct}%)...`, {
       uploadSizeBytes: uploadFile.size,
       uploadedBytes: uploadFile.size,
     });
 
+    let consecutivePollErrors = 0;
     while (true) {
-      await sleep(POLL_INTERVAL_MS, cancelController.signal);
-      const statusRes = await fetch(sessionUrl, {
-        method: "GET",
-        signal: cancelController.signal,
+      const waitMs =
+        consecutivePollErrors > 0
+          ? Math.max(POLL_INTERVAL_MS, computeBackoffMs(consecutivePollErrors))
+          : POLL_INTERVAL_MS;
+      await sleep(waitMs, cancelController.signal);
+      await waitForOnline(cancelController.signal, () => {
+        emit("optimizing_server", lastPct, "Offline — waiting for connection...", {
+          uploadSizeBytes: uploadFile.size,
+          uploadedBytes: uploadFile.size,
+        });
       });
+
+      let statusRes: Response;
+      try {
+        statusRes = await fetchWithTimeout(
+          sessionUrl,
+          { method: "GET" },
+          cancelController.signal,
+          30_000,
+        );
+      } catch (err) {
+        if (isUploadAbortError(err) || cancelController.signal.aborted) throw makeAbortError();
+        consecutivePollErrors++;
+        if (consecutivePollErrors > MAX_POLL_CONSECUTIVE_ERRORS) {
+          throw err instanceof Error ? err : new Error("Lost connection while optimizing video");
+        }
+        continue;
+      }
+
       const statusJson = (await statusRes.json().catch(() => ({}))) as {
         status?: string;
         progressPct?: number | null;
@@ -445,8 +866,17 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         error?: string;
       };
       if (!statusRes.ok) {
-        throw new Error(statusJson.error || `Could not check optimization status (${statusRes.status})`);
+        if (isRetryableStatus(statusRes.status) && consecutivePollErrors < MAX_POLL_CONSECUTIVE_ERRORS) {
+          consecutivePollErrors++;
+          continue;
+        }
+        throw new Error(
+          statusJson.error || `Could not check optimization status (${statusRes.status})`,
+        );
       }
+
+      consecutivePollErrors = 0;
+
       if (statusJson.status === "ready") {
         uploadId = null;
         emit("optimizing_server", 100, "Optimization complete", {

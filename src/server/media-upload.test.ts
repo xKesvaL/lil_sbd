@@ -225,8 +225,10 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(storedBytes.byteLength).toBe(wavBytes.byteLength);
       expect(Buffer.compare(Buffer.from(storedBytes), Buffer.from(wavBytes))).toBe(0);
 
-      // Staging dir removed immediately
-      expect(existsSync(join(getUploadStagingRoot(), uploadId))).toBe(false);
+      // Staging payload removed immediately while meta.json stays for idempotent finalize retries
+      expect(existsSync(join(getUploadStagingRoot(), uploadId, "payload.part"))).toBe(false);
+      const finalizedRetry = await finalizeUploadSession("user-a", uploadId);
+      expect(finalizedRetry).toEqual(finalized);
     });
 
     it("cleans up staging files when a session is aborted", async () => {
@@ -288,7 +290,9 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(result.width).toBe(720);
       expect(result.height).toBe(1280);
       expect(result.sizeBytes).toBe(videoBytes.byteLength);
-      expect(existsSync(join(getUploadStagingRoot(), uploadId))).toBe(false);
+      expect(existsSync(join(getUploadStagingRoot(), uploadId, "payload.part"))).toBe(false);
+      const finalizedRetry = await finalizeUploadSession("user-a", uploadId);
+      expect(finalizedRetry).toEqual(finalized);
     });
 
     it("runs async server FFmpeg normalization (202 -> ready) for high-res/high-fps fallback clips", async () => {

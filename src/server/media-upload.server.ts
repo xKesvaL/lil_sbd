@@ -25,6 +25,7 @@ import {
   isVideoPurpose,
   MAX_UPLOAD_CHUNK_BYTES,
   MAX_VIDEO_DURATION_SEC,
+  MIN_UPLOAD_CHUNK_BYTES,
   type NormalizationReason,
   UPLOAD_CHUNK_BYTES,
   type UploadPurpose,
@@ -380,7 +381,7 @@ function countActiveSessionsForUser(userId: string): number {
 export function initUploadSession(
   userId: string,
   input: InitUploadInput,
-): { uploadId: string; chunkSize: number; maxChunkSize: number } {
+): { uploadId: string; chunkSize: number; minChunkSize: number; maxChunkSize: number } {
   if (!isUploadPurpose(input.purpose)) {
     throw new UploadError(400, "Unknown upload type");
   }
@@ -478,7 +479,12 @@ export function initUploadSession(
   };
   writeMeta(meta);
 
-  return { uploadId, chunkSize: UPLOAD_CHUNK_BYTES, maxChunkSize: MAX_UPLOAD_CHUNK_BYTES };
+  return {
+    uploadId,
+    chunkSize: UPLOAD_CHUNK_BYTES,
+    minChunkSize: MIN_UPLOAD_CHUNK_BYTES,
+    maxChunkSize: MAX_UPLOAD_CHUNK_BYTES,
+  };
 }
 
 export async function appendUploadChunk(
@@ -851,7 +857,12 @@ export async function finalizeUploadSession(
         throw new UploadError(400, "Could not read this audio file. Export it as WAV or MP3.");
       }
       const result = await storeFinalMedia(meta, source, null, false);
-      removeSessionDir(uploadId);
+      meta.status = "ready";
+      meta.progressPct = 100;
+      meta.result = result;
+      meta.error = null;
+      writeMeta(meta);
+      removeFileQuietly(source);
       return { status: "ready", result };
     }
 
@@ -888,7 +899,12 @@ export async function finalizeUploadSession(
 
     if (reasons.length === 0) {
       const result = await storeFinalMedia(meta, source, probe, false);
-      removeSessionDir(uploadId);
+      meta.status = "ready";
+      meta.progressPct = 100;
+      meta.result = result;
+      meta.error = null;
+      writeMeta(meta);
+      removeFileQuietly(source);
       return { status: "ready", result };
     }
 
