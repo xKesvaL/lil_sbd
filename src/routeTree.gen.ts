@@ -16,16 +16,20 @@ import { Route as PresskitRouteImport } from './routes/presskit'
 import { Route as AdminIndexRouteImport } from './routes/admin.index'
 import { Route as AdminLoginRouteImport } from './routes/admin.login'
 import { Route as AdminSocialsRouteImport } from './routes/admin.socials'
+import { Route as ListenSlugRouteImport } from './routes/listen.$slug'
 import { Route as PresskitIndexRouteImport } from './routes/presskit.index'
 import { Route as PresskitDownloadRouteImport } from './routes/presskit.download'
 import { Route as AdminSocialsIndexRouteImport } from './routes/admin.socials.index'
 import { Route as AdminSocialsQueueRouteImport } from './routes/admin.socials.queue'
+import { Route as AdminSocialsReleasesRouteImport } from './routes/admin.socials.releases'
 import { Route as AdminSocialsSettingsRouteImport } from './routes/admin.socials.settings'
+import { Route as AdminSocialsVaultRouteImport } from './routes/admin.socials.vault'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 import { Route as ApiSocialsCronRouteImport } from './routes/api/socials/cron'
 import { Route as ApiSocialsMasterUploadRouteImport } from './routes/api/socials/master-upload'
 import { Route as ApiSocialsRawUploadRouteImport } from './routes/api/socials/raw-upload'
 import { Route as ApiSocialsUploadRouteImport } from './routes/api/socials/upload'
+import { Route as ApiSocialsVaultUploadRouteImport } from './routes/api/socials/vault-upload'
 import { Route as ApiSocialsMediaSplatRouteImport } from './routes/api/socials/media.$'
 import { Route as ApiSocialsOauthPlatformRouteImport } from './routes/api/socials/oauth.$platform'
 
@@ -64,6 +68,11 @@ const AdminSocialsRoute = AdminSocialsRouteImport.update({
   path: '/socials',
   getParentRoute: () => AdminRoute,
 } as any)
+const ListenSlugRoute = ListenSlugRouteImport.update({
+  id: '/listen/$slug',
+  path: '/listen/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const PresskitIndexRoute = PresskitIndexRouteImport.update({
   id: '/',
   path: '/',
@@ -84,9 +93,19 @@ const AdminSocialsQueueRoute = AdminSocialsQueueRouteImport.update({
   path: '/queue',
   getParentRoute: () => AdminSocialsRoute,
 } as any)
+const AdminSocialsReleasesRoute = AdminSocialsReleasesRouteImport.update({
+  id: '/releases',
+  path: '/releases',
+  getParentRoute: () => AdminSocialsRoute,
+} as any)
 const AdminSocialsSettingsRoute = AdminSocialsSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => AdminSocialsRoute,
+} as any)
+const AdminSocialsVaultRoute = AdminSocialsVaultRouteImport.update({
+  id: '/vault',
+  path: '/vault',
   getParentRoute: () => AdminSocialsRoute,
 } as any)
 const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
@@ -114,6 +133,11 @@ const ApiSocialsUploadRoute = ApiSocialsUploadRouteImport.update({
   path: '/api/socials/upload',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSocialsVaultUploadRoute = ApiSocialsVaultUploadRouteImport.update({
+  id: '/api/socials/vault-upload',
+  path: '/api/socials/vault-upload',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSocialsMediaSplatRoute = ApiSocialsMediaSplatRouteImport.update({
   id: '/api/socials/media/$',
   path: '/api/socials/media/$',
@@ -132,16 +156,20 @@ export interface FileRoutesByFullPath {
   '/presskit': typeof PresskitRouteWithChildren
   '/admin/login': typeof AdminLoginRoute
   '/admin/socials': typeof AdminSocialsRouteWithChildren
+  '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
   '/admin/': typeof AdminIndexRoute
   '/presskit/': typeof PresskitIndexRoute
   '/admin/socials/queue': typeof AdminSocialsQueueRoute
+  '/admin/socials/releases': typeof AdminSocialsReleasesRoute
   '/admin/socials/settings': typeof AdminSocialsSettingsRoute
+  '/admin/socials/vault': typeof AdminSocialsVaultRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/admin/socials/': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
@@ -150,16 +178,20 @@ export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/download': typeof DownloadRoute
   '/admin/login': typeof AdminLoginRoute
+  '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
   '/admin': typeof AdminIndexRoute
   '/presskit': typeof PresskitIndexRoute
   '/admin/socials/queue': typeof AdminSocialsQueueRoute
+  '/admin/socials/releases': typeof AdminSocialsReleasesRoute
   '/admin/socials/settings': typeof AdminSocialsSettingsRoute
+  '/admin/socials/vault': typeof AdminSocialsVaultRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/admin/socials': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
@@ -172,16 +204,20 @@ export interface FileRoutesById {
   '/presskit': typeof PresskitRouteWithChildren
   '/admin/login': typeof AdminLoginRoute
   '/admin/socials': typeof AdminSocialsRouteWithChildren
+  '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
   '/admin/': typeof AdminIndexRoute
   '/presskit/': typeof PresskitIndexRoute
   '/admin/socials/queue': typeof AdminSocialsQueueRoute
+  '/admin/socials/releases': typeof AdminSocialsReleasesRoute
   '/admin/socials/settings': typeof AdminSocialsSettingsRoute
+  '/admin/socials/vault': typeof AdminSocialsVaultRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/admin/socials/': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
@@ -195,16 +231,20 @@ export interface FileRouteTypes {
     | '/presskit'
     | '/admin/login'
     | '/admin/socials'
+    | '/listen/$slug'
     | '/presskit/download'
     | '/admin/'
     | '/presskit/'
     | '/admin/socials/queue'
+    | '/admin/socials/releases'
     | '/admin/socials/settings'
+    | '/admin/socials/vault'
     | '/api/auth/$'
     | '/api/socials/cron'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/vault-upload'
     | '/admin/socials/'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
@@ -213,16 +253,20 @@ export interface FileRouteTypes {
     | '/'
     | '/download'
     | '/admin/login'
+    | '/listen/$slug'
     | '/presskit/download'
     | '/admin'
     | '/presskit'
     | '/admin/socials/queue'
+    | '/admin/socials/releases'
     | '/admin/socials/settings'
+    | '/admin/socials/vault'
     | '/api/auth/$'
     | '/api/socials/cron'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/vault-upload'
     | '/admin/socials'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
@@ -234,16 +278,20 @@ export interface FileRouteTypes {
     | '/presskit'
     | '/admin/login'
     | '/admin/socials'
+    | '/listen/$slug'
     | '/presskit/download'
     | '/admin/'
     | '/presskit/'
     | '/admin/socials/queue'
+    | '/admin/socials/releases'
     | '/admin/socials/settings'
+    | '/admin/socials/vault'
     | '/api/auth/$'
     | '/api/socials/cron'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/vault-upload'
     | '/admin/socials/'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
@@ -254,11 +302,13 @@ export interface RootRouteChildren {
   AdminRoute: typeof AdminRouteWithChildren
   DownloadRoute: typeof DownloadRoute
   PresskitRoute: typeof PresskitRouteWithChildren
+  ListenSlugRoute: typeof ListenSlugRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiSocialsCronRoute: typeof ApiSocialsCronRoute
   ApiSocialsMasterUploadRoute: typeof ApiSocialsMasterUploadRoute
   ApiSocialsRawUploadRoute: typeof ApiSocialsRawUploadRoute
   ApiSocialsUploadRoute: typeof ApiSocialsUploadRoute
+  ApiSocialsVaultUploadRoute: typeof ApiSocialsVaultUploadRoute
   ApiSocialsMediaSplatRoute: typeof ApiSocialsMediaSplatRoute
   ApiSocialsOauthPlatformRoute: typeof ApiSocialsOauthPlatformRoute
 }
@@ -314,6 +364,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminSocialsRouteImport
       parentRoute: typeof AdminRoute
     }
+    '/listen/$slug': {
+      id: '/listen/$slug'
+      path: '/listen/$slug'
+      fullPath: '/listen/$slug'
+      preLoaderRoute: typeof ListenSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/presskit/': {
       id: '/presskit/'
       path: '/'
@@ -342,11 +399,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AdminSocialsQueueRouteImport
       parentRoute: typeof AdminSocialsRoute
     }
+    '/admin/socials/releases': {
+      id: '/admin/socials/releases'
+      path: '/releases'
+      fullPath: '/admin/socials/releases'
+      preLoaderRoute: typeof AdminSocialsReleasesRouteImport
+      parentRoute: typeof AdminSocialsRoute
+    }
     '/admin/socials/settings': {
       id: '/admin/socials/settings'
       path: '/settings'
       fullPath: '/admin/socials/settings'
       preLoaderRoute: typeof AdminSocialsSettingsRouteImport
+      parentRoute: typeof AdminSocialsRoute
+    }
+    '/admin/socials/vault': {
+      id: '/admin/socials/vault'
+      path: '/vault'
+      fullPath: '/admin/socials/vault'
+      preLoaderRoute: typeof AdminSocialsVaultRouteImport
       parentRoute: typeof AdminSocialsRoute
     }
     '/api/auth/$': {
@@ -384,6 +455,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSocialsUploadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/socials/vault-upload': {
+      id: '/api/socials/vault-upload'
+      path: '/api/socials/vault-upload'
+      fullPath: '/api/socials/vault-upload'
+      preLoaderRoute: typeof ApiSocialsVaultUploadRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/socials/media/$': {
       id: '/api/socials/media/$'
       path: '/api/socials/media/$'
@@ -403,13 +481,17 @@ declare module '@tanstack/react-router' {
 
 interface AdminSocialsRouteChildren {
   AdminSocialsQueueRoute: typeof AdminSocialsQueueRoute
+  AdminSocialsReleasesRoute: typeof AdminSocialsReleasesRoute
   AdminSocialsSettingsRoute: typeof AdminSocialsSettingsRoute
+  AdminSocialsVaultRoute: typeof AdminSocialsVaultRoute
   AdminSocialsIndexRoute: typeof AdminSocialsIndexRoute
 }
 
 const AdminSocialsRouteChildren: AdminSocialsRouteChildren = {
   AdminSocialsQueueRoute: AdminSocialsQueueRoute,
+  AdminSocialsReleasesRoute: AdminSocialsReleasesRoute,
   AdminSocialsSettingsRoute: AdminSocialsSettingsRoute,
+  AdminSocialsVaultRoute: AdminSocialsVaultRoute,
   AdminSocialsIndexRoute: AdminSocialsIndexRoute,
 }
 
@@ -450,11 +532,13 @@ const rootRouteChildren: RootRouteChildren = {
   AdminRoute: AdminRouteWithChildren,
   DownloadRoute: DownloadRoute,
   PresskitRoute: PresskitRouteWithChildren,
+  ListenSlugRoute: ListenSlugRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiSocialsCronRoute: ApiSocialsCronRoute,
   ApiSocialsMasterUploadRoute: ApiSocialsMasterUploadRoute,
   ApiSocialsRawUploadRoute: ApiSocialsRawUploadRoute,
   ApiSocialsUploadRoute: ApiSocialsUploadRoute,
+  ApiSocialsVaultUploadRoute: ApiSocialsVaultUploadRoute,
   ApiSocialsMediaSplatRoute: ApiSocialsMediaSplatRoute,
   ApiSocialsOauthPlatformRoute: ApiSocialsOauthPlatformRoute,
 }

@@ -16,7 +16,7 @@ export interface RolloutBlueprintStep {
 }
 
 export const CAMPAIGN_ROLLOUT_BLUEPRINTS: Record<
-  CampaignType,
+  Exclude<CampaignType, "free_bootleg_drop">,
   {
     label: string;
     description: string;

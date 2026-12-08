@@ -3,7 +3,7 @@ import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { and, asc, eq, isNull, lte } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "#/db";
-import { artistProfiles, socialPosts, socialRawClips } from "#/db/schema";
+import { artistProfiles, socialBrollClips, socialPosts, socialRawClips } from "#/db/schema";
 import {
   deleteMediaObject,
   getLocalStorageStats,
@@ -87,6 +87,14 @@ function getManagedLocalByteSize(keyOrUrl: string): number {
 
 function isManagedRenderedKey(videoUrl?: string | null): boolean {
   if (!videoUrl) return false;
+  if (
+    videoUrl.includes("/vault/") ||
+    videoUrl.startsWith("vault/") ||
+    videoUrl.includes("/stories/") ||
+    videoUrl.startsWith("stories/")
+  ) {
+    return false;
+  }
   if (videoUrl.startsWith("/api/socials/media/")) return true;
   if (videoUrl.startsWith("rendered/") || videoUrl.startsWith("socials/")) return true;
   const s3Public = process.env.S3_PUBLIC_URL?.trim().replace(/\/$/, "");
@@ -131,6 +139,28 @@ export function cleanupStaleScratchFiles(now = new Date(), maxAgeMs = 2 * 3600_0
   }
 
   return { deleted, bytesFreed };
+}
+
+async function isStorageKeyProtectedByVault(storageKey: string): Promise<boolean> {
+  if (storageKey.startsWith("vault/") || storageKey.startsWith("/api/socials/media/vault/")) {
+    return true;
+  }
+  const normalized = (() => {
+    try {
+      return normalizeStorageKey(storageKey);
+    } catch {
+      return storageKey;
+    }
+  })();
+  if (normalized.startsWith("vault/")) {
+    return true;
+  }
+  const vaultRef = await db
+    .select({ id: socialBrollClips.id })
+    .from(socialBrollClips)
+    .where(eq(socialBrollClips.storageKey, storageKey))
+    .limit(1);
+  return vaultRef.length > 0;
 }
 
 /**
@@ -196,13 +226,16 @@ export async function runMediaLifecycleCleanup(options?: {
       for (const clip of clips) {
         const bytes = getManagedLocalByteSize(clip.storageKey) || clip.sizeBytes || 0;
         await db.delete(socialRawClips).where(eq(socialRawClips.id, clip.id));
-        // Only delete the underlying media object if no other post still references this shared raw take
-        const remainingRefs = await db
-          .select({ id: socialRawClips.id })
-          .from(socialRawClips)
-          .where(eq(socialRawClips.storageKey, clip.storageKey))
-          .limit(1);
-        if (remainingRefs.length === 0) {
+        // Only delete the underlying media object if no other post or B-Roll Vault item references it
+        const [remainingRefs, vaultProtected] = await Promise.all([
+          db
+            .select({ id: socialRawClips.id })
+            .from(socialRawClips)
+            .where(eq(socialRawClips.storageKey, clip.storageKey))
+            .limit(1),
+          isStorageKeyProtectedByVault(clip.storageKey),
+        ]);
+        if (remainingRefs.length === 0 && !vaultProtected) {
           await deleteMediaObject(clip.storageKey).catch(() => {});
           summary.bytesFreed += bytes;
         }
@@ -262,18 +295,28 @@ export async function runMediaLifecycleCleanup(options?: {
       for (const post of oldestPublished) {
         if (currentBytes <= targetBytes) break;
 
-        // First evict any remaining raw takes on this published post
+        // First evict any remaining raw takes on this published post (never delete Vault-protected media)
         const clips = await db
           .select()
           .from(socialRawClips)
           .where(eq(socialRawClips.postId, post.id));
         for (const clip of clips) {
           const bytes = getManagedLocalByteSize(clip.storageKey) || clip.sizeBytes || 0;
-          await deleteMediaObject(clip.storageKey).catch(() => {});
           await db.delete(socialRawClips).where(eq(socialRawClips.id, clip.id));
+          const [remainingRefs, vaultProtected] = await Promise.all([
+            db
+              .select({ id: socialRawClips.id })
+              .from(socialRawClips)
+              .where(eq(socialRawClips.storageKey, clip.storageKey))
+              .limit(1),
+            isStorageKeyProtectedByVault(clip.storageKey),
+          ]);
+          if (remainingRefs.length === 0 && !vaultProtected) {
+            await deleteMediaObject(clip.storageKey).catch(() => {});
+            summary.bytesFreed += bytes;
+            currentBytes = Math.max(0, currentBytes - bytes);
+          }
           summary.rawClipsDeleted++;
-          summary.bytesFreed += bytes;
-          currentBytes = Math.max(0, currentBytes - bytes);
         }
 
         // Next evict rendered MP4 if still above target

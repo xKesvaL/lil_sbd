@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type {
+  ColorGradePreset,
+  CoverFrameCandidate,
   EditPreset,
   EditRecipeFxEvent,
   EditRecipeSegment,
@@ -21,6 +23,7 @@ export interface SingleTakePlanInput {
   detectedOffsetSec: number;
   trackAnalysis: TrackAudioAnalysis;
   preset: EditPreset;
+  colorGrade?: ColorGradePreset;
   audioHeadroomDb: number;
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
@@ -230,6 +233,7 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
   return {
     mode: "single_take",
     preset,
+    colorGrade: input.colorGrade ?? "clean_natural",
     masterStartSec: Number(masterStartSec.toFixed(3)),
     masterEndSec,
     audioHeadroomDb: Number(Math.max(-6, Math.min(0, audioHeadroomDb)).toFixed(2)),
@@ -295,6 +299,51 @@ function findDrawtextFontFile(): string | null {
     if (existsSync(path)) return path;
   }
   return null;
+}
+
+/**
+ * Builds tasteful, understated signature color-grade FFmpeg filters.
+ * Intentionally subtle so skin tones stay natural while giving Lil SBD clips
+ * a recognizable dark/club visual identity.
+ */
+export function buildColorGradeFilters(
+  colorGrade: ColorGradePreset | undefined,
+  baseContrast: number,
+  baseSaturation: number,
+  brightnessExpr: string,
+): string[] {
+  const grade: ColorGradePreset = colorGrade ?? "clean_natural";
+  switch (grade) {
+    case "midnight_purple": {
+      const c = Number((baseContrast * 1.02).toFixed(3));
+      const s = Number((baseSaturation * 1.01).toFixed(3));
+      return [
+        `eq=contrast=${c}:saturation=${s}:gamma=0.98:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=0.022:gs=-0.014:bs=0.045:rm=0.008:gm=-0.006:bm=0.014:rh=0.004:gh=0.000:bh=0.008`,
+      ];
+    }
+    case "club_tungsten": {
+      const c = Number((baseContrast * 1.03).toFixed(3));
+      const s = Number((baseSaturation * 0.99).toFixed(3));
+      return [
+        `eq=contrast=${c}:saturation=${s}:gamma=0.96:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=0.014:gs=0.002:bs=-0.016:rh=0.016:gh=0.006:bh=-0.012`,
+      ];
+    }
+    case "raw_hard": {
+      const c = Number((baseContrast * 1.05).toFixed(3));
+      const s = Number((baseSaturation * 0.92).toFixed(3));
+      return [
+        `eq=contrast=${c}:saturation=${s}:gamma=0.97:brightness='${brightnessExpr}':eval=frame`,
+        `unsharp=3:3:0.35:3:3:0.0`,
+      ];
+    }
+    case "clean_natural":
+    default:
+      return [
+        `eq=contrast=${baseContrast}:saturation=${baseSaturation}:brightness='${brightnessExpr}':eval=frame`,
+      ];
+  }
 }
 
 /**
@@ -373,8 +422,8 @@ export function buildSingleTakeFiltergraph(
     // Beat-synced dynamic punch-zoom + damped micro-shake
     `scale=w='trunc(${width}*(1+${zoomExpr})/2)*2':h='trunc(${height}*(1+${zoomExpr})/2)*2':eval=frame:flags=fast_bilinear`,
     `crop=${width}:${height}:x='max(0,min(iw-${width},(iw-${width})/2+(${shakeXExpr})))':y='max(0,min(ih-${height},(ih-${height})/2+(${shakeYExpr})))'`,
-    // Clean hard-dance contrast/color grade + subtle drop flash
-    `eq=contrast=${cfg.contrast}:saturation=${cfg.saturation}:brightness='${brightnessExpr}':eval=frame`,
+    // Subtle signature brand color grade + drop flash
+    ...buildColorGradeFilters(recipe.colorGrade, cfg.contrast, cfg.saturation, brightnessExpr),
   ];
 
   // Optional burned-in hook text: crisp bold safe-zone pill with intro fade-in & timed fade-out
@@ -660,6 +709,7 @@ export interface MultiTakePlanInput {
   takes: SyncedTakeInput[];
   trackAnalysis: TrackAudioAnalysis;
   preset: EditPreset;
+  colorGrade?: ColorGradePreset;
   audioHeadroomDb: number;
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
@@ -698,6 +748,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
       detectedOffsetSec: only.detectedOffsetSec,
       trackAnalysis,
       preset,
+      colorGrade: input.colorGrade,
       audioHeadroomDb,
       burnHookOverlay,
       hookOverlayText,
@@ -724,8 +775,16 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
   const overlapMax = sortedEnds[Math.max(0, sortedEnds.length - 2)] ?? unionMax;
   const hasMultiOverlap = overlapMax - overlapMin >= 5;
 
-  const windowMin = hasMultiOverlap ? overlapMin : unionMin;
-  const windowMax = hasMultiOverlap ? overlapMax : unionMax;
+  // When explicit window overrides are provided (e.g. staggered B-Roll Vault mashups),
+  // allow the full union span across takes instead of shrinking to the multi-take intersection.
+  const hasExplicitWindow =
+    input.overrideMasterStartSec !== undefined &&
+    Number.isFinite(input.overrideMasterStartSec) &&
+    input.overrideDurationSec !== undefined &&
+    Number.isFinite(input.overrideDurationSec);
+
+  const windowMin = !hasExplicitWindow && hasMultiOverlap ? overlapMin : unionMin;
+  const windowMax = !hasExplicitWindow && hasMultiOverlap ? overlapMax : unionMax;
   const availableSpan = Math.max(1, windowMax - windowMin);
 
   const desiredDuration = Math.min(
@@ -886,6 +945,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
     detectedOffsetSec: masterStartSec,
     trackAnalysis,
     preset,
+    colorGrade: input.colorGrade,
     audioHeadroomDb,
     burnHookOverlay,
     hookOverlayText,
@@ -929,6 +989,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
   return {
     mode: "multi_take",
     preset,
+    colorGrade: input.colorGrade ?? "clean_natural",
     masterStartSec: Number(masterStartSec.toFixed(3)),
     masterEndSec,
     audioHeadroomDb: Number(Math.max(-6, Math.min(0, audioHeadroomDb)).toFixed(2)),
@@ -1105,9 +1166,15 @@ export async function renderMultiTakeVideo(params: {
     const videoKey = buildStorageKey("rendered", videoFileName);
     const thumbKey = buildStorageKey("thumbs", `${cleanSlug}-mashup.jpg`);
 
-    const [storedVideo, storedThumb] = await Promise.all([
+    const [storedVideo, storedThumb, coverCandidates] = await Promise.all([
       putMediaObject(videoKey, outMp4Path, "video/mp4"),
       putMediaObject(thumbKey, outThumbPath, "image/jpeg"),
+      extractCoverCandidatesFromLocalMp4({
+        localMp4Path: outMp4Path,
+        durationSec,
+        dropImpactRelSec: firstFlash?.timeSec,
+        cleanSlug: `${cleanSlug}-mashup`,
+      }),
     ]);
 
     return {
@@ -1117,6 +1184,8 @@ export async function renderMultiTakeVideo(params: {
       videoSizeBytes: storedVideo.sizeBytes,
       thumbnailStorageKey: storedThumb.key,
       thumbnailUrl: storedThumb.publicUrl,
+      coverOffsetSec: Number(thumbTimeSec.toFixed(2)),
+      coverCandidates,
       durationSec,
     };
   } finally {
@@ -1148,7 +1217,183 @@ export interface RenderedVideoResult {
   videoSizeBytes: number;
   thumbnailStorageKey: string;
   thumbnailUrl: string;
+  coverOffsetSec: number;
+  coverCandidates: CoverFrameCandidate[];
   durationSec: number;
+}
+
+/**
+ * Extracts 5 evenly distributed sharp JPEG cover candidates from a local MP4 file
+ * (snapping one candidate directly onto the drop impact when available).
+ */
+export async function extractCoverCandidatesFromLocalMp4(params: {
+  localMp4Path: string;
+  durationSec: number;
+  dropImpactRelSec?: number;
+  cleanSlug: string;
+}): Promise<CoverFrameCandidate[]> {
+  const safeDur = Math.max(1, params.durationSec);
+  const rawOffsets = [0.12, 0.32, 0.52, 0.72, 0.88].map((pct) =>
+    Number(Math.max(0.1, Math.min(safeDur - 0.15, safeDur * pct)).toFixed(2)),
+  );
+
+  if (
+    params.dropImpactRelSec !== undefined &&
+    Number.isFinite(params.dropImpactRelSec) &&
+    params.dropImpactRelSec > 0.1 &&
+    params.dropImpactRelSec < safeDur - 0.2
+  ) {
+    const target = Number(Math.min(safeDur - 0.15, params.dropImpactRelSec + 0.2).toFixed(2));
+    let closestIdx = 1;
+    let bestDiff = Infinity;
+    for (let i = 0; i < rawOffsets.length; i++) {
+      const diff = Math.abs(rawOffsets[i]! - target);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        closestIdx = i;
+      }
+    }
+    rawOffsets[closestIdx] = target;
+  }
+
+  const uniqueOffsets = Array.from(new Set(rawOffsets)).sort((a, b) => a - b);
+  const scratch = getScratchDir();
+  const candidates: CoverFrameCandidate[] = [];
+
+  for (let i = 0; i < uniqueOffsets.length; i++) {
+    const offsetSec = uniqueOffsets[i]!;
+    const localThumb = join(
+      scratch,
+      `cov-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}.jpg`,
+    );
+    try {
+      await runFfmpeg([
+        "-y",
+        "-v",
+        "error",
+        "-ss",
+        offsetSec.toFixed(3),
+        "-i",
+        params.localMp4Path,
+        "-vframes",
+        "1",
+        "-vf",
+        "scale=540:-2:flags=lanczos",
+        "-q:v",
+        "4",
+        localThumb,
+      ]);
+      if (existsSync(localThumb)) {
+        const key = buildStorageKey("thumbs", `${params.cleanSlug}-cand-${i}.jpg`);
+        const stored = await putMediaObject(key, localThumb, "image/jpeg");
+        candidates.push({ offsetSec, url: stored.publicUrl });
+      }
+    } catch {
+      // Skip candidate if seek fails near EOF
+    } finally {
+      if (existsSync(localThumb)) {
+        try {
+          unlinkSync(localThumb);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Extracts a full-res 1080×1920 cover JPEG at an exact timestamp, optionally burning
+ * a clean centered cover title inside the Instagram 1:1 grid safe zone.
+ */
+export async function renderCustomCoverFrame(params: {
+  videoStorageKeyOrPath: string;
+  offsetSec: number;
+  titleText?: string;
+  outputSlug: string;
+}): Promise<{ storageKey: string; url: string; offsetSec: number }> {
+  const localVideo = existsSync(params.videoStorageKeyOrPath)
+    ? { localPath: params.videoStorageKeyOrPath, isTemporary: false }
+    : await ensureLocalMediaFile(params.videoStorageKeyOrPath);
+
+  const scratch = getScratchDir();
+  const outThumbPath = join(
+    scratch,
+    `custom-cover-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
+  );
+
+  try {
+    const safeOffset = Math.max(0, Number(params.offsetSec.toFixed(3)));
+    const vfParts: string[] = ["scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"];
+    const cleanTitle = params.titleText?.trim();
+    if (cleanTitle) {
+      const lines = wrapHookOverlayLines(cleanTitle, 22);
+      if (lines.length > 0) {
+        const fontFile = findDrawtextFontFile();
+        const fontArg = fontFile ? `fontfile='${fontFile.replaceAll(":", "\\:")}':` : "";
+        const fontSize = lines.length > 1 ? 52 : 60;
+        const lineStepPx = Math.round(fontSize * 1.42);
+        const startY = lines.length > 1 ? "h*0.44" : "h*0.47";
+        lines.forEach((line, idx) => {
+          const escaped = escapeDrawtext(line);
+          vfParts.push(
+            `drawtext=${fontArg}text='${escaped}':fontcolor=white:fontsize=${fontSize}:` +
+              `borderw=2:bordercolor=black@0.7:shadowcolor=black@0.8:shadowx=2:shadowy=3:` +
+              `box=1:boxcolor=0x130e24@0.76:boxborderw=24:` +
+              `x=(w-text_w)/2:y=${startY}+${idx * lineStepPx}`,
+          );
+        });
+      }
+    }
+
+    await runFfmpeg([
+      "-y",
+      "-v",
+      "error",
+      "-ss",
+      safeOffset.toFixed(3),
+      "-i",
+      localVideo.localPath,
+      "-vframes",
+      "1",
+      "-vf",
+      vfParts.join(","),
+      "-q:v",
+      "2",
+      outThumbPath,
+    ]);
+
+    const cleanSlug =
+      params.outputSlug
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, "-")
+        .replace(/(^-|-$)/g, "")
+        .slice(0, 40) || "cover";
+    const key = buildStorageKey("thumbs", `${cleanSlug}-cover.jpg`);
+    const stored = await putMediaObject(key, outThumbPath, "image/jpeg");
+    return {
+      storageKey: stored.key,
+      url: stored.publicUrl,
+      offsetSec: safeOffset,
+    };
+  } finally {
+    if (existsSync(outThumbPath)) {
+      try {
+        unlinkSync(outThumbPath);
+      } catch {
+        // ignore
+      }
+    }
+    if (localVideo.isTemporary && existsSync(localVideo.localPath)) {
+      try {
+        unlinkSync(localVideo.localPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 /**
@@ -1263,9 +1508,15 @@ export async function renderSingleTakeVideo(params: {
     const videoKey = buildStorageKey("rendered", videoFileName);
     const thumbKey = buildStorageKey("thumbs", `${cleanSlug}.jpg`);
 
-    const [storedVideo, storedThumb] = await Promise.all([
+    const [storedVideo, storedThumb, coverCandidates] = await Promise.all([
       putMediaObject(videoKey, outMp4Path, "video/mp4"),
       putMediaObject(thumbKey, outThumbPath, "image/jpeg"),
+      extractCoverCandidatesFromLocalMp4({
+        localMp4Path: outMp4Path,
+        durationSec,
+        dropImpactRelSec: firstFlash?.timeSec,
+        cleanSlug,
+      }),
     ]);
 
     return {
@@ -1275,6 +1526,8 @@ export async function renderSingleTakeVideo(params: {
       videoSizeBytes: storedVideo.sizeBytes,
       thumbnailStorageKey: storedThumb.key,
       thumbnailUrl: storedThumb.publicUrl,
+      coverOffsetSec: Number(thumbTimeSec.toFixed(2)),
+      coverCandidates,
       durationSec,
     };
   } finally {

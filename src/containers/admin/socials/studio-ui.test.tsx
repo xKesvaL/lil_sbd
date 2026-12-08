@@ -1,0 +1,376 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  ArtistCatalogItemRecord,
+  ArtistProfileRecord,
+  ReleaseCampaignRecord,
+} from "#/db/schema";
+
+const mockRunReadinessProbes = vi.fn();
+const mockGeneratePromoStory = vi.fn();
+const mockGenerateRollout = vi.fn();
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({
+    children,
+    to,
+    className,
+  }: {
+    children?: React.ReactNode;
+    to?: string;
+    className?: string;
+  }) => (
+    <a href={typeof to === "string" ? to : "#"} className={className}>
+      {children}
+    </a>
+  ),
+}));
+
+vi.mock("#/server/socials", () => ({
+  analyzeAllCatalogTracksServerFn: vi.fn(),
+  analyzeCatalogTrackServerFn: vi.fn(),
+  createHashtagPresetServerFn: vi.fn(),
+  deleteCampaignServerFn: vi.fn(),
+  deleteCatalogItemServerFn: vi.fn(),
+  deleteHashtagPresetServerFn: vi.fn(),
+  disconnectSocialAccountServerFn: vi.fn(),
+  generatePromoStoryCardServerFn: (...args: unknown[]) => mockGeneratePromoStory(...args),
+  generateReleaseCampaignServerFn: (...args: unknown[]) => mockGenerateRollout(...args),
+  publishPromoStoryToInstagramServerFn: vi.fn(),
+  runMediaCleanupNowServerFn: vi.fn(),
+  runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
+  sendWeeklyDigestNowServerFn: vi.fn(),
+  syncLilSbdCatalogServerFn: vi.fn().mockResolvedValue({ syncedCount: 0 }),
+  testDiscordWebhookServerFn: vi.fn(),
+  testSocialConnectionServerFn: vi.fn(),
+  toggleCampaignChecklistItemServerFn: vi.fn(),
+  updateArtistProfileServerFn: vi.fn(),
+  updateCampaignStatusServerFn: vi.fn(),
+  updateTrackAudioMetadataServerFn: vi.fn(),
+  updateTrackReleaseMetaServerFn: vi.fn(),
+  upsertCatalogItemServerFn: vi.fn(),
+  upsertSocialConnectionServerFn: vi.fn(),
+}));
+
+import { ReleasesTab } from "./releases-tab";
+import { SafeZoneOverlay, WaveformTrimScrubber } from "./review-visual-tools";
+import { StudioSelect } from "./studio-ui";
+import { TracksSettingsTab } from "./tracks-settings-tab";
+
+const NOW = new Date("2026-12-08T12:00:00.000Z");
+
+const MOCK_PROFILE: ArtistProfileRecord = {
+  id: "prof-1",
+  userId: "u-1",
+  stageName: "LIL SBD",
+  genre: "Uptempo Hardcore",
+  tagline: "Zaag kicks with a real musical backbone.",
+  primaryLanguage: "en",
+  defaultBioLink: "https://lilsbd.com",
+  weeklyPostTarget: 4,
+  targetPlatforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+  timezone: "Europe/Paris",
+  cadenceDays: [1, 3, 5, 0],
+  cadenceTime: "18:00",
+  avoidConsecutiveTrack: true,
+  fullAutopilot: false,
+  defaultEditPreset: "punchy",
+  defaultColorGrade: "clean_natural",
+  burnHookOverlay: false,
+  autoFirstComment: true,
+  audioHeadroomDb: -1.5,
+  rawRetentionDays: 7,
+  renderedRetentionDays: 90,
+  storageCapGb: 8,
+  geminiModel: "",
+  discordWebhookUrl: "",
+  createdAt: NOW,
+  updatedAt: NOW,
+};
+
+const MOCK_CATALOG: ArtistCatalogItemRecord[] = [
+  {
+    id: "track-1",
+    userId: "u-1",
+    type: "track",
+    slug: "phonkyzaag",
+    title: "PHONKYZAAG",
+    albumOrChapter: "Single",
+    releaseDate: new Date("2026-10-09T00:00:00.000Z"),
+    artworkUrl: "/covers/PHONKYZAAG.png",
+    audioPreviewUrl: "/songs/phonkyzaag.mp3",
+    masterAudioPath: "/songs/phonkyzaag.wav",
+    audioAnalysis: null,
+    bpm: 200,
+    keySignature: "F Minor",
+    genreTag: "Uptempo Hardcore",
+    description: null,
+    artists: ["LIL SBD"],
+    collaboratorHandles: [],
+    isFreeDownload: false,
+    streamingLinks: { spotify: "https://open.spotify.com/track/46TYLhbHCAiWFEO9yv6ijK" },
+    hookTimestamps: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+  },
+  {
+    id: "track-2",
+    userId: "u-1",
+    type: "track",
+    slug: "party-started",
+    title: "PARTY STARTED",
+    albumOrChapter: "Single",
+    releaseDate: new Date("2026-09-04T00:00:00.000Z"),
+    artworkUrl: "/covers/PARTY-STARTED.png",
+    audioPreviewUrl: "/songs/party-started.mp3",
+    masterAudioPath: "/songs/party-started.wav",
+    audioAnalysis: null,
+    bpm: 205,
+    keySignature: "F Minor",
+    genreTag: "Uptempo Hardcore",
+    description: null,
+    artists: ["Infliction", "Chapter V", "LIL SBD"],
+    collaboratorHandles: ["@infliction_nl"],
+    isFreeDownload: true,
+    streamingLinks: { soundcloud: "https://soundcloud.com/lil_sbd/infliction-party-started-lil" },
+    hookTimestamps: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+  },
+];
+
+const MOCK_CAMPAIGNS: ReleaseCampaignRecord[] = [];
+
+describe("Admin Socials Studio React UI Tests (jsdom)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("renders StudioSelect with native <option> children and fires onChange", () => {
+    const onChange = vi.fn();
+    render(
+      <StudioSelect aria-label="Track picker" value="a" onChange={(e) => onChange(e.target.value)}>
+        <option value="a">Track A</option>
+        <option value="b">Track B</option>
+      </StudioSelect>,
+    );
+
+    const select = screen.getByLabelText("Track picker") as HTMLSelectElement;
+    expect(select.options.length).toBe(2);
+    expect(select.value).toBe("a");
+
+    fireEvent.change(select, { target: { value: "b" } });
+    expect(onChange).toHaveBeenCalledWith("b");
+  });
+
+  it("renders ReleasesTab with working populated Track, Badge, and Style selects plus Rollout & Collab dialogs", async () => {
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={MOCK_CAMPAIGNS}
+        posts={[]}
+        connections={[]}
+        onRefresh={async () => {}}
+      />,
+    );
+
+    // Every <select> in the Promo Story Studio must have real <option> items (regression guard!)
+    const selects = document.querySelectorAll("select");
+    expect(selects.length).toBeGreaterThanOrEqual(3);
+    const trackSelect = selects[0] as HTMLSelectElement;
+    const badgeSelect = selects[1] as HTMLSelectElement;
+    const styleSelect = selects[2] as HTMLSelectElement;
+
+    expect(trackSelect.options.length).toBe(2);
+    expect(trackSelect.options[0]?.textContent).toContain("PHONKYZAAG");
+    expect(trackSelect.options[1]?.textContent).toContain("PARTY STARTED");
+
+    expect(badgeSelect.options.length).toBeGreaterThanOrEqual(5);
+    expect(styleSelect.options.length).toBe(3);
+
+    // Changing selects updates state without throwing
+    fireEvent.change(trackSelect, { target: { value: "track-2" } });
+    expect(trackSelect.value).toBe("track-2");
+
+    fireEvent.change(badgeSelect, { target: { value: "FREE DL" } });
+    expect(badgeSelect.value).toBe("FREE DL");
+
+    fireEvent.change(styleSelect, { target: { value: "raw_violet" } });
+    expect(styleSelect.value).toBe("raw_violet");
+
+    // Smart Link directory displays both tracks, free bootleg badge, and collaborator handle
+    expect(screen.getByText("PHONKYZAAG")).toBeTruthy();
+    expect(screen.getByText("PARTY STARTED")).toBeTruthy();
+    expect(screen.getByText("@infliction_nl")).toBeTruthy();
+    expect(screen.getByText("Free Bootleg / Tool")).toBeTruthy();
+
+    // Open New Release Rollout dialog and verify its track select is also populated
+    fireEvent.click(screen.getByRole("button", { name: /New Release Rollout/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Plan Release Rollout")).toBeTruthy();
+    });
+    const dialogSelects = document.querySelectorAll("[role='dialog'] select");
+    expect(dialogSelects.length).toBe(1);
+    expect((dialogSelects[0] as HTMLSelectElement).options.length).toBe(3); // standalone + 2 tracks
+  });
+
+  it("renders TracksSettingsTab System tab with honest Untested states, Setup Reminders, and live probe updates", async () => {
+    mockRunReadinessProbes.mockResolvedValue({
+      ok: false,
+      checkedAt: NOW.toISOString(),
+      results: [
+        {
+          id: "database",
+          label: "Database (Local PGlite)",
+          status: "verified",
+          summary: "Local PGlite responded and core studio tables are healthy.",
+          latencyMs: 4,
+          checkedAt: NOW.toISOString(),
+        },
+        {
+          id: "media_storage",
+          label: "Media Storage (Local NVMe)",
+          status: "verified",
+          summary: "Write, read-back, and delete round-trip succeeded on Local NVMe.",
+          latencyMs: 9,
+          checkedAt: NOW.toISOString(),
+        },
+        {
+          id: "gemini_ai",
+          label: "AI Director (gemini-2.5-flash)",
+          status: "failed",
+          summary: 'Gemini API rejected the key or model "gemini-2.5-flash".',
+          actionHint: "Verify GEMINI_API_KEY in your server environment.",
+          latencyMs: 120,
+          checkedAt: NOW.toISOString(),
+        },
+      ],
+    });
+
+    const onChangeSection = vi.fn();
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        hashtagPresets={[]}
+        connections={[]}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        storageStats={{
+          storageMode: "local_nvme",
+          dataDir: ".data",
+          totalBytes: 1024 * 1024 * 12,
+          byNamespace: {
+            raw: { files: 1, bytes: 4_000_000 },
+            vault: { files: 2, bytes: 5_000_000 },
+            rendered: { files: 1, bytes: 2_000_000 },
+            masters: { files: 1, bytes: 1_000_000 },
+            thumbs: { files: 3, bytes: 100_000 },
+            stories: { files: 1, bytes: 200_000 },
+          },
+        }}
+        diagnostics={{
+          ffmpegAvailable: true,
+          publicHttpsReady: false,
+          publicBaseUrl: "http://localhost:3000",
+          storageMode: "local_nvme",
+          geminiConfigured: true,
+          geminiModel: "gemini-2.5-flash",
+          cronSecretConfigured: false,
+          discordWebhookConfigured: false,
+        }}
+        setupReminders={[
+          {
+            id: "rem-analyze-tracks",
+            severity: "action",
+            title: "2 tracks not analyzed yet",
+            detail: "Run Audio Brain v2 so beat-sync knows every drop.",
+            targetTab: "settings",
+            targetSection: "catalog",
+            ctaLabel: "Analyze Catalog",
+          },
+        ]}
+        activeSection="system"
+        onChangeSection={onChangeSection}
+        onRefresh={async () => {}}
+      />,
+    );
+
+    // Before probing, Storage & Gemini must honestly say "Configured (Untested)" instead of falsely saying "Ready"
+    expect(screen.getAllByText("Configured (Untested)").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByText("B-Roll Vault")).toBeTruthy();
+    expect(screen.getByText("Promo Stories")).toBeTruthy();
+    expect(screen.getByText("2 tracks not analyzed yet")).toBeTruthy();
+
+    // Clicking a reminder CTA navigates to the right Settings section
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Catalog" }));
+    expect(onChangeSection).toHaveBeenCalledWith("catalog");
+
+    // Clicking "Run Live Health Check" invokes server probe and displays Verified + Failed badges with fix hint
+    fireEvent.click(screen.getByRole("button", { name: /Run Live Health Check/i }));
+    await waitFor(() => {
+      expect(mockRunReadinessProbes).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Verified · 9ms")).toBeTruthy();
+      expect(screen.getByText("Failed")).toBeTruthy();
+      expect(screen.getByText(/Fix: Verify GEMINI_API_KEY/)).toBeTruthy();
+    });
+  });
+
+  it("renders SafeZoneOverlay platform guides and WaveformTrimScrubber drop markers", () => {
+    const { rerender } = render(<SafeZoneOverlay mode="instagram_reels" />);
+    expect(screen.getByText("1:1 Grid Crop")).toBeTruthy();
+    expect(screen.getByText("IG Reels Top UI")).toBeTruthy();
+
+    rerender(<SafeZoneOverlay mode="tiktok" />);
+    expect(screen.getByText("TikTok Top UI")).toBeTruthy();
+
+    rerender(<SafeZoneOverlay mode="youtube_shorts" />);
+    expect(screen.getByText("YT Shorts Top UI")).toBeTruthy();
+
+    const onSnapDrop = vi.fn();
+    const onChangeOffset = vi.fn();
+    render(
+      <WaveformTrimScrubber
+        analysis={{
+          version: 2,
+          durationSec: 120,
+          sampleRate: 22050,
+          bpm: 200,
+          beatConfidence: 0.9,
+          firstBeatSec: 0,
+          beatsSec: [],
+          barsSec: [],
+          drops: [
+            {
+              id: "d1",
+              kind: "drop",
+              label: "Main Zaag Drop",
+              startSec: 38,
+              endSec: 56,
+              dropImpactSec: 42,
+              peakEnergy: 1,
+            },
+          ],
+          energyEnvelope: [0.2, 0.4, 0.9, 1.0, 0.8],
+          envelopeStepSec: 24,
+          analyzedAt: NOW.toISOString(),
+        }}
+        startSec={38}
+        durationSec={18}
+        offsetSec={38}
+        onChangeStartSec={() => {}}
+        onChangeDurationSec={() => {}}
+        onChangeOffsetSec={onChangeOffset}
+        onSnapDrop={onSnapDrop}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "+100ms" }));
+    expect(onChangeOffset).toHaveBeenCalledWith(38.1);
+
+    fireEvent.click(screen.getByTitle(/Snap to Main Zaag Drop/i));
+    expect(onSnapDrop).toHaveBeenCalledWith(38.5);
+  });
+});

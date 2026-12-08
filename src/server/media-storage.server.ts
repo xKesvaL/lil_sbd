@@ -11,7 +11,14 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 
-export type StorageNamespace = "raw" | "rendered" | "masters" | "thumbs" | "socials";
+export type StorageNamespace =
+  | "raw"
+  | "vault"
+  | "rendered"
+  | "masters"
+  | "thumbs"
+  | "stories"
+  | "socials";
 export type StorageMode = "s3_r2" | "local_nvme";
 
 export interface S3Config {
@@ -23,7 +30,15 @@ export interface S3Config {
   publicUrl?: string;
 }
 
-const ALLOWED_NAMESPACES = new Set<string>(["raw", "rendered", "masters", "thumbs", "socials"]);
+const ALLOWED_NAMESPACES = new Set<string>([
+  "raw",
+  "vault",
+  "rendered",
+  "masters",
+  "thumbs",
+  "stories",
+  "socials",
+]);
 
 export function getSocialDataDir(): string {
   const custom = process.env.SOCIAL_DATA_DIR?.trim();

@@ -61,6 +61,7 @@ function AdminSocialsSettingsPage() {
       oauthEnvConfigured={data.oauthEnvConfigured}
       storageStats={data.storageStats}
       diagnostics={data.diagnostics}
+      setupReminders={data.setupReminders}
       recentJobs={data.recentJobs}
       activeSection={section ?? "catalog"}
       onChangeSection={(nextSection) => {
@@ -69,6 +70,12 @@ function AdminSocialsSettingsPage() {
           search: { section: nextSection },
           replace: true,
         });
+      }}
+      onNavigateTab={(tab) => {
+        if (tab === "create") void navigate({ to: "/admin/socials" });
+        else if (tab === "queue") void navigate({ to: "/admin/socials/queue" });
+        else if (tab === "vault") void navigate({ to: "/admin/socials/vault" });
+        else if (tab === "releases") void navigate({ to: "/admin/socials/releases" });
       }}
       onRefresh={refreshStudioData}
     />

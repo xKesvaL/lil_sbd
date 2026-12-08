@@ -236,6 +236,9 @@ ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "edit_recipe" jsonb;
 ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "raw_cleaned_at" timestamp;
 ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "auto_publish" boolean DEFAULT false NOT NULL;
 ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "platform_deliveries" jsonb DEFAULT '{}'::jsonb NOT NULL;
+ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "platform_copy" jsonb DEFAULT '{}'::jsonb NOT NULL;
+ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "auto_first_comment" boolean DEFAULT true NOT NULL;
+ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "first_comment_text" text DEFAULT '' NOT NULL;
 
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "timezone" text DEFAULT 'Europe/Paris' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_days" jsonb DEFAULT '[1,3,5,0]'::jsonb NOT NULL;
@@ -243,7 +246,9 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_time" text DEFAU
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "avoid_consecutive_track" boolean DEFAULT true NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "full_autopilot" boolean DEFAULT false NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_edit_preset" text DEFAULT 'punchy' NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_color_grade" text DEFAULT 'clean_natural' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "burn_hook_overlay" boolean DEFAULT false NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "auto_first_comment" boolean DEFAULT true NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "audio_headroom_db" double precision DEFAULT -1.5 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "raw_retention_days" integer DEFAULT 7 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "rendered_retention_days" integer DEFAULT 90 NOT NULL;
@@ -253,6 +258,12 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "discord_webhook_url" tex
 
 ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "master_audio_path" text;
 ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "audio_analysis" jsonb;
+ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "artists" jsonb DEFAULT '[]'::jsonb NOT NULL;
+ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "collaborator_handles" jsonb DEFAULT '[]'::jsonb NOT NULL;
+ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "is_free_download" boolean DEFAULT false NOT NULL;
+
+ALTER TABLE "release_campaigns" ADD COLUMN IF NOT EXISTS "checklist" jsonb DEFAULT '[]'::jsonb NOT NULL;
+ALTER TABLE "release_campaigns" ADD COLUMN IF NOT EXISTS "story_assets" jsonb DEFAULT '[]'::jsonb NOT NULL;
 
 CREATE TABLE IF NOT EXISTS "social_raw_clips" (
   "id" text PRIMARY KEY NOT NULL,
@@ -293,8 +304,30 @@ CREATE TABLE IF NOT EXISTS "background_jobs" (
   "updated_at" timestamp DEFAULT now() NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS "social_broll_clips" (
+  "id" text PRIMARY KEY NOT NULL,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "storage_key" text NOT NULL,
+  "thumbnail_url" text,
+  "label" text DEFAULT '' NOT NULL,
+  "file_name" text NOT NULL,
+  "size_bytes" integer DEFAULT 0 NOT NULL,
+  "duration_sec" double precision,
+  "width" integer,
+  "height" integer,
+  "fps" double precision,
+  "tags" jsonb DEFAULT '[]'::jsonb NOT NULL,
+  "energy_level" text DEFAULT 'high' NOT NULL,
+  "usage_count" integer DEFAULT 0 NOT NULL,
+  "last_used_at" timestamp,
+  "source_raw_clip_id" text,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS "background_jobs_status_run_after_idx" ON "background_jobs" ("status", "run_after");
 CREATE INDEX IF NOT EXISTS "social_raw_clips_post_id_idx" ON "social_raw_clips" ("post_id");
+CREATE INDEX IF NOT EXISTS "social_broll_clips_user_id_idx" ON "social_broll_clips" ("user_id");
 
 CREATE TABLE IF NOT EXISTS "hashtag_presets" (
   "id" text PRIMARY KEY NOT NULL,

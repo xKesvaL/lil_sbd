@@ -9,10 +9,12 @@ import {
   IconChevronRight,
   IconDisc,
   IconExternalLink,
+  IconFolder,
   IconLoader2,
   IconPlus,
   IconRefresh,
   IconRocket,
+  IconSparkles,
   IconTrash,
   IconVideo,
   IconX,
@@ -54,8 +56,9 @@ interface AutopilotQueueTabProps {
   catalog: ArtistCatalogItemRecord[];
   connections: SafeSocialConnection[];
   recentJobs: BackgroundJobRecord[];
+  openSlotsNext14Days?: string[];
   onRefresh: () => Promise<void>;
-  onNavigateTab: (tab: "create" | "settings", section?: SettingsSection) => void;
+  onNavigateTab: (tab: "create" | "vault" | "releases" | "settings", section?: SettingsSection) => void;
 }
 
 function formatSlot(dateLike?: Date | string | null): string {
@@ -77,6 +80,7 @@ export function AutopilotQueueTab({
   catalog,
   connections,
   recentJobs,
+  openSlotsNext14Days = [],
   onRefresh,
   onNavigateTab,
 }: AutopilotQueueTabProps) {
@@ -296,6 +300,17 @@ export function AutopilotQueueTab({
         <div className="flex flex-wrap items-center gap-2">
           <Button
             size="xs"
+            onClick={() => onNavigateTab("vault")}
+            title="Pair B-Roll Vault clips with unused track drops to fill open cadence slots"
+          >
+            <IconSparkles className="size-3.5" />
+            <span>
+              Fill Next 2 Weeks
+              {openSlotsNext14Days.length > 0 ? ` (${openSlotsNext14Days.length})` : ""}
+            </span>
+          </Button>
+          <Button
+            size="xs"
             variant="outline"
             disabled={isRebalancing || queuedPosts.length === 0}
             onClick={handleRebalance}
@@ -344,9 +359,15 @@ export function AutopilotQueueTab({
                 automatically.
               </p>
             </div>
-            <Button size="sm" onClick={() => onNavigateTab("create")}>
-              Go to Create &amp; Review
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button size="sm" onClick={() => onNavigateTab("vault")}>
+                <IconFolder className="size-4" />
+                <span>Fill Next 2 Weeks from Vault</span>
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => onNavigateTab("create")}>
+                Go to Create &amp; Review
+              </Button>
+            </div>
           </div>
         ) : (
           <div className="divide-y divide-border/60 border border-border/75 bg-background/75">

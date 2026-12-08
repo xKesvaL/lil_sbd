@@ -1,7 +1,10 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import type {
+  BrollEnergyLevel,
+  BrollVibeTag,
   CampaignType,
+  ColorGradePreset,
   ContentPillar,
   IdeaCategory,
   IdeaDifficulty,
@@ -50,7 +53,11 @@ const updateProfileSchema = z.object({
   avoidConsecutiveTrack: z.boolean().optional(),
   fullAutopilot: z.boolean().optional(),
   defaultEditPreset: z.enum(["subtle", "punchy", "hard"]).optional(),
+  defaultColorGrade: z
+    .enum(["clean_natural", "midnight_purple", "club_tungsten", "raw_hard"])
+    .optional(),
   burnHookOverlay: z.boolean().optional(),
+  autoFirstComment: z.boolean().optional(),
   audioHeadroomDb: z.number().min(-6).max(0).optional(),
   rawRetentionDays: z.number().int().min(1).max(90).optional(),
   renderedRetentionDays: z.number().int().min(7).max(3650).optional(),
@@ -66,6 +73,7 @@ export const updateArtistProfileServerFn = createServerFn({ method: "POST" })
     return updateArtistProfileImpl({
       ...data,
       targetPlatforms: data.targetPlatforms as SocialPlatform[] | undefined,
+      defaultColorGrade: data.defaultColorGrade as ColorGradePreset | undefined,
     });
   });
 
@@ -78,6 +86,17 @@ export const testDiscordWebhookServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const { testDiscordWebhookImpl } = await import("./socials.server");
     return testDiscordWebhookImpl(data);
+  });
+
+export const sendWeeklyDigestNowServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      webhookUrl: z.string().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { sendWeeklyDigestNowImpl } = await import("./socials.server");
+    return sendWeeklyDigestNowImpl(data);
   });
 
 export const createAutopilotDraftServerFn = createServerFn({ method: "POST" })
@@ -129,6 +148,30 @@ export const updateReviewPostServerFn = createServerFn({ method: "POST" })
       caption: z.string().optional(),
       onScreenHook: z.string().optional(),
       hashtags: z.array(z.string()).optional(),
+      platformCopy: z
+        .object({
+          youtube_shorts: z
+            .object({
+              title: z.string().max(100).optional(),
+              description: z.string().max(900).optional(),
+            })
+            .optional(),
+          instagram_reels: z
+            .object({
+              caption: z.string().max(600).optional(),
+              hashtags: z.array(z.string()).optional(),
+            })
+            .optional(),
+          tiktok: z
+            .object({
+              caption: z.string().max(400).optional(),
+              hashtags: z.array(z.string()).optional(),
+            })
+            .optional(),
+        })
+        .optional(),
+      autoFirstComment: z.boolean().optional(),
+      firstCommentText: z.string().max(400).optional(),
       platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
       catalogItemId: z.string().nullable().optional(),
       scheduledFor: z.string().nullable().optional(),
@@ -219,6 +262,9 @@ export const rerenderPostServerFn = createServerFn({ method: "POST" })
     z.object({
       postId: z.string().min(1),
       preset: z.enum(["subtle", "punchy", "hard"]).optional(),
+      colorGrade: z
+        .enum(["clean_natural", "midnight_purple", "club_tungsten", "raw_hard"])
+        .optional(),
       overrideOffsetSec: z.number().optional(),
       overrideMasterStartSec: z.number().optional(),
       overrideDurationSec: z.number().min(3).max(45).optional(),
@@ -252,6 +298,30 @@ export const runMediaCleanupNowServerFn = createServerFn({ method: "POST" }).han
   const { runMediaCleanupNowImpl } = await import("./socials.server");
   return runMediaCleanupNowImpl();
 });
+
+const readinessProbeIdEnum = z.enum([
+  "database",
+  "ffmpeg",
+  "media_storage",
+  "gemini_ai",
+  "public_url",
+  "discord_webhook",
+  "cron_secret",
+  "social_channels",
+]);
+
+export const runReadinessProbesServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z
+      .object({
+        probeIds: z.array(readinessProbeIdEnum).optional(),
+      })
+      .optional(),
+  )
+  .handler(async ({ data }) => {
+    const { runReadinessProbesImpl } = await import("./socials.server");
+    return runReadinessProbesImpl(data);
+  });
 
 const upsertSocialConnectionSchema = z.object({
   platform: z.enum(["instagram_reels", "tiktok", "youtube_shorts"]),
@@ -325,12 +395,17 @@ const upsertCatalogItemSchema = z.object({
   keySignature: z.string().default("F Minor"),
   genreTag: z.string().default("Uptempo Hardcore"),
   description: z.string().optional(),
+  artists: z.array(z.string()).optional(),
+  collaboratorHandles: z.array(z.string()).optional(),
+  isFreeDownload: z.boolean().optional(),
   streamingLinks: z
     .object({
       spotify: z.string().optional(),
       soundcloud: z.string().optional(),
       youtubeMusic: z.string().optional(),
       appleMusic: z.string().optional(),
+      youtube: z.string().optional(),
+      preSaveUrl: z.string().optional(),
       courseUrl: z.string().optional(),
       customUrl: z.string().optional(),
     })
@@ -636,7 +711,13 @@ export const generateReleaseCampaignServerFn = createServerFn({ method: "POST" }
   .validator(
     z.object({
       catalogItemId: z.string().nullable().optional(),
-      campaignType: z.enum(["single_release", "ep_rollout", "course_promo", "evergreen_growth"]),
+      campaignType: z.enum([
+        "single_release",
+        "ep_rollout",
+        "free_bootleg_drop",
+        "course_promo",
+        "evergreen_growth",
+      ]),
       title: z.string().min(1),
       releaseDate: z.string(),
       notes: z.string().optional(),
@@ -679,4 +760,209 @@ export const deleteHashtagPresetServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const { deleteHashtagPresetImpl } = await import("./socials.server");
     return deleteHashtagPresetImpl(data);
+  });
+
+// ============================================================================
+// 8. B-Roll Vault, "Fill Next 2 Weeks" & Evergreen Recycle Engine
+// ============================================================================
+
+const brollTagEnum = z.enum([
+  "rave",
+  "studio",
+  "dark_night",
+  "performance",
+  "crowd",
+  "behind_the_scenes",
+]);
+
+const brollEnergyEnum = z.enum(["low", "medium", "high"]);
+
+export const updateBrollClipServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      id: z.string().min(1),
+      label: z.string().max(80).optional(),
+      tags: z.array(brollTagEnum).optional(),
+      energyLevel: brollEnergyEnum.optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateBrollClipImpl } = await import("./socials.server");
+    return updateBrollClipImpl({
+      ...data,
+      tags: data.tags as BrollVibeTag[] | undefined,
+      energyLevel: data.energyLevel as BrollEnergyLevel | undefined,
+    });
+  });
+
+export const deleteBrollClipServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ id: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { deleteBrollClipImpl } = await import("./socials.server");
+    return deleteBrollClipImpl(data);
+  });
+
+export const saveRawClipToVaultServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      rawClipId: z.string().min(1),
+      label: z.string().max(80).optional(),
+      tags: z.array(brollTagEnum).optional(),
+      energyLevel: brollEnergyEnum.optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { saveRawClipToVaultImpl } = await import("./socials.server");
+    return saveRawClipToVaultImpl({
+      ...data,
+      tags: data.tags as BrollVibeTag[] | undefined,
+      energyLevel: data.energyLevel as BrollEnergyLevel | undefined,
+    });
+  });
+
+export const generateVaultFillBatchServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      slotCount: z.number().int().min(1).max(12).optional(),
+      horizonDays: z.number().int().min(1).max(60).optional(),
+      trackIds: z.array(z.string()).optional(),
+      vibeTags: z.array(brollTagEnum).optional(),
+      clipStyle: z.enum(["auto", "single", "mashup"]).optional(),
+      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
+      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { generateVaultFillBatchImpl } = await import("./socials.server");
+    return generateVaultFillBatchImpl({
+      ...data,
+      vibeTags: data.vibeTags as BrollVibeTag[] | undefined,
+      platforms: data.platforms as PublishablePlatform[] | undefined,
+    });
+  });
+
+export const recycleEvergreenPostServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      catalogItemId: z.string().min(1),
+      sourcePostId: z.string().optional(),
+      brollClipIds: z.array(z.string()).optional(),
+      vibeTags: z.array(brollTagEnum).optional(),
+      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
+      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
+      useOriginalClips: z.boolean().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { recycleEvergreenPostImpl } = await import("./socials.server");
+    return recycleEvergreenPostImpl({
+      ...data,
+      vibeTags: data.vibeTags as BrollVibeTag[] | undefined,
+      platforms: data.platforms as PublishablePlatform[] | undefined,
+    });
+  });
+
+// ============================================================================
+// 9. Cover Frame Picker & Custom Cover Renderer
+// ============================================================================
+
+export const extractPostCoverCandidatesServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ postId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { extractPostCoverCandidatesImpl } = await import("./socials.server");
+    return extractPostCoverCandidatesImpl(data);
+  });
+
+export const setPostCoverFrameServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      postId: z.string().min(1),
+      offsetSec: z.number().min(0),
+      titleText: z.string().max(80).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { setPostCoverFrameImpl } = await import("./socials.server");
+    return setPostCoverFrameImpl(data);
+  });
+
+// ============================================================================
+// 10. Release Rollout Planner, Track Collab/Smart-Link Meta & 9:16 Promo Stories
+// ============================================================================
+
+export const updateTrackReleaseMetaServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      catalogItemId: z.string().min(1),
+      releaseDate: z.string().optional(),
+      artists: z.array(z.string()).optional(),
+      collaboratorHandles: z.array(z.string()).optional(),
+      isFreeDownload: z.boolean().optional(),
+      preSaveUrl: z.string().optional(),
+      spotify: z.string().optional(),
+      soundcloud: z.string().optional(),
+      youtubeMusic: z.string().optional(),
+      appleMusic: z.string().optional(),
+      youtube: z.string().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateTrackReleaseMetaImpl } = await import("./socials.server");
+    return updateTrackReleaseMetaImpl(data);
+  });
+
+export const toggleCampaignChecklistItemServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      campaignId: z.string().min(1),
+      itemId: z.string().min(1),
+      completed: z.boolean(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { toggleCampaignChecklistItemImpl } = await import("./socials.server");
+    return toggleCampaignChecklistItemImpl(data);
+  });
+
+export const updateCampaignStatusServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      campaignId: z.string().min(1),
+      status: z.enum(["planning", "active", "completed"]),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateCampaignStatusImpl } = await import("./socials.server");
+    return updateCampaignStatusImpl(data);
+  });
+
+export const generatePromoStoryCardServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      catalogItemId: z.string().min(1),
+      campaignId: z.string().nullable().optional(),
+      badgeText: z.string().max(28).optional(),
+      footerText: z.string().max(48).optional(),
+      themeVariant: z.enum(["dark_purple", "minimal_dark", "raw_violet"]).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { generatePromoStoryCardImpl } = await import("./socials.server");
+    return generatePromoStoryCardImpl(data);
+  });
+
+export const publishPromoStoryToInstagramServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      imageUrl: z.string().min(1),
+      title: z.string().max(100).optional(),
+      catalogItemId: z.string().nullable().optional(),
+      campaignId: z.string().nullable().optional(),
+      storyAssetId: z.string().nullable().optional(),
+      scheduledFor: z.string().nullable().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { publishPromoStoryToInstagramImpl } = await import("./socials.server");
+    return publishPromoStoryToInstagramImpl(data);
   });

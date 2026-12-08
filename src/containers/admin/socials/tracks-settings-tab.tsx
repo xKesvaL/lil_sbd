@@ -46,6 +46,7 @@ import type {
   ArtistProfileRecord,
   BackgroundJobRecord,
   CatalogItemType,
+  ColorGradePreset,
   EditPreset,
   HashtagPresetRecord,
   PublishablePlatform,
@@ -60,6 +61,8 @@ import {
   deleteHashtagPresetServerFn,
   disconnectSocialAccountServerFn,
   runMediaCleanupNowServerFn,
+  runReadinessProbesServerFn,
+  sendWeeklyDigestNowServerFn,
   syncLilSbdCatalogServerFn,
   testDiscordWebhookServerFn,
   testSocialConnectionServerFn,
@@ -68,7 +71,14 @@ import {
   upsertCatalogItemServerFn,
   upsertSocialConnectionServerFn,
 } from "#/server/socials";
+import type {
+  ReadinessProbeId,
+  ReadinessProbeResult,
+  StudioReminder,
+} from "#/server/readiness-probes.server";
 import {
+  COLOR_GRADE_LIST,
+  COLOR_GRADE_META,
   COMMON_TIMEZONES,
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
@@ -98,9 +108,11 @@ interface TracksSettingsTabProps {
   oauthEnvConfigured: Record<PublishablePlatform, boolean>;
   storageStats?: StorageStatsSummary;
   diagnostics?: SystemDiagnostics;
+  setupReminders?: StudioReminder[];
   recentJobs?: BackgroundJobRecord[];
   activeSection?: SettingsSection;
   onChangeSection?: (section: SettingsSection) => void;
+  onNavigateTab?: (tab: "create" | "queue" | "vault" | "releases") => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -185,9 +197,11 @@ export function TracksSettingsTab({
   oauthEnvConfigured,
   storageStats,
   diagnostics,
+  setupReminders = [],
   recentJobs = [],
   activeSection = "catalog",
   onChangeSection,
+  onNavigateTab,
   onRefresh,
 }: TracksSettingsTabProps) {
   const idPrefix = useId();
@@ -212,7 +226,11 @@ export function TracksSettingsTab({
   const [defaultEditPreset, setDefaultEditPreset] = useState<EditPreset>(
     profile.defaultEditPreset || "punchy",
   );
+  const [defaultColorGrade, setDefaultColorGrade] = useState<ColorGradePreset>(
+    profile.defaultColorGrade || "clean_natural",
+  );
   const [burnHookOverlay, setBurnHookOverlay] = useState(profile.burnHookOverlay ?? false);
+  const [autoFirstComment, setAutoFirstComment] = useState(profile.autoFirstComment ?? true);
   const [audioHeadroomDb, setAudioHeadroomDb] = useState(String(profile.audioHeadroomDb ?? -1.5));
   const [rawRetentionDays, setRawRetentionDays] = useState(String(profile.rawRetentionDays ?? 7));
   const [renderedRetentionDays, setRenderedRetentionDays] = useState(
@@ -222,7 +240,49 @@ export function TracksSettingsTab({
   const [geminiModel, setGeminiModel] = useState(profile.geminiModel ?? "");
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(profile.discordWebhookUrl ?? "");
   const [isTestingDiscord, setIsTestingDiscord] = useState(false);
+  const [isSendingDigest, setIsSendingDigest] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [probeResults, setProbeResults] = useState<Partial<Record<ReadinessProbeId, ReadinessProbeResult>>>({});
+  const [isProbingAll, setIsProbingAll] = useState(false);
+  const [probingSingleId, setProbingSingleId] = useState<ReadinessProbeId | null>(null);
+
+  const handleRunReadinessProbes = async (probeIds?: ReadinessProbeId[]) => {
+    const isSingle = Boolean(probeIds && probeIds.length === 1);
+    if (isSingle) {
+      setProbingSingleId(probeIds![0]!);
+    } else {
+      setIsProbingAll(true);
+    }
+    try {
+      const res = await runReadinessProbesServerFn({
+        data: probeIds ? { probeIds } : undefined,
+      });
+      setProbeResults((prev) => {
+        const next = { ...prev };
+        for (const r of res.results) {
+          next[r.id] = r;
+        }
+        return next;
+      });
+      const failedCount = res.results.filter((r) => r.status === "failed").length;
+      if (failedCount > 0) {
+        toast.error(
+          `${failedCount} live check${failedCount === 1 ? "" : "s"} failed — see details below.`,
+        );
+      } else {
+        toast.success(
+          isSingle
+            ? `${res.results[0]?.label ?? "Check"} verified.`
+            : `All ${res.results.length} live system checks completed.`,
+        );
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Live health check failed");
+    } finally {
+      setIsProbingAll(false);
+      setProbingSingleId(null);
+    }
+  };
 
   const isSettingsDirty =
     stageName !== profile.stageName ||
@@ -233,7 +293,9 @@ export function TracksSettingsTab({
     avoidConsecutiveTrack !== (profile.avoidConsecutiveTrack ?? true) ||
     fullAutopilot !== (profile.fullAutopilot ?? false) ||
     defaultEditPreset !== (profile.defaultEditPreset || "punchy") ||
+    defaultColorGrade !== (profile.defaultColorGrade || "clean_natural") ||
     burnHookOverlay !== (profile.burnHookOverlay ?? false) ||
+    autoFirstComment !== (profile.autoFirstComment ?? true) ||
     audioHeadroomDb !== String(profile.audioHeadroomDb ?? -1.5) ||
     rawRetentionDays !== String(profile.rawRetentionDays ?? 7) ||
     renderedRetentionDays !== String(profile.renderedRetentionDays ?? 90) ||
@@ -529,7 +591,9 @@ export function TracksSettingsTab({
           avoidConsecutiveTrack,
           fullAutopilot,
           defaultEditPreset,
+          defaultColorGrade,
           burnHookOverlay,
+          autoFirstComment,
           audioHeadroomDb: Number.isFinite(parsedHeadroom) ? parsedHeadroom : -1.5,
           rawRetentionDays: parsedRawDays,
           renderedRetentionDays: parsedRenderedDays,
@@ -566,6 +630,28 @@ export function TracksSettingsTab({
       toast.error(err instanceof Error ? err.message : "Discord webhook test failed");
     } finally {
       setIsTestingDiscord(false);
+    }
+  };
+
+  const handleSendWeeklyDigestNow = async () => {
+    if (!discordWebhookUrl.trim()) {
+      toast.error("Paste a Discord webhook URL first.");
+      return;
+    }
+    setIsSendingDigest(true);
+    try {
+      const res = await sendWeeklyDigestNowServerFn({
+        data: { webhookUrl: discordWebhookUrl.trim() },
+      });
+      if (res.ok) {
+        toast.success("Sent Weekly Autopilot Digest to Discord!");
+      } else {
+        toast.error(res.error || "Could not send weekly digest");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not send weekly digest");
+    } finally {
+      setIsSendingDigest(false);
     }
   };
 
@@ -1736,7 +1822,7 @@ export function TracksSettingsTab({
                   <h4 className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
                     Audio &amp; Edit Defaults
                   </h4>
-                  <div className="grid gap-4 sm:grid-cols-3">
+                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                     <div className="space-y-1.5">
                       <label
                         htmlFor={`${idPrefix}-headroom`}
@@ -1775,6 +1861,29 @@ export function TracksSettingsTab({
                         <option value="punchy">Punchy (recommended)</option>
                         <option value="hard">Hard (aggressive zaag shakes)</option>
                       </StudioSelect>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor={`${idPrefix}-color-grade`}
+                        className="block text-xs font-medium text-muted-foreground"
+                      >
+                        Default Signature Color Look
+                      </label>
+                      <StudioSelect
+                        id={`${idPrefix}-color-grade`}
+                        value={defaultColorGrade}
+                        onChange={(e) => setDefaultColorGrade(e.target.value as ColorGradePreset)}
+                      >
+                        {COLOR_GRADE_LIST.map((grade) => (
+                          <option key={grade} value={grade}>
+                            {COLOR_GRADE_META[grade].label}
+                          </option>
+                        ))}
+                      </StudioSelect>
+                      <p className="text-[0.68rem] text-muted-foreground">
+                        {COLOR_GRADE_META[defaultColorGrade].hint}
+                      </p>
                     </div>
 
                     <div className="space-y-1.5">
@@ -1857,6 +1966,26 @@ export function TracksSettingsTab({
                         id={`${idPrefix}-burn-hook-default`}
                         checked={burnHookOverlay}
                         onCheckedChange={setBurnHookOverlay}
+                      />
+                    </label>
+
+                    <label
+                      htmlFor={`${idPrefix}-auto-first-comment`}
+                      className="flex cursor-pointer items-center justify-between gap-4 p-3"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          Auto First Comment (YT Shorts &amp; IG Reels)
+                        </p>
+                        <p className="text-[0.7rem] text-muted-foreground">
+                          Immediately comment Track ID, BPM, and your /listen or /download link
+                          right after publishing.
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-auto-first-comment`}
+                        checked={autoFirstComment}
+                        onCheckedChange={setAutoFirstComment}
                       />
                     </label>
                   </div>
@@ -1975,7 +2104,8 @@ export function TracksSettingsTab({
                       <span>Discord Webhook Alerts (optional)</span>
                     </label>
                     <span className="text-[0.68rem] text-muted-foreground">
-                      Notifies on held clips, publish failures, TikTok drafts, and expiring tokens.
+                      Notifies on held clips, publish failures, TikTok drafts, low queue runway,
+                      Sunday weekly digests, and expiring tokens.
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -2000,6 +2130,20 @@ export function TracksSettingsTab({
                         <IconBrandDiscord className="size-3.5 text-indigo-400" />
                       )}
                       <span>{isTestingDiscord ? "Sending..." : "Send Test"}</span>
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isSendingDigest || !discordWebhookUrl.trim()}
+                      onClick={() => void handleSendWeeklyDigestNow()}
+                    >
+                      {isSendingDigest ? (
+                        <IconLoader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <IconCalendarClock className="size-3.5 text-violet-300" />
+                      )}
+                      <span>{isSendingDigest ? "Sending..." : "Send Digest Now"}</span>
                     </Button>
                   </div>
                 </div>
@@ -2178,13 +2322,15 @@ export function TracksSettingsTab({
                   );
                 })()}
 
-                <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
                   {(
                     [
                       ["raw", "Raw Takes"],
+                      ["vault", "B-Roll Vault"],
                       ["rendered", "Final Renders"],
                       ["masters", "Demo Masters"],
                       ["thumbs", "Thumbnails"],
+                      ["stories", "Promo Stories"],
                     ] as const
                   ).map(([ns, label]) => {
                     const info = storageStats.byNamespace[ns] ?? { files: 0, bytes: 0 };
@@ -2209,87 +2355,236 @@ export function TracksSettingsTab({
           {diagnostics ? (
             <Card className="border border-border/75 bg-card/50">
               <CardHeader className="pb-3">
-                <CardTitle className="flex items-center gap-2 text-base">
-                  <IconServer className="size-4.5 text-violet-300" />
-                  <span>Production Readiness</span>
-                </CardTitle>
-                <CardDescription className="text-xs">
-                  Environment health checks for auto-editing and multi-platform publishing.
-                </CardDescription>
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <CardTitle className="flex items-center gap-2 text-base">
+                      <IconServer className="size-4.5 text-violet-300" />
+                      <span>Live Readiness &amp; Health Checks</span>
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Run real non-destructive probes (storage write/read/delete, Gemini model check,
+                      FFmpeg + x264, DB, Discord webhook GET) before trusting any integration.
+                    </CardDescription>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    disabled={isProbingAll || Boolean(probingSingleId)}
+                    onClick={() => void handleRunReadinessProbes()}
+                  >
+                    {isProbingAll ? (
+                      <IconLoader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <IconRefresh className="size-3.5" />
+                    )}
+                    <span>{isProbingAll ? "Testing All..." : "Run Live Health Check"}</span>
+                  </Button>
+                </div>
               </CardHeader>
               <CardContent className="space-y-2 text-xs">
                 {(
                   [
                     {
-                      status: diagnostics.ffmpegAvailable ? "ready" : "action",
-                      label: "Native FFmpeg & ffprobe",
+                      id: "database" as ReadinessProbeId,
+                      initialStatus: "configured_untested" as const,
+                      label: "Database Connection & Schema",
+                      detail: "Run live check to verify SELECT 1 and core studio tables.",
+                    },
+                    {
+                      id: "ffmpeg" as ReadinessProbeId,
+                      initialStatus: diagnostics.ffmpegAvailable
+                        ? ("configured_untested" as const)
+                        : ("failed" as const),
+                      label: "Native FFmpeg, ffprobe & libx264",
                       detail: diagnostics.ffmpegAvailable
-                        ? "Installed & ready for audio sync + 1080×1920 rendering"
-                        : "Not found in PATH — install ffmpeg in your server environment",
+                        ? "Binary detected — run live check to verify ffprobe & libx264 encoder."
+                        : "Not found in PATH — install ffmpeg in your server environment.",
                     },
                     {
-                      status: diagnostics.publicHttpsReady ? "ready" : "action",
-                      label: "Public HTTPS URL (Instagram Reels requirement)",
-                      detail: diagnostics.publicHttpsReady
-                        ? diagnostics.publicBaseUrl
-                        : `Currently ${diagnostics.publicBaseUrl} — set PUBLIC_APP_URL=https://... for IG Reels`,
-                    },
-                    {
-                      status: "ready",
-                      label: "Media Storage Adapter",
+                      id: "media_storage" as ReadinessProbeId,
+                      initialStatus: "configured_untested" as const,
+                      label: `Media Storage (${diagnostics.storageMode === "s3_r2" ? "Cloudflare R2 / S3" : "Local NVMe"})`,
                       detail:
                         diagnostics.storageMode === "s3_r2"
-                          ? "Cloudflare R2 / S3 active"
-                          : "Local NVMe active (can switch to Cloudflare R2 via S3_* env vars)",
+                          ? "S3_* env vars detected — not yet verified. Click Test to run a real write/read/delete probe."
+                          : "Local NVMe configured — click Test to verify uploads volume is writable.",
                     },
                     {
-                      status: diagnostics.geminiConfigured ? "ready" : "optional",
+                      id: "gemini_ai" as ReadinessProbeId,
+                      initialStatus: diagnostics.geminiConfigured
+                        ? ("configured_untested" as const)
+                        : ("optional" as const),
                       label: `AI Director (${diagnostics.geminiModel})`,
                       detail: diagnostics.geminiConfigured
-                        ? "API key active (360p @ 2fps proxy analysis)"
-                        : "Optional: add GEMINI_API_KEY in .env (DSP fallback is active)",
+                        ? "GEMINI_API_KEY present — click Test to verify the key & model live (0 tokens)."
+                        : "Optional: add GEMINI_API_KEY in .env (DSP fallback is active).",
                     },
                     {
-                      status: diagnostics.cronSecretConfigured ? "ready" : "optional",
-                      label: "External Cron Heartbeat (/api/socials/cron)",
-                      detail: diagnostics.cronSecretConfigured
-                        ? "CRON_SECRET configured for external heartbeat pings"
-                        : "Optional: worker auto-boots on startup; add CRON_SECRET for external pings",
+                      id: "public_url" as ReadinessProbeId,
+                      initialStatus: diagnostics.publicHttpsReady
+                        ? ("configured_untested" as const)
+                        : ("warning" as const),
+                      label: "Public HTTPS URL (IG Reels & Stories)",
+                      detail: diagnostics.publicHttpsReady
+                        ? `${diagnostics.publicBaseUrl} — click Test to verify live HTTPS reachability.`
+                        : `Currently ${diagnostics.publicBaseUrl} — set PUBLIC_APP_URL=https://... for IG Reels & Stories.`,
                     },
                     {
-                      status: diagnostics.discordWebhookConfigured ? "ready" : "optional",
+                      id: "discord_webhook" as ReadinessProbeId,
+                      initialStatus: diagnostics.discordWebhookConfigured
+                        ? ("configured_untested" as const)
+                        : ("optional" as const),
                       label: "Discord Autopilot Alerts",
                       detail: diagnostics.discordWebhookConfigured
-                        ? "Webhook configured for held clips, failures, drafts & expiring tokens"
-                        : "Optional: configure a webhook URL in Cadence & Defaults",
+                        ? "Webhook URL saved — click Test to verify it is still active on Discord (no spam sent)."
+                        : "Optional: configure a webhook URL in Cadence & Defaults.",
+                    },
+                    {
+                      id: "cron_secret" as ReadinessProbeId,
+                      initialStatus: diagnostics.cronSecretConfigured
+                        ? ("configured_untested" as const)
+                        : ("optional" as const),
+                      label: "External Cron Heartbeat (/api/socials/cron)",
+                      detail: diagnostics.cronSecretConfigured
+                        ? "CRON_SECRET configured — click Test to validate strength."
+                        : "Optional: worker auto-boots on startup; add CRON_SECRET for Coolify/Uptime Kuma pings.",
+                    },
+                    {
+                      id: "social_channels" as ReadinessProbeId,
+                      initialStatus:
+                        connections.length > 0
+                          ? ("configured_untested" as const)
+                          : ("warning" as const),
+                      label: `Connected Channels (${connections.length}/3)`,
+                      detail:
+                        connections.length > 0
+                          ? "Click Test to audit token expiry across connected channels."
+                          : "No publishing channels linked yet — connect accounts under Channels.",
                     },
                   ] as const
-                ).map((row, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-start justify-between gap-3 border border-border/55 bg-background/65 p-2.5"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-semibold text-foreground">{row.label}</p>
-                      <p className="text-[0.7rem] text-muted-foreground">{row.detail}</p>
-                    </div>
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "shrink-0 text-[0.64rem]",
-                        row.status === "ready"
-                          ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                          : row.status === "action"
-                            ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                            : "border-border/70 text-muted-foreground",
-                      )}
+                ).map((row) => {
+                  const live = probeResults[row.id];
+                  const status = live?.status ?? row.initialStatus;
+                  const summary = live?.summary ?? row.detail;
+                  const isBusyRow = isProbingAll || probingSingleId === row.id;
+
+                  const badgeMeta: Record<
+                    typeof status,
+                    { label: string; className: string }
+                  > = {
+                    verified: {
+                      label: live?.latencyMs ? `Verified · ${live.latencyMs}ms` : "Verified",
+                      className: "border-emerald-500/45 bg-emerald-500/15 text-emerald-300",
+                    },
+                    configured_untested: {
+                      label: "Configured (Untested)",
+                      className: "border-sky-400/45 bg-sky-500/10 text-sky-200",
+                    },
+                    warning: {
+                      label: "Action Needed",
+                      className: "border-amber-500/50 bg-amber-500/15 text-amber-200",
+                    },
+                    failed: {
+                      label: "Failed",
+                      className: "border-rose-500/50 bg-rose-500/15 text-rose-200",
+                    },
+                    optional: {
+                      label: "Optional",
+                      className: "border-border/70 text-muted-foreground",
+                    },
+                  };
+
+                  return (
+                    <div
+                      key={row.id}
+                      className="flex items-start justify-between gap-3 border border-border/55 bg-background/65 p-2.5"
                     >
-                      {row.status === "ready"
-                        ? "Ready"
-                        : row.status === "action"
-                          ? "Action Needed"
-                          : "Optional"}
-                    </Badge>
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <p className="font-semibold text-foreground">{live?.label ?? row.label}</p>
+                        <p className="text-[0.7rem] text-muted-foreground">{summary}</p>
+                        {live?.detail ? (
+                          <p className="font-mono text-[0.65rem] text-muted-foreground/85">
+                            {live.detail}
+                          </p>
+                        ) : null}
+                        {live?.actionHint ? (
+                          <p className="text-[0.68rem] text-amber-200/90">
+                            Fix: {live.actionHint}
+                          </p>
+                        ) : null}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Badge
+                          variant="outline"
+                          className={cn("text-[0.64rem]", badgeMeta[status].className)}
+                        >
+                          {badgeMeta[status].label}
+                        </Badge>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="h-6 px-2 text-[0.66rem]"
+                          disabled={isBusyRow}
+                          onClick={() => void handleRunReadinessProbes([row.id])}
+                        >
+                          {isBusyRow ? (
+                            <IconLoader2 className="size-3 animate-spin" />
+                          ) : (
+                            <span>Test</span>
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </CardContent>
+            </Card>
+          ) : null}
+
+          {/* Actionable Studio Setup Reminders */}
+          {setupReminders.length > 0 ? (
+            <Card className="border border-violet-400/35 bg-card/50 lg:col-span-2">
+              <CardHeader className="pb-3">
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <IconAlertTriangle className="size-4.5 text-amber-300" />
+                  <span>Studio Setup Reminders ({setupReminders.length})</span>
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  Actionable reminders based on your live catalog, connected channels, B-Roll Vault,
+                  and queue runway.
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="grid gap-2.5 sm:grid-cols-2">
+                {setupReminders.map((rem) => (
+                  <div
+                    key={rem.id}
+                    className={cn(
+                      "flex items-start justify-between gap-3 border p-3 text-xs",
+                      rem.severity === "action"
+                        ? "border-amber-500/40 bg-amber-500/8"
+                        : "border-border/65 bg-background/65",
+                    )}
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-semibold text-foreground">{rem.title}</p>
+                      <p className="text-[0.7rem] text-muted-foreground">{rem.detail}</p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      className="shrink-0"
+                      onClick={() => {
+                        if (rem.targetTab === "settings" && rem.targetSection) {
+                          setSection(rem.targetSection);
+                        } else if (rem.targetTab !== "settings" && onNavigateTab) {
+                          onNavigateTab(rem.targetTab);
+                        }
+                      }}
+                    >
+                      <span>{rem.ctaLabel}</span>
+                    </Button>
                   </div>
                 ))}
               </CardContent>

@@ -3,6 +3,9 @@ import {
   IconArrowLeft,
   IconCalendarClock,
   IconDatabase,
+  IconDeviceMobileDown,
+  IconDisc,
+  IconFolder,
   IconLoader2,
   IconLogout,
   IconPlugConnected,
@@ -38,12 +41,24 @@ export const Route = createFileRoute("/admin/socials")({
   component: SocialAutopilotStudioLayout,
 });
 
-type StudioRoutePath = "/admin/socials" | "/admin/socials/queue" | "/admin/socials/settings";
+type StudioRoutePath =
+  | "/admin/socials"
+  | "/admin/socials/queue"
+  | "/admin/socials/vault"
+  | "/admin/socials/releases"
+  | "/admin/socials/settings";
 
 function resolveActivePath(pathname: string): StudioRoutePath {
   if (pathname.startsWith("/admin/socials/queue")) return "/admin/socials/queue";
+  if (pathname.startsWith("/admin/socials/vault")) return "/admin/socials/vault";
+  if (pathname.startsWith("/admin/socials/releases")) return "/admin/socials/releases";
   if (pathname.startsWith("/admin/socials/settings")) return "/admin/socials/settings";
   return "/admin/socials";
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
 function SocialAutopilotStudioLayout() {
@@ -52,6 +67,45 @@ function SocialAutopilotStudioLayout() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const activePath = resolveActivePath(pathname);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [isStandalonePwa, setIsStandalonePwa] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const standalone =
+      window.matchMedia?.("(display-mode: standalone)").matches ||
+      (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+    setIsStandalonePwa(standalone);
+
+    const handleBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    const handleInstalled = () => {
+      setInstallPrompt(null);
+      setIsStandalonePwa(true);
+    };
+    window.addEventListener("beforeinstallprompt", handleBeforeInstall);
+    window.addEventListener("appinstalled", handleInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", handleBeforeInstall);
+      window.removeEventListener("appinstalled", handleInstalled);
+    };
+  }, []);
+
+  const handleInstallStudioApp = async () => {
+    if (!installPrompt) return;
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice.outcome === "accepted") {
+        toast.success("Lil SBD Studio installed to your home screen!");
+      }
+      setInstallPrompt(null);
+    } catch {
+      // ignore cancelled prompt
+    }
+  };
 
   // Backward-compatible redirect for legacy ?tab=... or OAuth links hitting /admin/socials
   useEffect(() => {
@@ -76,6 +130,10 @@ function SocialAutopilotStudioLayout() {
       });
     } else if (tabParam === "queue") {
       void navigate({ to: "/admin/socials/queue", replace: true });
+    } else if (tabParam === "vault") {
+      void navigate({ to: "/admin/socials/vault", replace: true });
+    } else if (tabParam === "releases") {
+      void navigate({ to: "/admin/socials/releases", replace: true });
     }
   }, [navigate, pathname]);
 
@@ -101,6 +159,7 @@ function SocialAutopilotStudioLayout() {
   const queuedCount = data.posts.filter(
     (p) => p.status !== "posted" && (p.reviewStatus === "approved" || p.autoPublish),
   ).length;
+  const vaultCount = data.brollClips?.length ?? 0;
   const expiringConnections = data.connections.filter(
     (c) => c.tokenHealth === "expired" || c.tokenHealth === "expiring_soon",
   );
@@ -132,6 +191,21 @@ function SocialAutopilotStudioLayout() {
       Icon: IconCalendarClock,
     },
     {
+      to: "/admin/socials/vault",
+      label: "B-Roll Vault",
+      shortLabel: "Vault",
+      subtitle: "Reusable footage library, 1-click Fill Next 2 Weeks, and Evergreen Recycle.",
+      badge: vaultCount > 0 ? vaultCount : undefined,
+      Icon: IconFolder,
+    },
+    {
+      to: "/admin/socials/releases",
+      label: "Releases",
+      shortLabel: "Releases",
+      subtitle: "Release rollout planning, catalog smart links, and promo Story cards.",
+      Icon: IconDisc,
+    },
+    {
       to: "/admin/socials/settings",
       label: "Tracks & Settings",
       shortLabel: "Settings",
@@ -145,7 +219,7 @@ function SocialAutopilotStudioLayout() {
   const activeItem = navItems.find((n) => n.to === activePath) ?? navItems[0]!;
 
   return (
-    <div className="flex min-h-screen bg-background/50 pb-20 lg:pb-0">
+    <div className="flex min-h-screen bg-background/50 pb-[calc(5rem+env(safe-area-inset-bottom))] lg:pb-0">
       {/* Desktop Left Sidebar */}
       <aside className="sticky top-0 hidden h-screen w-64 shrink-0 flex-col justify-between border-r border-border/70 bg-sidebar/95 p-5 backdrop-blur-2xl lg:flex">
         <div className="space-y-6">
@@ -331,6 +405,19 @@ function SocialAutopilotStudioLayout() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            {installPrompt && !isStandalonePwa ? (
+              <Button
+                size="xs"
+                variant="outline"
+                className="border-violet-400/50 bg-primary/15 text-violet-200 hover:bg-primary/25"
+                onClick={() => void handleInstallStudioApp()}
+              >
+                <IconDeviceMobileDown className="size-3.5" />
+                <span className="hidden sm:inline">Install Studio App</span>
+                <span className="sm:hidden">Install</span>
+              </Button>
+            ) : null}
+
             {expiringConnections.length > 0 ? (
               <Button
                 size="xs"
@@ -382,10 +469,10 @@ function SocialAutopilotStudioLayout() {
         </div>
       </div>
 
-      {/* Mobile Bottom 3-Route Bar */}
+      {/* Mobile Bottom 5-Route Bar (standalone PWA safe-area aware) */}
       <nav
         aria-label="Mobile studio navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-3 border-t border-border/80 bg-background/95 backdrop-blur-2xl lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border/80 bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-2xl lg:hidden"
       >
         {navItems.map((item) => {
           const active = activePath === item.to;

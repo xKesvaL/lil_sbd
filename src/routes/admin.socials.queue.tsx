@@ -24,10 +24,15 @@ function AdminSocialsQueuePage() {
       catalog={data.catalog}
       connections={data.connections}
       recentJobs={data.recentJobs}
+      openSlotsNext14Days={data.openSlotsNext14Days}
       onRefresh={refreshStudioData}
       onNavigateTab={(tab, section?: SettingsSection) => {
         if (tab === "create") {
           void navigate({ to: "/admin/socials" });
+        } else if (tab === "vault") {
+          void navigate({ to: "/admin/socials/vault" });
+        } else if (tab === "releases") {
+          void navigate({ to: "/admin/socials/releases" });
         } else {
           void navigate({
             to: "/admin/socials/settings",

@@ -7,6 +7,7 @@ import {
   type BackgroundJobRecord,
   type BackgroundJobType,
   backgroundJobs,
+  type ColorGradePreset,
   type EditPreset,
   type JsonRecord,
   type PlatformDeliveries,
@@ -30,11 +31,19 @@ import {
   notifyPublishFailed,
   notifyTikTokInboxReady,
   scanAndNotifyExpiringTokens,
+  scanAndNotifyLowRunway,
+  scanAndSendWeeklyDigest,
 } from "./discord-alerts.server";
 import { directClipWithGemini } from "./gemini-director.server";
 import { runMediaLifecycleCleanup } from "./media-cleanup.server";
 import {
+  buildTrackDownloadLink,
+  buildTrackSmartLink,
+  isFreeDownloadBootleg,
+} from "./release-campaigns.server";
+import {
   assemblePostCaption,
+  isDirectlyDeliverablePlatform,
   isPublishablePlatform,
   publishSocialPostToPlatforms,
 } from "./social-publisher.server";
@@ -191,10 +200,10 @@ export function ensureDefaultJobHandlersRegistered(): void {
     }
 
     const rawRequested = Array.isArray(job.payload?.platforms)
-      ? (job.payload.platforms as string[]).filter((p): p is PublishablePlatform =>
-          isPublishablePlatform(p as PublishablePlatform),
+      ? (job.payload.platforms as string[]).filter((p): p is PublishablePlatform | "instagram_story" =>
+          isDirectlyDeliverablePlatform(p as PublishablePlatform | "instagram_story"),
         )
-      : (post.platforms ?? []).filter(isPublishablePlatform);
+      : (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
 
     // Only attempt platforms not already published/inbox_ready so retries never double-post
     const pendingPlatforms = rawRequested.filter((p) => {
@@ -452,12 +461,23 @@ export function ensureDefaultJobHandlersRegistered(): void {
           trackAnalysis,
           trackContext: {
             title: track.title,
+            slug: track.slug,
             bpm: Math.round(trackAnalysis.bpm || track.bpm || 200),
             albumOrChapter: track.albumOrChapter,
             releaseDate: track.releaseDate,
+            scheduledFor: post.scheduledFor,
             stageName: profile?.stageName || "LIL SBD",
             defaultBioLink: profile?.defaultBioLink || "https://lilsbd.com",
             streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+            smartLinkUrl: track.slug
+              ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
+              : null,
+            downloadUrl: track.slug
+              ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink)
+              : null,
+            artists: track.artists ?? [],
+            collaboratorHandles: track.collaboratorHandles ?? [],
+            isFreeDownload: isFreeDownloadBootleg(track),
           },
           preferredPreset:
             (job.payload?.preset as EditPreset | undefined) ||
@@ -486,6 +506,12 @@ export function ensureDefaultJobHandlersRegistered(): void {
         post.editRecipe?.preset ||
         profile?.defaultEditPreset ||
         "punchy";
+
+      const colorGrade =
+        (job.payload?.colorGrade as ColorGradePreset | undefined) ||
+        post.editRecipe?.colorGrade ||
+        profile?.defaultColorGrade ||
+        "clean_natural";
 
       const headroomDb =
         typeof job.payload?.audioHeadroomDb === "number"
@@ -524,6 +550,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
             })),
             trackAnalysis,
             preset,
+            colorGrade,
             audioHeadroomDb: headroomDb,
             burnHookOverlay,
             hookOverlayText,
@@ -541,6 +568,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
             detectedOffsetSec: primarySynced.detectedOffsetSec,
             trackAnalysis,
             preset,
+            colorGrade,
             audioHeadroomDb: headroomDb,
             burnHookOverlay,
             hookOverlayText,
@@ -559,6 +587,31 @@ export function ensureDefaultJobHandlersRegistered(): void {
         };
       } else if (post.editRecipe?.aiDirector) {
         recipe.aiDirector = post.editRecipe.aiDirector;
+      }
+
+      const rawVaultSource = job.payload?.vaultSource as
+        | {
+            kind?: "broll_vault" | "evergreen_recycle";
+            brollClipIds?: string[];
+            dropKey?: string;
+            recycledFromPostId?: string;
+          }
+        | undefined;
+      if (rawVaultSource?.kind === "broll_vault" || rawVaultSource?.kind === "evergreen_recycle") {
+        recipe.vaultSource = {
+          kind: rawVaultSource.kind,
+          brollClipIds: Array.isArray(rawVaultSource.brollClipIds)
+            ? rawVaultSource.brollClipIds.filter((x): x is string => typeof x === "string")
+            : [],
+          ...(typeof rawVaultSource.dropKey === "string"
+            ? { dropKey: rawVaultSource.dropKey }
+            : {}),
+          ...(typeof rawVaultSource.recycledFromPostId === "string"
+            ? { recycledFromPostId: rawVaultSource.recycledFromPostId }
+            : {}),
+        };
+      } else if (post.editRecipe?.vaultSource) {
+        recipe.vaultSource = post.editRecipe.vaultSource;
       }
 
       // 5. Native FFmpeg vertical render + thumbnail
@@ -596,6 +649,9 @@ export function ensureDefaultJobHandlersRegistered(): void {
             fps: renderFps,
           });
 
+      recipe.coverOffsetSec = rendered.coverOffsetSec;
+      recipe.coverCandidates = rendered.coverCandidates;
+
       await setProgress(94, "Evaluating Autopilot safety net & finalizing...");
       const nextTitle = aiDirectionResult?.direction.title || post.title;
       const nextCaption = aiDirectionResult?.direction.caption || post.captionEn;
@@ -603,6 +659,8 @@ export function ensureDefaultJobHandlersRegistered(): void {
         aiDirectionResult?.direction.hashtags?.length
           ? aiDirectionResult.direction.hashtags
           : post.hashtags;
+      const nextPlatformCopy =
+        aiDirectionResult?.direction.platformCopy ?? post.platformCopy ?? {};
 
       const fullAutopilotRequested =
         !skipAiDirector &&
@@ -660,6 +718,8 @@ export function ensureDefaultJobHandlersRegistered(): void {
           captionEn: nextCaption,
           captionFr: nextCaption,
           hashtags: nextHashtags,
+          platformCopy: nextPlatformCopy,
+          autoFirstComment: post.autoFirstComment ?? profile?.autoFirstComment ?? true,
           videoUrl: rendered.videoUrl,
           videoFileName: rendered.videoFileName,
           videoSizeBytes: rendered.videoSizeBytes,
@@ -1006,17 +1066,23 @@ export async function listActiveJobsForUser(userId: string): Promise<BackgroundJ
 let lastAutopilotScanMs = 0;
 let lastMediaCleanupMs = 0;
 let lastTokenHealthScanMs = 0;
+let lastRunwayCheckMs = 0;
+let lastDigestCheckMs = 0;
 
 export interface WorkerTickSummary {
   enqueuedAutopilotPosts: number;
   jobsProcessed: number;
   tokenAlertsSent: number;
+  runwayAlertsSent: number;
+  weeklyDigestsSent: number;
   skippedBusy: boolean;
 }
 
 export async function runWorkerTickNow(options?: {
   forceAutopilotScan?: boolean;
   forceTokenCheck?: boolean;
+  forceRunwayCheck?: boolean;
+  forceWeeklyDigest?: boolean;
   maxJobs?: number;
 }): Promise<WorkerTickSummary> {
   if (globalForWorker.__lilSbdWorkerBusy) {
@@ -1024,6 +1090,8 @@ export async function runWorkerTickNow(options?: {
       enqueuedAutopilotPosts: 0,
       jobsProcessed: 0,
       tokenAlertsSent: 0,
+      runwayAlertsSent: 0,
+      weeklyDigestsSent: 0,
       skippedBusy: true,
     };
   }
@@ -1031,6 +1099,8 @@ export async function runWorkerTickNow(options?: {
   let enqueuedAutopilotPosts = 0;
   let jobsProcessed = 0;
   let tokenAlertsSent = 0;
+  let runwayAlertsSent = 0;
+  let weeklyDigestsSent = 0;
 
   try {
     const nowMs = Date.now();
@@ -1046,6 +1116,20 @@ export async function runWorkerTickNow(options?: {
     if (options?.forceTokenCheck || nowMs - lastTokenHealthScanMs >= 6 * 3600_000) {
       lastTokenHealthScanMs = nowMs;
       tokenAlertsSent = await scanAndNotifyExpiringTokens(nowDate);
+    }
+
+    // Scan low queue runway every 12h (deduplicated per-user every 48h)
+    if (options?.forceRunwayCheck || options?.forceTokenCheck || nowMs - lastRunwayCheckMs >= 12 * 3600_000) {
+      lastRunwayCheckMs = nowMs;
+      runwayAlertsSent = await scanAndNotifyLowRunway(nowDate);
+    }
+
+    // Check weekly digest every 1h (fires once per week on Sunday evening UTC, or when forced)
+    if (options?.forceWeeklyDigest || nowMs - lastDigestCheckMs >= 3600_000) {
+      lastDigestCheckMs = nowMs;
+      weeklyDigestsSent = await scanAndSendWeeklyDigest(nowDate, {
+        force: Boolean(options?.forceWeeklyDigest),
+      });
     }
 
     // Run conveyor-belt media lifecycle cleanup every 12 hours
@@ -1071,6 +1155,8 @@ export async function runWorkerTickNow(options?: {
     enqueuedAutopilotPosts,
     jobsProcessed,
     tokenAlertsSent,
+    runwayAlertsSent,
+    weeklyDigestsSent,
     skippedBusy: false,
   };
 }

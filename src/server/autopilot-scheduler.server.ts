@@ -3,12 +3,11 @@ import { db, ensureSchemaInitialized } from "#/db";
 import {
   type ArtistProfileRecord,
   backgroundJobs,
-  type PublishablePlatform,
   type SocialPostRecord,
   socialPosts,
 } from "#/db/schema";
 import { enqueueJob } from "./jobs.server";
-import { isPublishablePlatform } from "./social-publisher.server";
+import { isDirectlyDeliverablePlatform } from "./social-publisher.server";
 
 export interface CadenceConfig {
   timezone: string;
@@ -400,11 +399,19 @@ export async function enqueueDueAutopilotPosts(now = new Date()): Promise<number
   let enqueued = 0;
 
   for (const post of duePosts) {
-    if (!post.videoUrl) continue;
+    const isStoryOnly =
+      (post.platforms ?? []).includes("instagram_story") &&
+      (post.platforms ?? []).every((p) => p === "instagram_story");
+    if (!post.videoUrl && !(isStoryOnly && post.thumbnailUrl)) continue;
 
-    const pendingPlatforms: PublishablePlatform[] = (post.platforms ?? [])
-      .filter(isPublishablePlatform)
+    const pendingPlatforms = (post.platforms ?? [])
+      .filter(isDirectlyDeliverablePlatform)
       .filter((p) => {
+        if (p === "instagram_story") {
+          if (!post.thumbnailUrl && !post.videoUrl) return false;
+        } else if (!post.videoUrl) {
+          return false;
+        }
         const st = post.platformDeliveries?.[p]?.status;
         return st !== "published" && st !== "inbox_ready" && st !== "failed";
       });

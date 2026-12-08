@@ -64,6 +64,11 @@ export const translatedPathnames = createTranslatedPathnames({
     de: "/download",
     fr: "/telecharger",
   },
+  "/listen/$slug": {
+    en: "/listen/$slug",
+    de: "/listen/$slug",
+    fr: "/listen/$slug",
+  },
   "/presskit": {
     en: "/presskit",
     de: "/presskit",

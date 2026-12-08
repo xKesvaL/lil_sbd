@@ -16,6 +16,9 @@ import {
 } from "@tabler/icons-react";
 import type { ComponentType, SVGProps } from "react";
 import type {
+  BrollEnergyLevel,
+  BrollVibeTag,
+  ColorGradePreset,
   ContentPillar,
   DeliveryStatus,
   IdeaCategory,
@@ -289,6 +292,103 @@ export function formatRelativeTime(dateLike?: Date | string | null): string {
   if (diffDays < 7) return `${diffDays}d ago`;
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
+
+export const COLOR_GRADE_META: Record<
+  ColorGradePreset,
+  { label: string; shortLabel: string; hint: string; swatchClass: string }
+> = {
+  clean_natural: {
+    label: "Clean Natural",
+    shortLabel: "Natural",
+    hint: "Minimal contrast & saturation polish — true-to-camera baseline",
+    swatchClass: "bg-slate-400",
+  },
+  midnight_purple: {
+    label: "Midnight Purple",
+    shortLabel: "Midnight",
+    hint: "Very subtle cool-violet shadows with clean skin highlights (Lil SBD signature)",
+    swatchClass: "bg-violet-400",
+  },
+  club_tungsten: {
+    label: "Club Tungsten",
+    shortLabel: "Club",
+    hint: "Deep club shadows with subtle warm-neutral highlights",
+    swatchClass: "bg-amber-400",
+  },
+  raw_hard: {
+    label: "Raw Hard",
+    shortLabel: "Raw",
+    hint: "Crisp micro-contrast & slightly tightened saturation for gritty uptempo clips",
+    swatchClass: "bg-rose-400",
+  },
+};
+
+export const COLOR_GRADE_LIST: ColorGradePreset[] = [
+  "clean_natural",
+  "midnight_purple",
+  "club_tungsten",
+  "raw_hard",
+];
+
+export const BROLL_VIBE_META: Record<
+  BrollVibeTag,
+  { label: string; hint: string; badgeClass: string }
+> = {
+  rave: {
+    label: "Rave / Club",
+    hint: "High-energy strobe, stage, or festival footage",
+    badgeClass: "border-violet-400/45 bg-violet-500/18 text-violet-200",
+  },
+  studio: {
+    label: "Studio",
+    hint: "Desk, monitors, headphones, or production vibes",
+    badgeClass: "border-sky-400/45 bg-sky-500/15 text-sky-200",
+  },
+  dark_night: {
+    label: "Dark / Night",
+    hint: "Late-night city, driving, or moody aesthetic shots",
+    badgeClass: "border-indigo-400/45 bg-indigo-500/18 text-indigo-200",
+  },
+  performance: {
+    label: "Performance",
+    hint: "DJing, dancing, or high-energy camera takes",
+    badgeClass: "border-fuchsia-400/45 bg-fuchsia-500/18 text-fuchsia-200",
+  },
+  crowd: {
+    label: "Crowd",
+    hint: "Hands up, hakken, moshpits, or crowd reactions",
+    badgeClass: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+  },
+  behind_the_scenes: {
+    label: "BTS",
+    hint: "Travel, backstage, or casual lifestyle clips",
+    badgeClass: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
+  },
+};
+
+export const BROLL_VIBE_LIST: BrollVibeTag[] = [
+  "rave",
+  "studio",
+  "dark_night",
+  "performance",
+  "crowd",
+  "behind_the_scenes",
+];
+
+export const BROLL_ENERGY_META: Record<BrollEnergyLevel, { label: string; badgeClass: string }> = {
+  low: {
+    label: "Chill",
+    badgeClass: "border-slate-500/45 bg-slate-500/15 text-slate-300",
+  },
+  medium: {
+    label: "Mid",
+    badgeClass: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+  },
+  high: {
+    label: "High Energy",
+    badgeClass: "border-rose-400/45 bg-rose-500/15 text-rose-200",
+  },
+};
 
 export const PERFORMANCE_RATING_META: Record<
   PerformanceRating,

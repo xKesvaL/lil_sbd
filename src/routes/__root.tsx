@@ -51,7 +51,19 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
         },
         {
           name: "viewport",
-          content: "width=device-width, initial-scale=1",
+          content: "width=device-width, initial-scale=1, viewport-fit=cover",
+        },
+        {
+          name: "apple-mobile-web-app-capable",
+          content: "yes",
+        },
+        {
+          name: "apple-mobile-web-app-status-bar-style",
+          content: "black-translucent",
+        },
+        {
+          name: "apple-mobile-web-app-title",
+          content: "LIL SBD",
         },
         {
           title,
@@ -115,10 +127,6 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
           rel: "apple-touch-icon",
           href: "/logo192.png",
         },
-        {
-          rel: "manifest",
-          href: "/manifest.json",
-        },
       ],
     };
   },
@@ -156,6 +164,10 @@ function RootDocument({ children }: { children: React.ReactNode }) {
     >
       <head>
         <HeadContent />
+        <link
+          rel="manifest"
+          href={isAdminStudio ? "/studio-manifest.json" : "/manifest.json"}
+        />
       </head>
       <body>
         <PostHogProvider>

@@ -3,6 +3,7 @@ import {
   IconArrowRight,
   IconArrowsShuffle,
   IconBolt,
+  IconBookmarkPlus,
   IconCalendarClock,
   IconCamera,
   IconCheck,
@@ -10,7 +11,11 @@ import {
   IconDeviceFloppy,
   IconDisc,
   IconEdit,
+  IconFrame,
+  IconKeyboard,
   IconLoader2,
+  IconPalette,
+  IconPhoto,
   IconPlus,
   IconRefresh,
   IconRocket,
@@ -32,9 +37,12 @@ import type {
   ArtistCatalogItemRecord,
   ArtistProfileRecord,
   BackgroundJobRecord,
+  ColorGradePreset,
   EditPreset,
   HashtagPresetRecord,
+  PlatformCopyVariants,
   PublishablePlatform,
+  SocialBrollClipRecord,
   SocialPostRecord,
   SocialRawClipRecord,
 } from "#/db/schema";
@@ -50,14 +58,23 @@ import {
   rerenderPostServerFn,
   rerollPostCopyServerFn,
   rerollPostEditServerFn,
+  saveRawClipToVaultServerFn,
   updateReviewPostServerFn,
 } from "#/server/socials";
 import {
+  COLOR_GRADE_LIST,
+  COLOR_GRADE_META,
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
+import {
+  CoverFramePicker,
+  SafeZoneOverlay,
+  type SafeZoneMode,
+  WaveformTrimScrubber,
+} from "./review-visual-tools";
 import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
 import {
   InAppCameraStudio,
@@ -71,13 +88,15 @@ interface CreateReviewTabProps {
   catalog: ArtistCatalogItemRecord[];
   posts: SocialPostRecord[];
   rawClips: SocialRawClipRecord[];
+  brollClips?: SocialBrollClipRecord[];
   connections: SafeSocialConnection[];
   hashtagPresets: HashtagPresetRecord[];
   recentJobs: BackgroundJobRecord[];
   nextAvailableSlot: string;
   geminiStatus?: { configured: boolean; model: string };
+  initialQuickAction?: "record" | "upload";
   onRefresh: () => Promise<void>;
-  onNavigateTab: (tab: "queue" | "settings", section?: SettingsSection) => void;
+  onNavigateTab: (tab: "queue" | "vault" | "releases" | "settings", section?: SettingsSection) => void;
 }
 
 const PRESET_LABELS: Record<EditPreset, { label: string; hint: string }> = {
@@ -120,23 +139,39 @@ function formatBytes(bytes?: number | null): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+interface ActiveReviewCardActions {
+  togglePlay: () => void;
+  approve: () => void;
+  rerollCopy: () => void;
+  rerollEdit: () => void;
+  openDiscard: () => void;
+}
+
 function ReviewInboxCard({
   post,
   postRawClips,
+  vaultStorageKeys,
   catalog,
   connections,
   hashtagPresets,
   activeJob,
   lastFailedJob,
+  isActiveCard,
+  onFocusCard,
+  registerActiveActions,
   onRefresh,
 }: {
   post: SocialPostRecord;
   postRawClips: SocialRawClipRecord[];
+  vaultStorageKeys: Set<string>;
   catalog: ArtistCatalogItemRecord[];
   connections: SafeSocialConnection[];
   hashtagPresets: HashtagPresetRecord[];
   activeJob?: BackgroundJobRecord;
   lastFailedJob?: BackgroundJobRecord;
+  isActiveCard: boolean;
+  onFocusCard: () => void;
+  registerActiveActions: (actions: ActiveReviewCardActions | null) => void;
   onRefresh: () => Promise<void>;
 }) {
   const idPrefix = useId();
@@ -152,6 +187,12 @@ function ReviewInboxCard({
   const [title, setTitle] = useState(post.title);
   const [caption, setCaption] = useState(initialCaption);
   const [hashtags, setHashtags] = useState<string[]>(initialHashtags);
+  const [platformCopy, setPlatformCopy] = useState<PlatformCopyVariants>(post.platformCopy ?? {});
+  const [copyTab, setCopyTab] = useState<"all" | "youtube_shorts" | "instagram_reels" | "tiktok">(
+    "all",
+  );
+  const [autoFirstComment, setAutoFirstComment] = useState<boolean>(post.autoFirstComment ?? true);
+  const [firstCommentText, setFirstCommentText] = useState<string>(post.firstCommentText ?? "");
   const [customTag, setCustomTag] = useState("");
   const [platforms, setPlatforms] = useState<PublishablePlatform[]>(initialPlatforms);
   const [catalogItemId, setCatalogItemId] = useState(post.catalogItemId ?? "");
@@ -164,12 +205,20 @@ function ReviewInboxCard({
     title: post.title,
     caption: initialCaption,
     hashtags: initialHashtags,
+    platformCopy: post.platformCopy ?? {},
   });
   const lastServerSnapshotRef = useRef(serverCopySnapshot);
   const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
 
   const primaryClip = postRawClips[0] ?? null;
   const [editPreset, setEditPreset] = useState<EditPreset>(post.editRecipe?.preset ?? "punchy");
+  const [colorGrade, setColorGrade] = useState<ColorGradePreset>(
+    post.editRecipe?.colorGrade ?? "clean_natural",
+  );
+  const [safeZoneMode, setSafeZoneMode] = useState<SafeZoneMode>("off");
+  const [showCoverPicker, setShowCoverPicker] = useState(false);
   const [tweakOffsetSec, setTweakOffsetSec] = useState<string>(
     primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined
       ? primaryClip.detectedOffsetSec.toFixed(2)
@@ -199,6 +248,7 @@ function ReviewInboxCard({
   const [isSaving, setIsSaving] = useState(false);
   const [isRerendering, setIsRerendering] = useState(false);
   const [isRerollingCopy, setIsRerollingCopy] = useState(false);
+  const [isSavingToVault, setIsSavingToVault] = useState(false);
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
@@ -207,6 +257,9 @@ function ReviewInboxCard({
     title !== post.title ||
     caption !== initialCaption ||
     JSON.stringify(hashtags) !== JSON.stringify(initialHashtags) ||
+    JSON.stringify(platformCopy) !== JSON.stringify(post.platformCopy ?? {}) ||
+    autoFirstComment !== (post.autoFirstComment ?? true) ||
+    firstCommentText !== (post.firstCommentText ?? "") ||
     JSON.stringify([...platforms].sort()) !== JSON.stringify([...initialPlatforms].sort()) ||
     catalogItemId !== (post.catalogItemId ?? "") ||
     scheduledForLocal !== toDateTimeLocal(post.scheduledFor);
@@ -218,12 +271,16 @@ function ReviewInboxCard({
       setTitle(post.title);
       setCaption(post.captionEn || post.captionFr || "");
       setHashtags(post.hashtags ?? []);
+      setPlatformCopy(post.platformCopy ?? {});
     }
-  }, [serverCopySnapshot, post.title, post.captionEn, post.captionFr, post.hashtags]);
+  }, [serverCopySnapshot, post.title, post.captionEn, post.captionFr, post.hashtags, post.platformCopy]);
 
   useEffect(() => {
     if (post.editRecipe) {
       setEditPreset(post.editRecipe.preset);
+      if (post.editRecipe.colorGrade) {
+        setColorGrade(post.editRecipe.colorGrade);
+      }
       setTweakStartSec(post.editRecipe.masterStartSec.toFixed(1));
       setTweakDurationSec(
         Math.max(
@@ -282,6 +339,9 @@ function ReviewInboxCard({
           caption,
           onScreenHook: hookOverlayText,
           hashtags,
+          platformCopy,
+          autoFirstComment,
+          firstCommentText,
           platforms,
           catalogItemId: catalogItemId || null,
           scheduledFor: scheduledForLocal ? new Date(scheduledForLocal).toISOString() : null,
@@ -299,11 +359,16 @@ function ReviewInboxCard({
     }
   };
 
-  const handleRerender = async (overridePreset?: EditPreset) => {
+  const handleRerender = async (
+    overridePreset?: EditPreset,
+    overrideColorGrade?: ColorGradePreset,
+  ) => {
     setIsRerendering(true);
     try {
       const targetPreset = overridePreset ?? editPreset;
+      const targetColorGrade = overrideColorGrade ?? colorGrade;
       setEditPreset(targetPreset);
+      setColorGrade(targetColorGrade);
       const parsedOffset = tweakOffsetSec.trim() !== "" ? Number(tweakOffsetSec) : undefined;
       const parsedStart = tweakStartSec.trim() !== "" ? Number(tweakStartSec) : undefined;
       const parsedDuration =
@@ -313,15 +378,18 @@ function ReviewInboxCard({
         data: {
           postId: post.id,
           preset: targetPreset,
+          colorGrade: targetColorGrade,
           ...(parsedOffset !== undefined && Number.isFinite(parsedOffset)
             ? { overrideOffsetSec: parsedOffset }
             : {}),
           ...(overridePreset === undefined &&
+          overrideColorGrade === undefined &&
           parsedStart !== undefined &&
           Number.isFinite(parsedStart)
             ? { overrideMasterStartSec: parsedStart }
             : {}),
           ...(overridePreset === undefined &&
+          overrideColorGrade === undefined &&
           parsedDuration !== undefined &&
           Number.isFinite(parsedDuration)
             ? { overrideDurationSec: Math.max(4, Math.min(35, parsedDuration)) }
@@ -331,7 +399,11 @@ function ReviewInboxCard({
         },
       });
       await onRefresh();
-      toast.success(`Re-rendering with "${PRESET_LABELS[targetPreset].label}" preset...`);
+      toast.success(
+        overrideColorGrade
+          ? `Re-rendering with "${COLOR_GRADE_META[targetColorGrade].label}" look...`
+          : `Re-rendering with "${PRESET_LABELS[targetPreset].label}" preset...`,
+      );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not start re-render");
     } finally {
@@ -451,6 +523,34 @@ function ReviewInboxCard({
     }
   };
 
+  const handleSavePrimaryToVault = async () => {
+    if (!primaryClip) return;
+    setIsSavingToVault(true);
+    try {
+      const res = await saveRawClipToVaultServerFn({
+        data: {
+          rawClipId: primaryClip.id,
+          label: title.trim() || undefined,
+          tags: ["performance"],
+          energyLevel: "high",
+        },
+      });
+      await onRefresh();
+      toast.success(
+        res.alreadyExisted
+          ? "Clip is already saved & protected in your B-Roll Vault."
+          : "Saved clip to B-Roll Vault (exempt from auto-cleanup).",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save clip to Vault");
+    } finally {
+      setIsSavingToVault(false);
+    }
+  };
+
+  const primarySavedInVault = primaryClip ? vaultStorageKeys.has(primaryClip.storageKey) : false;
+  const vaultSourceKind = post.editRecipe?.vaultSource?.kind;
+
   const isMultiTake = postRawClips.length > 1 || post.editMode === "multi_take";
   const cutCount = post.editRecipe?.segments?.length ?? 0;
 
@@ -459,22 +559,76 @@ function ReviewInboxCard({
       ? Math.round(primaryClip.syncConfidence * 100)
       : null;
 
+  // Register active card keyboard shortcut handlers (Space / A / R / E / D)
+  useEffect(() => {
+    if (!isActiveCard) return;
+    registerActiveActions({
+      togglePlay: () => {
+        const vid = videoRef.current;
+        if (!vid) return;
+        if (vid.paused) {
+          void vid.play().catch(() => {});
+        } else {
+          vid.pause();
+        }
+      },
+      approve: () => {
+        if (!isProcessing && !isApproving && !isPublishing && post.videoUrl) {
+          void handleApprove();
+        }
+      },
+      rerollCopy: () => {
+        if (!isProcessing && !isRerollingCopy) {
+          void handleRerollCopy();
+        }
+      },
+      rerollEdit: () => {
+        if (primaryClip && !isProcessing && !isRerendering) {
+          void handleRerollEdit();
+        }
+      },
+      openDiscard: () => {
+        setConfirmDiscardOpen(true);
+      },
+    });
+    return () => registerActiveActions(null);
+  });
+
+  useEffect(() => {
+    if (isActiveCard && cardRef.current) {
+      cardRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [isActiveCard]);
+
   return (
-    <div className="grid gap-5 border border-border/75 bg-card/55 p-4 backdrop-blur-md md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]">
-      {/* Left: Vertical 9:16 Video Preview */}
+    <div
+      ref={cardRef}
+      onClick={onFocusCard}
+      className={cn(
+        "grid gap-5 border bg-card/55 p-4 backdrop-blur-md transition-colors md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]",
+        isActiveCard
+          ? "border-violet-400/75 ring-1 ring-violet-400/35"
+          : "border-border/75 hover:border-border",
+      )}
+    >
+      {/* Left: Vertical 9:16 Video Preview + Safe-Zone Guide */}
       <div className="flex flex-col gap-2">
         <div className="relative overflow-hidden border border-border/80 bg-black">
           {post.videoUrl && !isProcessing ? (
-            <video
-              key={post.videoUrl}
-              src={post.videoUrl}
-              poster={post.thumbnailUrl ?? undefined}
-              controls
-              playsInline
-              loop
-              preload="metadata"
-              className="aspect-9/16 max-h-[420px] w-full object-contain"
-            />
+            <>
+              <video
+                ref={videoRef}
+                key={post.videoUrl}
+                src={post.videoUrl}
+                poster={post.thumbnailUrl ?? undefined}
+                controls
+                playsInline
+                loop
+                preload="metadata"
+                className="aspect-9/16 max-h-[420px] w-full object-contain"
+              />
+              <SafeZoneOverlay mode={safeZoneMode} />
+            </>
           ) : (
             <div className="flex aspect-9/16 max-h-[360px] flex-col items-center justify-center gap-2.5 px-4 text-center text-xs text-muted-foreground">
               {isFailed ? (
@@ -532,6 +686,43 @@ function ReviewInboxCard({
           ) : null}
         </div>
 
+        {/* Safe-Zone Guide Toggle Strip */}
+        {post.videoUrl && !isProcessing ? (
+          <div className="flex items-center justify-between gap-1 border border-border/60 bg-background/60 px-2 py-1">
+            <span className="inline-flex items-center gap-1 text-[0.62rem] font-semibold uppercase tracking-wider text-muted-foreground">
+              <IconFrame className="size-3 text-violet-300" />
+              <span>Safe Zone</span>
+            </span>
+            <div className="inline-flex items-center gap-0.5 text-[0.62rem]">
+              {(
+                [
+                  { id: "off", label: "Off" },
+                  { id: "instagram_reels", label: "IG" },
+                  { id: "tiktok", label: "TT" },
+                  { id: "youtube_shorts", label: "YT" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSafeZoneMode(opt.id);
+                  }}
+                  className={cn(
+                    "cursor-pointer px-1.5 py-0.5 font-semibold transition-colors",
+                    safeZoneMode === opt.id
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
         <div className="flex items-center justify-between gap-2 text-[0.68rem] text-muted-foreground">
           <span className="truncate" title={post.videoFileName || primaryClip?.fileName || ""}>
             {post.videoFileName || primaryClip?.fileName || "Uploaded clip"}
@@ -580,6 +771,11 @@ function ReviewInboxCard({
                   {postRawClips.length} Angles{cutCount > 1 ? ` · ${cutCount} Cuts` : ""}
                 </Badge>
               ) : null}
+              {vaultSourceKind ? (
+                <Badge className="border-fuchsia-400/45 bg-fuchsia-500/15 text-[0.65rem] text-fuchsia-200">
+                  {vaultSourceKind === "evergreen_recycle" ? "Recycled Cut" : "B-Roll Vault"}
+                </Badge>
+              ) : null}
               {post.editRecipe ? (
                 <Badge
                   variant="outline"
@@ -593,6 +789,17 @@ function ReviewInboxCard({
             </div>
 
             <div className="flex items-center gap-1">
+              {post.videoUrl && !isProcessing ? (
+                <Button
+                  size="xs"
+                  variant={showCoverPicker ? "secondary" : "ghost"}
+                  onClick={() => setShowCoverPicker((v) => !v)}
+                  title="Pick sharp cover frame for Instagram Reels & Shorts"
+                >
+                  <IconPhoto className="size-3.5 text-violet-300" />
+                  <span>Cover</span>
+                </Button>
+              ) : null}
               <Button size="xs" variant="ghost" onClick={() => setShowTweak((v) => !v)}>
                 <IconEdit className="size-3.5" />
                 <span>{showTweak ? "Hide Tweak" : "Tweak"}</span>
@@ -612,32 +819,66 @@ function ReviewInboxCard({
           {/* 1-Click Preset & AI Re-Roll Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2 border border-border/55 bg-background/60 px-3 py-2 text-xs">
             {primaryClip ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
-                  <IconWand className="size-3.5 text-violet-300" />
-                  <span>Beat FX</span>
-                </span>
-                <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
-                  {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
-                    const active = (post.editRecipe?.preset ?? editPreset) === p;
-                    return (
-                      <button
-                        key={p}
-                        type="button"
-                        disabled={isProcessing || isRerendering}
-                        onClick={() => void handleRerender(p)}
-                        title={PRESET_LABELS[p].hint}
-                        className={cn(
-                          "cursor-pointer px-2.5 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                          active
-                            ? "bg-primary text-primary-foreground"
-                            : "text-muted-foreground hover:text-foreground",
-                        )}
-                      >
-                        {PRESET_LABELS[p].label}
-                      </button>
-                    );
-                  })}
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                    <IconWand className="size-3.5 text-violet-300" />
+                    <span>Beat FX</span>
+                  </span>
+                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+                    {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
+                      const active = (post.editRecipe?.preset ?? editPreset) === p;
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          disabled={isProcessing || isRerendering}
+                          onClick={() => void handleRerender(p)}
+                          title={PRESET_LABELS[p].hint}
+                          className={cn(
+                            "cursor-pointer px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {PRESET_LABELS[p].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                    <IconPalette className="size-3.5 text-violet-300" />
+                    <span>Look</span>
+                  </span>
+                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+                    {COLOR_GRADE_LIST.map((g) => {
+                      const active = (post.editRecipe?.colorGrade ?? colorGrade) === g;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          disabled={isProcessing || isRerendering}
+                          onClick={() => void handleRerender(undefined, g)}
+                          title={COLOR_GRADE_META[g].hint}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <span
+                            className={cn("size-1.5 rounded-full", COLOR_GRADE_META[g].swatchClass)}
+                          />
+                          <span>{COLOR_GRADE_META[g].shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
             ) : (
@@ -684,6 +925,28 @@ function ReviewInboxCard({
                   <IconRefresh className={cn("size-3", isRerendering && "animate-spin")} />
                   <span>Re-roll Edit</span>
                 </Button>
+              ) : null}
+              {primaryClip && !primarySavedInVault ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isSavingToVault}
+                  onClick={() => void handleSavePrimaryToVault()}
+                  title="Promote this raw take into your reusable B-Roll Vault (exempt from retention cleanup)"
+                >
+                  {isSavingToVault ? (
+                    <IconLoader2 className="size-3 animate-spin" />
+                  ) : (
+                    <IconBookmarkPlus className="size-3 text-violet-300" />
+                  )}
+                  <span>Save to Vault</span>
+                </Button>
+              ) : primaryClip && primarySavedInVault ? (
+                <span className="inline-flex items-center gap-1 border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[0.66rem] font-medium text-emerald-300">
+                  <IconCheck className="size-3" />
+                  <span>In Vault</span>
+                </span>
               ) : null}
             </div>
           </div>
@@ -739,59 +1002,294 @@ function ReviewInboxCard({
             </div>
           ) : null}
 
-          {/* Title */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor={`${idPrefix}-title`}
-                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
-              >
-                Title
-              </label>
-              <span
-                className={cn(
-                  "font-mono text-[0.65rem]",
-                  title.length > 100
-                    ? "text-rose-300"
-                    : title.length > 85
-                      ? "text-amber-300"
-                      : "text-muted-foreground/80",
-                )}
-              >
-                {title.length}/100
-              </span>
+          {/* Optional Per-Platform Copy Tabs (All / YT / IG / TikTok) */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex border border-border/75 bg-background/60 p-0.5 text-[0.68rem]">
+                {(
+                  [
+                    { id: "all", label: "All (Shared)" },
+                    {
+                      id: "youtube_shorts",
+                      label: "YT Shorts",
+                      hasCustom: Boolean(
+                        platformCopy.youtube_shorts?.title || platformCopy.youtube_shorts?.description,
+                      ),
+                    },
+                    {
+                      id: "instagram_reels",
+                      label: "IG Reels",
+                      hasCustom: Boolean(platformCopy.instagram_reels?.caption),
+                    },
+                    {
+                      id: "tiktok",
+                      label: "TikTok",
+                      hasCustom: Boolean(platformCopy.tiktok?.caption),
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = copyTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setCopyTab(tab.id)}
+                      className={cn(
+                        "inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 font-semibold transition-colors",
+                        active
+                          ? "bg-primary/25 text-violet-100"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span>{tab.label}</span>
+                      {"hasCustom" in tab && tab.hasCustom ? (
+                        <span className="size-1.5 rounded-full bg-violet-400" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {copyTab !== "all" ? (
+                <span className="text-[0.64rem] text-muted-foreground">
+                  Tailored override (falls back to Shared if empty)
+                </span>
+              ) : null}
             </div>
-            <input
-              id={`${idPrefix}-title`}
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              placeholder="Video / YouTube Shorts title..."
-              className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
-            />
+
+            {copyTab === "all" ? (
+              <>
+                {/* Title */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-title`}
+                      className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Title
+                    </label>
+                    <span
+                      className={cn(
+                        "font-mono text-[0.65rem]",
+                        title.length > 100
+                          ? "text-rose-300"
+                          : title.length > 85
+                            ? "text-amber-300"
+                            : "text-muted-foreground/80",
+                      )}
+                    >
+                      {title.length}/100
+                    </span>
+                  </div>
+                  <input
+                    id={`${idPrefix}-title`}
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Video / YouTube Shorts title..."
+                    className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+                  />
+                </div>
+
+                {/* Caption */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-caption`}
+                      className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Caption
+                    </label>
+                    <span className="font-mono text-[0.65rem] text-muted-foreground/80">
+                      {caption.length} chars
+                    </span>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-caption`}
+                    rows={3}
+                    value={caption}
+                    onChange={(e) => setCaption(e.target.value)}
+                    placeholder="Direct, human caption..."
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+                  />
+                </div>
+              </>
+            ) : copyTab === "youtube_shorts" ? (
+              <>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                      YouTube Shorts Title (searchable)
+                    </label>
+                    <span className="font-mono text-[0.65rem] text-muted-foreground/80">
+                      {(platformCopy.youtube_shorts?.title ?? "").length}/100
+                    </span>
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={100}
+                    value={platformCopy.youtube_shorts?.title ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        youtube_shorts: {
+                          ...prev.youtube_shorts,
+                          title: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={title || "LIL SBD - Track Name (200 BPM Uptempo)"}
+                    className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    YouTube Shorts Description
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={platformCopy.youtube_shorts?.description ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        youtube_shorts: {
+                          ...prev.youtube_shorts,
+                          description: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </>
+            ) : copyTab === "instagram_reels" ? (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Instagram Reels Caption
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={platformCopy.instagram_reels?.caption ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        instagram_reels: {
+                          ...prev.instagram_reels,
+                          caption: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[0.66rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    IG Hashtags (space-separated)
+                  </label>
+                  <input
+                    type="text"
+                    value={(platformCopy.instagram_reels?.hashtags ?? []).join(" ")}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        instagram_reels: {
+                          ...prev.instagram_reels,
+                          hashtags: e.target.value
+                            .split(/[\s,]+/)
+                            .map((t) => t.trim())
+                            .filter(Boolean)
+                            .map((t) => (t.startsWith("#") ? t : `#${t}`)),
+                        },
+                      }))
+                    }
+                    placeholder={hashtags.join(" ")}
+                    className="h-8 w-full border border-border/75 bg-background/80 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <label className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    TikTok Caption
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={platformCopy.tiktok?.caption ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        tiktok: {
+                          ...prev.tiktok,
+                          caption: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[0.66rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    TikTok Hashtags (space-separated)
+                  </label>
+                  <input
+                    type="text"
+                    value={(platformCopy.tiktok?.hashtags ?? []).join(" ")}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        tiktok: {
+                          ...prev.tiktok,
+                          hashtags: e.target.value
+                            .split(/[\s,]+/)
+                            .map((t) => t.trim())
+                            .filter(Boolean)
+                            .map((t) => (t.startsWith("#") ? t : `#${t}`)),
+                        },
+                      }))
+                    }
+                    placeholder={hashtags.slice(0, 4).join(" ")}
+                    className="h-8 w-full border border-border/75 bg-background/80 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* Caption */}
-          <div className="space-y-1">
-            <div className="flex items-center justify-between">
-              <label
-                htmlFor={`${idPrefix}-caption`}
-                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
-              >
-                Caption
-              </label>
-              <span className="font-mono text-[0.65rem] text-muted-foreground/80">
-                {caption.length} chars
+          {/* Auto First Comment Toggle (YT Shorts & IG Reels) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-background/55 px-2.5 py-2 text-xs">
+            <label
+              htmlFor={`${idPrefix}-first-comment`}
+              className="inline-flex cursor-pointer items-center gap-2 text-foreground"
+            >
+              <Switch
+                id={`${idPrefix}-first-comment`}
+                size="sm"
+                checked={autoFirstComment}
+                onCheckedChange={setAutoFirstComment}
+              />
+              <span className="font-medium">Auto First Comment</span>
+              <span className="hidden text-[0.66rem] text-muted-foreground sm:inline">
+                (YT Shorts &amp; IG Reels — Track ID + link)
               </span>
-            </div>
-            <textarea
-              id={`${idPrefix}-caption`}
-              rows={3}
-              value={caption}
-              onChange={(e) => setCaption(e.target.value)}
-              placeholder="Direct, human caption..."
-              className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
-            />
+            </label>
+            {autoFirstComment ? (
+              <input
+                type="text"
+                value={firstCommentText}
+                onChange={(e) => setFirstCommentText(e.target.value)}
+                placeholder={
+                  track
+                    ? `Auto: Track ID: ${track.title} (${track.bpm ?? 200} BPM) — lilsbd.com/listen/${track.slug}`
+                    : "Auto: Track ID + smart link (optional custom override)"
+                }
+                maxLength={300}
+                className="h-7 min-w-52 flex-1 border border-border/70 bg-card/60 px-2 text-[0.7rem] text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+              />
+            ) : null}
           </div>
 
           {/* Target Platform Toggles */}
@@ -868,14 +1366,50 @@ function ReviewInboxCard({
             </button>
           </div>
 
+          {/* Collapsible Cover Frame Picker */}
+          {showCoverPicker && post.videoUrl && !isProcessing ? (
+            <div className="border border-violet-400/35 bg-background/80 p-3.5">
+              <CoverFramePicker
+                postId={post.id}
+                currentThumbnailUrl={post.thumbnailUrl}
+                currentCoverOffsetSec={post.editRecipe?.coverOffsetSec}
+                initialCoverTitleText={post.editRecipe?.coverTitleText}
+                candidates={post.editRecipe?.coverCandidates ?? []}
+                getVideoCurrentTime={() => videoRef.current?.currentTime ?? null}
+                onRefresh={onRefresh}
+              />
+            </div>
+          ) : null}
+
           {/* Collapsible Quick Tweak Section */}
           {showTweak ? (
             <div className="space-y-3.5 border border-violet-400/35 bg-background/80 p-3.5">
               {primaryClip ? (
-                <div className="space-y-2.5 border-b border-border/55 pb-3.5">
+                <div className="space-y-3 border-b border-border/55 pb-3.5">
                   <p className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
-                    Sync, Trim &amp; Re-Render
+                    Visual Waveform Trim, Sync &amp; Re-Render
                   </p>
+
+                  {track?.audioAnalysis ? (
+                    <WaveformTrimScrubber
+                      analysis={track.audioAnalysis}
+                      startSec={Number(tweakStartSec) || post.editRecipe?.masterStartSec || 0}
+                      durationSec={Number(tweakDurationSec) || 16}
+                      offsetSec={
+                        tweakOffsetSec.trim() !== "" && Number.isFinite(Number(tweakOffsetSec))
+                          ? Number(tweakOffsetSec)
+                          : null
+                      }
+                      onChangeStartSec={(next) => setTweakStartSec(next.toFixed(1))}
+                      onChangeDurationSec={(next) => setTweakDurationSec(String(next))}
+                      onChangeOffsetSec={(next) => setTweakOffsetSec(next.toFixed(2))}
+                      onSnapDrop={(dropStart) => {
+                        setTweakStartSec(dropStart.toFixed(1));
+                        setTweakOffsetSec(dropStart.toFixed(2));
+                      }}
+                    />
+                  ) : null}
+
                   <div className="grid gap-2.5 sm:grid-cols-3">
                     <div>
                       <label
@@ -1179,14 +1713,17 @@ export function CreateReviewTab({
   catalog,
   posts,
   rawClips,
+  brollClips = [],
   connections,
   hashtagPresets,
   recentJobs,
   nextAvailableSlot,
   geminiStatus,
+  initialQuickAction,
   onRefresh,
   onNavigateTab,
 }: CreateReviewTabProps) {
+  const vaultStorageKeys = new Set(brollClips.map((c) => c.storageKey));
   const dropZoneId = useId();
   const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
   const [ingestMode, setIngestMode] = useState<"auto_edit" | "record" | "direct_upload">(() =>
@@ -1214,8 +1751,26 @@ export function CreateReviewTab({
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadCountText, setUploadCountText] = useState("");
+  const [activeReviewIdx, setActiveReviewIdx] = useState(0);
+  const activeCardActionsRef = useRef<ActiveReviewCardActions | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prefsHydratedRef = useRef(false);
+  const quickActionHandledRef = useRef<string | undefined>(undefined);
+
+  // Handle Mobile PWA Quick-Drop shortcuts (?quick=record | ?quick=upload)
+  useEffect(() => {
+    if (!initialQuickAction || quickActionHandledRef.current === initialQuickAction) return;
+    quickActionHandledRef.current = initialQuickAction;
+    if (initialQuickAction === "record") {
+      setIngestMode("record");
+      if (catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)) {
+        setCameraStudioOpen(true);
+      }
+    } else if (initialQuickAction === "upload") {
+      setIngestMode("auto_edit");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, [initialQuickAction, catalog]);
 
   // Hydrate saved drop zone preferences client-side only (avoids SSR hydration mismatches)
   useEffect(() => {
@@ -1299,6 +1854,55 @@ export function CreateReviewTab({
         p.reviewStatus === "processing" ||
         p.reviewStatus === "failed"),
   );
+
+  // Clamp active rapid-triage index whenever review list length changes
+  const clampedReviewIdx =
+    reviewPosts.length > 0 ? Math.min(activeReviewIdx, reviewPosts.length - 1) : 0;
+
+  // Rapid Review Triage keyboard shortcuts (ignored while typing inside inputs/modals)
+  useEffect(() => {
+    if (reviewPosts.length === 0 || cameraStudioOpen || confirmApproveAllOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveReviewIdx((prev) => Math.min(reviewPosts.length - 1, prev + 1));
+      } else if (key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveReviewIdx((prev) => Math.max(0, prev - 1));
+      } else if (e.key === " ") {
+        e.preventDefault();
+        activeCardActionsRef.current?.togglePlay();
+      } else if (key === "a") {
+        e.preventDefault();
+        activeCardActionsRef.current?.approve();
+      } else if (key === "r") {
+        e.preventDefault();
+        activeCardActionsRef.current?.rerollCopy();
+      } else if (key === "e") {
+        e.preventDefault();
+        activeCardActionsRef.current?.rerollEdit();
+      } else if (key === "d") {
+        e.preventDefault();
+        activeCardActionsRef.current?.openDiscard();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [reviewPosts.length, cameraStudioOpen, confirmApproveAllOpen]);
 
   // Live poll every 2.5s ONLY while an auto-edit render job is actively running/queued
   const hasActiveRender =
@@ -2256,6 +2860,15 @@ export function CreateReviewTab({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {reviewPosts.length > 0 ? (
+              <span
+                title="Keyboard shortcuts for the highlighted Review card"
+                className="hidden items-center gap-1.5 border border-border/65 bg-background/60 px-2.5 py-1 text-[0.66rem] text-muted-foreground xl:inline-flex"
+              >
+                <IconKeyboard className="size-3.5 text-violet-300" />
+                <span>Space Play · A Approve · R Copy · E Edit · J/K Nav</span>
+              </span>
+            ) : null}
             {hasActiveRender ? (
               <Badge className="border-violet-400/40 bg-primary/20 text-xs text-violet-200">
                 <IconLoader2 className="mr-1.5 size-3.5 animate-spin" />
@@ -2304,7 +2917,7 @@ export function CreateReviewTab({
           </div>
         ) : (
           <div className="space-y-4">
-            {reviewPosts.map((post) => {
+            {reviewPosts.map((post, idx) => {
               const postClips = rawClips.filter((c) => c.postId === post.id);
               const activeJob = recentJobs.find(
                 (j) =>
@@ -2318,11 +2931,17 @@ export function CreateReviewTab({
                   key={post.id}
                   post={post}
                   postRawClips={postClips}
+                  vaultStorageKeys={vaultStorageKeys}
                   catalog={catalog}
                   connections={connections}
                   hashtagPresets={hashtagPresets}
                   activeJob={activeJob}
                   lastFailedJob={lastFailedJob}
+                  isActiveCard={idx === clampedReviewIdx}
+                  onFocusCard={() => setActiveReviewIdx(idx)}
+                  registerActiveActions={(actions) => {
+                    activeCardActionsRef.current = actions;
+                  }}
                   onRefresh={onRefresh}
                 />
               );

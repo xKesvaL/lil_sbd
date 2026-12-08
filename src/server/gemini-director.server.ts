@@ -2,10 +2,40 @@ import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import type { EditPreset, TrackAudioAnalysis } from "#/db/schema";
+import type { EditPreset, PlatformCopyVariants, TrackAudioAnalysis } from "#/db/schema";
 import { ensureLocalMediaFile, getScratchDir } from "./media-storage.server";
+import {
+  buildTrackDownloadLink,
+  buildTrackSmartLink,
+  computeReleasePhase,
+  extractCollaborators,
+  normalizeCollaboratorHandles,
+} from "./release-campaigns.server";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+
+export const platformCopyVariantsSchema = z
+  .object({
+    youtube_shorts: z
+      .object({
+        title: z.string().max(100).optional(),
+        description: z.string().max(900).optional(),
+      })
+      .optional(),
+    instagram_reels: z
+      .object({
+        caption: z.string().max(600).optional(),
+        hashtags: z.array(z.string().min(1)).max(8).optional(),
+      })
+      .optional(),
+    tiktok: z
+      .object({
+        caption: z.string().max(400).optional(),
+        hashtags: z.array(z.string().min(1)).max(8).optional(),
+      })
+      .optional(),
+  })
+  .optional();
 
 export const geminiDirectionOutputSchema = z.object({
   activeDancingStartSec: z.number().min(0),
@@ -20,6 +50,7 @@ export const geminiDirectionOutputSchema = z.object({
   caption: z.string().min(1).max(600),
   hookOverlayText: z.string().max(90),
   hashtags: z.array(z.string().min(1)).min(1).max(8),
+  platformCopy: platformCopyVariantsSchema,
 });
 
 export type GeminiDirectionOutput = z.infer<typeof geminiDirectionOutputSchema>;
@@ -29,18 +60,61 @@ export const geminiCopyOutputSchema = z.object({
   caption: z.string().min(1).max(600),
   hookOverlayText: z.string().max(90),
   hashtags: z.array(z.string().min(1)).min(1).max(8),
+  platformCopy: platformCopyVariantsSchema,
 });
 
 export type GeminiCopyOutput = z.infer<typeof geminiCopyOutputSchema>;
 
 export interface DirectorTrackContext {
   title: string;
+  slug?: string | null;
   bpm: number;
   albumOrChapter?: string | null;
   releaseDate?: Date | string | null;
+  scheduledFor?: Date | string | null;
   stageName: string;
   defaultBioLink: string;
   streamingUrl?: string | null;
+  smartLinkUrl?: string | null;
+  downloadUrl?: string | null;
+  artists?: string[] | null;
+  collaboratorHandles?: string[] | null;
+  isFreeDownload?: boolean | null;
+}
+
+function resolveDirectorCopyContext(trackContext: DirectorTrackContext) {
+  const isFree = Boolean(trackContext.isFreeDownload);
+  const phase = computeReleasePhase(
+    trackContext.releaseDate,
+    trackContext.scheduledFor,
+    isFree,
+  );
+  const collaborators = extractCollaborators(trackContext.artists, trackContext.stageName);
+  const handles = normalizeCollaboratorHandles(trackContext.collaboratorHandles);
+  const collabMention =
+    handles.length > 0
+      ? ` w/ ${handles.join(" ")}`
+      : collaborators.length > 0
+        ? ` w/ ${collaborators.join(" & ")}`
+        : "";
+  const primaryLink = isFree
+    ? trackContext.downloadUrl ||
+      (trackContext.slug
+        ? buildTrackDownloadLink(trackContext.slug, trackContext.defaultBioLink)
+        : `${trackContext.defaultBioLink.replace(/\/$/, "")}/download`)
+    : trackContext.smartLinkUrl ||
+      (trackContext.slug
+        ? buildTrackSmartLink(trackContext.slug, trackContext.defaultBioLink)
+        : trackContext.streamingUrl || trackContext.defaultBioLink || "https://lilsbd.com");
+
+  return {
+    isFree,
+    phase,
+    collaborators,
+    handles,
+    collabMention,
+    primaryLink,
+  };
 }
 
 export interface DirectClipResult {
@@ -66,6 +140,60 @@ function normalizeHashtags(tags: string[]): string[] {
     .filter(Boolean)
     .map((t) => (t.startsWith("#") ? t.toLowerCase() : `#${t.toLowerCase()}`));
   return Array.from(new Set(cleaned)).slice(0, 6);
+}
+
+/**
+ * Ensures every directed or fallback post has tailored YouTube Shorts, Instagram Reels,
+ * and TikTok copy variants (merging Gemini output with smart defaults when partial).
+ */
+export function buildNormalizedPlatformCopy(params: {
+  baseTitle: string;
+  baseCaption: string;
+  baseHashtags: string[];
+  trackContext: DirectorTrackContext;
+  rawPlatformCopy?: PlatformCopyVariants | null;
+}): PlatformCopyVariants {
+  const ctx = resolveDirectorCopyContext(params.trackContext);
+  const raw = params.rawPlatformCopy ?? {};
+  const normalizedBaseTags = normalizeHashtags(params.baseHashtags);
+
+  const ytTitleRaw =
+    raw.youtube_shorts?.title?.trim() ||
+    `${params.trackContext.stageName} - ${params.trackContext.title}${ctx.collabMention} (${params.trackContext.bpm} BPM Uptempo)`;
+  const ytTitle = ytTitleRaw.length <= 100 ? ytTitleRaw : `${ytTitleRaw.slice(0, 97)}...`;
+
+  const ytDescRaw =
+    raw.youtube_shorts?.description?.trim() ||
+    `${params.baseCaption}\n\nTrack: ${params.trackContext.title} (${params.trackContext.bpm} BPM)\n${ctx.isFree ? "Free Download" : "Listen"}: ${ctx.primaryLink}\n\n${normalizedBaseTags.join(" ")}`;
+
+  const igCaption = raw.instagram_reels?.caption?.trim() || params.baseCaption;
+  const igTags = raw.instagram_reels?.hashtags?.length
+    ? normalizeHashtags(raw.instagram_reels.hashtags)
+    : normalizedBaseTags.slice(0, 5);
+
+  const ttCaption =
+    raw.tiktok?.caption?.trim() ||
+    (ctx.phase.canSayOutNow
+      ? `${params.trackContext.title}${ctx.collabMention} · ${params.trackContext.bpm} BPM — ${ctx.isFree ? "free DL in bio" : "out everywhere"}`
+      : `${params.trackContext.title}${ctx.collabMention} · ${params.trackContext.bpm} BPM (${ctx.phase.badgeSuggestion.toLowerCase()})`);
+  const ttTags = raw.tiktok?.hashtags?.length
+    ? normalizeHashtags(raw.tiktok.hashtags)
+    : normalizedBaseTags.slice(0, 4);
+
+  return {
+    youtube_shorts: {
+      title: ytTitle,
+      description: ytDescRaw.slice(0, 900),
+    },
+    instagram_reels: {
+      caption: igCaption.slice(0, 600),
+      hashtags: igTags,
+    },
+    tiktok: {
+      caption: ttCaption.slice(0, 400),
+      hashtags: ttTags,
+    },
+  };
 }
 
 function runFfmpegProxy(args: string[]): Promise<void> {
@@ -175,78 +303,111 @@ export function buildDeterministicDirectionFallback(params: {
   const rawStart = Math.max(0, Number((masterStartSec - detectedOffsetSec).toFixed(2)));
   const rawEnd = Math.min(clipDurationSec, Number((rawStart + durationSec).toFixed(2)));
 
-  const isUnreleased =
-    trackContext.releaseDate && new Date(trackContext.releaseDate).getTime() > Date.now();
-  const link = trackContext.streamingUrl || trackContext.defaultBioLink || "https://lilsbd.com";
+  const ctx = resolveDirectorCopyContext(trackContext);
+  const isUnreleased = !ctx.phase.canSayOutNow;
+  const link = ctx.primaryLink;
+  const countdownPhrase =
+    ctx.phase.phase === "countdown"
+      ? ctx.phase.daysUntilRelease === 1
+        ? "Drops tomorrow"
+        : `Drops in ${ctx.phase.daysUntilRelease} days`
+      : "Dropping soon";
+  const liveCta = ctx.isFree
+    ? `Free WAV & MP3 download — ${link}`
+    : `Out everywhere — ${link}`;
 
   const copyVariations: GeminiCopyOutput[] = [
     {
-      title: `${trackContext.title} (${trackContext.bpm} BPM) — ${trackContext.stageName}`,
+      title: `${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM) — ${trackContext.stageName}`,
       caption: isUnreleased
-        ? `Testing ${trackContext.title} (${trackContext.bpm} BPM) before release. Zaag pressure with a real melodic backbone.`
-        : `${trackContext.title} (${trackContext.bpm} BPM). Out everywhere — ${link}`,
-      hookOverlayText: `${trackContext.title} · ${trackContext.bpm} BPM`,
+        ? `Testing ${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). ${countdownPhrase}. ${link}`
+        : `${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). ${liveCta}`,
+      hookOverlayText: isUnreleased
+        ? `${trackContext.title} · ${ctx.phase.badgeSuggestion}`
+        : `${trackContext.title} · ${trackContext.bpm} BPM`,
       hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
     },
     {
       title: `${trackContext.title} — Drop Check (${trackContext.bpm} BPM)`,
       caption: isUnreleased
-        ? `Unreleased ${trackContext.bpm} BPM cut: ${trackContext.title}. Still dialing in the final kick balance.`
-        : `Main drop from ${trackContext.title}. Full track on all streaming platforms — ${link}`,
+        ? `Unreleased ${trackContext.bpm} BPM cut: ${trackContext.title}${ctx.collabMention}. ${countdownPhrase}.`
+        : ctx.isFree
+          ? `Main drop from ${trackContext.title}${ctx.collabMention}. Grab the free DJ download — ${link}`
+          : `Main drop from ${trackContext.title}${ctx.collabMention}. Full track everywhere — ${link}`,
       hookOverlayText: `Kick switch — ${trackContext.title}`,
       hashtags: ["#uptempo", "#zaagkicks", "#hardcore", "#lilsbd"],
     },
     {
       title: `${trackContext.stageName} — ${trackContext.title} (${trackContext.bpm} BPM)`,
       caption: isUnreleased
-        ? `Studio preview of ${trackContext.title}. Dropping soon.`
-        : `${trackContext.title} — sharp zaag kicks, zero filler. Listen at ${link}`,
+        ? `Preview of ${trackContext.title}${ctx.collabMention}. ${countdownPhrase}.`
+        : ctx.isFree
+          ? `${trackContext.title}${ctx.collabMention} — free bootleg / DJ tool live now at ${link}`
+          : `${trackContext.title}${ctx.collabMention} — sharp zaag kicks, zero filler. Listen at ${link}`,
       hookOverlayText: `${trackContext.bpm} BPM zaag pressure`,
       hashtags: ["#uptempohardcore", "#harddance", "#rawtempo", "#lilsbd"],
     },
     {
       title: `${trackContext.title} — Second Half Switch (${trackContext.bpm} BPM)`,
       caption: isUnreleased
-        ? `Another section from ${trackContext.title} (${trackContext.bpm} BPM). Built for heavy club systems.`
-        : `Favorite kick switch on ${trackContext.title}. Full track live now — ${link}`,
+        ? `Another section from ${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). ${countdownPhrase}.`
+        : ctx.isFree
+          ? `Favorite kick switch on ${trackContext.title}${ctx.collabMention}. Free download live now — ${link}`
+          : `Favorite kick switch on ${trackContext.title}${ctx.collabMention}. Full track live now — ${link}`,
       hookOverlayText: `${trackContext.title} — switch`,
       hashtags: ["#uptempohardcore", "#zaag", "#hardcoremusic", "#lilsbd"],
     },
     {
       title: `${trackContext.title} · Zaag Cut (${trackContext.bpm} BPM)`,
       caption: isUnreleased
-        ? `WIP check on ${trackContext.title}. Heavy distortion on top, clean melody underneath.`
-        : `Heavy cut from ${trackContext.title} (${trackContext.bpm} BPM). Stream it at ${link}`,
+        ? `Pre-release check on ${trackContext.title}${ctx.collabMention}. ${countdownPhrase}.`
+        : ctx.isFree
+          ? `Heavy cut from ${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). Free WAV/MP3 at ${link}`
+          : `Heavy cut from ${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). Listen at ${link}`,
       hookOverlayText: `Zaag cut · ${trackContext.bpm} BPM`,
       hashtags: ["#zaagkick", "#uptempo", "#hardstyle", "#lilsbd"],
     },
     {
       title: `${trackContext.title} — Peak Drop (${trackContext.stageName})`,
       caption: isUnreleased
-        ? `Late drop section of ${trackContext.title} (${trackContext.bpm} BPM). Final mix almost locked.`
-        : `Peak section from ${trackContext.title}. Out on Spotify, SoundCloud & YouTube — ${link}`,
+        ? `Late drop section of ${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM). ${countdownPhrase}.`
+        : ctx.isFree
+          ? `Peak section from ${trackContext.title}${ctx.collabMention}. Free download for DJs & fans — ${link}`
+          : `Peak section from ${trackContext.title}${ctx.collabMention}. Full release at ${link}`,
       hookOverlayText: `${trackContext.stageName} — ${trackContext.title}`,
       hashtags: ["#uptempohardcore", "#harddance", "#kickroll", "#lilsbd"],
     },
     {
       title: `${trackContext.bpm} BPM — ${trackContext.title}`,
       caption: isUnreleased
-        ? `New uptempo ID: ${trackContext.title}. Let me know which drop hits harder.`
-        : `Still one of my favorite drops to play out: ${trackContext.title}. Full track — ${link}`,
+        ? `Upcoming uptempo cut: ${trackContext.title}${ctx.collabMention}. ${countdownPhrase}.`
+        : ctx.isFree
+          ? `Still one of my favorite tools to play out: ${trackContext.title}${ctx.collabMention}. Free DL — ${link}`
+          : `Still one of my favorite drops to play out: ${trackContext.title}${ctx.collabMention}. Full track — ${link}`,
       hookOverlayText: `${trackContext.bpm} BPM · ${trackContext.title}`,
       hashtags: ["#uptempo", "#hardcore", "#zaagkicks", "#lilsbd"],
     },
     {
       title: `${trackContext.title} — Live Energy Cut`,
       caption: isUnreleased
-        ? `Testing how ${trackContext.title} translates on full volume before release day.`
-        : `${trackContext.title} (${trackContext.bpm} BPM) — loud, sharp, musical. ${link}`,
-      hookOverlayText: `Out now — ${trackContext.title}`,
+        ? `Testing how ${trackContext.title}${ctx.collabMention} translates at full volume. ${countdownPhrase}.`
+        : `${trackContext.title}${ctx.collabMention} (${trackContext.bpm} BPM) — loud, sharp, musical. ${link}`,
+      hookOverlayText: isUnreleased
+        ? `${ctx.phase.badgeSuggestion} — ${trackContext.title}`
+        : ctx.isFree
+          ? `Free DL — ${trackContext.title}`
+          : `Out now — ${trackContext.title}`,
       hashtags: ["#uptempohardcore", "#zaagkick", "#rawtempo", "#lilsbd"],
     },
   ];
 
   const chosenCopy = copyVariations[Math.abs(variationIndex) % copyVariations.length]!;
+  const platformCopy = buildNormalizedPlatformCopy({
+    baseTitle: chosenCopy.title,
+    baseCaption: chosenCopy.caption,
+    baseHashtags: chosenCopy.hashtags,
+    trackContext,
+  });
 
   return {
     activeDancingStartSec: rawStart,
@@ -259,6 +420,7 @@ export function buildDeterministicDirectionFallback(params: {
       ? `DSP framed ${chosenDrop.label} (${chosenDrop.dropImpactSec.toFixed(1)}s) with buildup lead-in.`
       : "DSP trimmed start/end buffer and aligned beat grid.",
     ...chosenCopy,
+    platformCopy,
   };
 }
 
@@ -427,21 +589,24 @@ export async function directClipWithGemini(params: {
       endMasterSec: d.endSec,
     }));
 
-    const isUnreleased =
-      params.trackContext.releaseDate &&
-      new Date(params.trackContext.releaseDate).getTime() > Date.now();
+    const copyCtx = resolveDirectorCopyContext(params.trackContext);
 
     const promptText = [
       `You are the video editor & copywriter for ${params.trackContext.stageName}, an uptempo hardcore / hard dance artist (zaag kicks with a real musical backbone).`,
       `Watch this 2fps low-res proxy of a raw vertical dancing clip and inspect the DSP audio timeline below.`,
       ``,
       `TRACK & SYNC DATA:`,
-      `- Track: "${params.trackContext.title}" (${params.trackContext.bpm} BPM)${isUnreleased ? " [UNRELEASED WIP DEMO]" : " [RELEASED]"}`,
+      `- Track: "${params.trackContext.title}" (${params.trackContext.bpm} BPM) [${copyCtx.phase.label}]`,
+      copyCtx.collaborators.length > 0
+        ? `- Collaborators / Co-Artists: ${copyCtx.collaborators.join(", ")}${copyCtx.handles.length > 0 ? ` (tag handles: ${copyCtx.handles.join(" ")})` : ""}. Credit them naturally in the caption.`
+        : "",
+      `- Release type: ${copyCtx.isFree ? "FREE BOOTLEG / DJ TOOL DOWNLOAD (direct listeners to the free download URL, NOT Spotify)" : "OFFICIAL STREAMING RELEASE (use the /listen smart link)"}`,
+      `- Release phase guardrail: ${copyCtx.phase.aiCopyDirective}`,
       `- Raw clip duration: ${params.clipDurationSec.toFixed(2)}s`,
       `- Acoustic sync mapping: masterTimeSec = rawClipTimeSec + ${params.detectedOffsetSec.toFixed(2)} (confidence ${Math.round(params.syncConfidence * 100)}%)`,
       `- Valid overlap in master track: ${validMasterMin.toFixed(2)}s to ${validMasterMax.toFixed(2)}s`,
       `- Detected drops in track: ${JSON.stringify(dropsInRange)}`,
-      `- Bio / streaming link: ${params.trackContext.streamingUrl || params.trackContext.defaultBioLink}`,
+      `- Primary CTA link: ${copyCtx.primaryLink}`,
       params.takeCount && params.takeCount > 1
         ? `- MULTI-TAKE MASHUP: ${params.takeCount} synced camera angles will be beat-cut together on bars & kick switches. Optionally return preferredTakeOrder (0-based array of take indices) for the cut order.`
         : "",
@@ -457,10 +622,14 @@ export async function directClipWithGemini(params: {
       `2. Choose recommendedMasterStartSec inside [${validMasterMin.toFixed(2)}, ${Math.max(validMasterMin, validMasterMax - 4).toFixed(2)}] and recommendedDurationSec between 10 and 22s (clamped to available overlap) so the edit opens on buildup/energy and hits the main drop cleanly.`,
       `3. Pick recommendedPreset ("subtle" | "punchy" | "hard") matching the clip's energy and lighting.`,
       `4. Write English-only copy in a professional, human, direct, NON-CORNY artist voice.`,
-      `   Pure music showcase ONLY (focus on the track, BPM, kick/sound energy, and streaming/bio link). NEVER mention any production course, free course, lessons, or tutorials.`,
+      `   Pure music showcase ONLY (focus on the track, BPM, kick/sound energy, and the primary CTA link). NEVER mention any production course, free course, lessons, or tutorials.`,
       `   STRICTLY AVOID cringe engagement bait or clichés (no "WAIT TILL THE END", "ARE YOU READY?!", "DROP A 🔥", "THIS SLAPS", or emoji spam).`,
-      `5. Return ONLY valid JSON matching this exact shape:`,
-      `{"activeDancingStartSec":number,"activeDancingEndSec":number,"recommendedMasterStartSec":number,"recommendedDurationSec":number,"recommendedPreset":"subtle"|"punchy"|"hard","sceneSummary":string,"directorNotes":string,"title":string,"caption":string,"hookOverlayText":string,"hashtags":string[]}`,
+      `5. Also return tailored per-platform copy inside "platformCopy" in this same call:`,
+      `   - youtube_shorts: searchable title (<= 100 chars, include track name, BPM, uptempo/zaag keywords) + description with ${copyCtx.primaryLink}.`,
+      `   - instagram_reels: short, direct, human caption + 4–5 focused hashtags.`,
+      `   - tiktok: punchy short native hook + 3–4 concise hashtags.`,
+      `6. Return ONLY valid JSON matching this exact shape:`,
+      `{"activeDancingStartSec":number,"activeDancingEndSec":number,"recommendedMasterStartSec":number,"recommendedDurationSec":number,"recommendedPreset":"subtle"|"punchy"|"hard","sceneSummary":string,"directorNotes":string,"title":string,"caption":string,"hookOverlayText":string,"hashtags":string[],"platformCopy":{"youtube_shorts":{"title":string,"description":string},"instagram_reels":{"caption":string,"hashtags":string[]},"tiktok":{"caption":string,"hashtags":string[]}}}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -512,11 +681,21 @@ export async function directClipWithGemini(params: {
       trackDurationSec: params.trackAnalysis.durationSec,
     });
 
+    const normalizedTags = normalizeHashtags(validated.hashtags);
+    const platformCopy = buildNormalizedPlatformCopy({
+      baseTitle: validated.title,
+      baseCaption: validated.caption,
+      baseHashtags: normalizedTags,
+      trackContext: params.trackContext,
+      rawPlatformCopy: validated.platformCopy,
+    });
+
     return {
       direction: {
         ...validated,
         ...clampedWindow,
-        hashtags: normalizeHashtags(validated.hashtags),
+        hashtags: normalizedTags,
+        platformCopy,
       },
       source: "gemini",
       model,
@@ -565,30 +744,62 @@ export async function rerollCopyWithGemini(params: {
   const { apiKey, model } = resolveGeminiConfig(params.profileGeminiModel);
   const seed = params.variationSeed ?? Math.floor(Math.random() * 1000) + 1;
 
+  const copyCtx = resolveDirectorCopyContext(params.trackContext);
+
   const fallbackCopy = (): GeminiCopyOutput => {
-    const link =
-      params.trackContext.streamingUrl || params.trackContext.defaultBioLink || "https://lilsbd.com";
+    const link = copyCtx.primaryLink;
+    const isUnreleased = !copyCtx.phase.canSayOutNow;
+    const countdownPhrase =
+      copyCtx.phase.phase === "countdown"
+        ? copyCtx.phase.daysUntilRelease === 1
+          ? "Drops tomorrow"
+          : `Drops in ${copyCtx.phase.daysUntilRelease} days`
+        : "Dropping soon";
+
     const variations: GeminiCopyOutput[] = [
       {
-        title: `${params.trackContext.title} — ${params.trackContext.bpm} BPM`,
-        caption: `Full drop energy from ${params.trackContext.title}. Built around crisp zaag pressure and a real melodic backbone. Stream: ${link}`,
-        hookOverlayText: `${params.trackContext.title} · ${params.trackContext.bpm} BPM`,
+        title: `${params.trackContext.title}${copyCtx.collabMention} — ${params.trackContext.bpm} BPM`,
+        caption: isUnreleased
+          ? `Full drop energy from ${params.trackContext.title}${copyCtx.collabMention}. ${countdownPhrase} — ${link}`
+          : copyCtx.isFree
+            ? `Full drop energy from ${params.trackContext.title}${copyCtx.collabMention}. Free WAV/MP3 download: ${link}`
+            : `Full drop energy from ${params.trackContext.title}${copyCtx.collabMention}. Built around crisp zaag pressure and a real melodic backbone. Listen: ${link}`,
+        hookOverlayText: isUnreleased
+          ? `${params.trackContext.title} · ${copyCtx.phase.badgeSuggestion}`
+          : `${params.trackContext.title} · ${params.trackContext.bpm} BPM`,
         hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
       },
       {
         title: `${params.trackContext.stageName} — ${params.trackContext.title} Drop`,
-        caption: `Testing ${params.trackContext.title} at ${params.trackContext.bpm} BPM. No filler, straight to impact. ${link}`,
-        hookOverlayText: `Wait for the kick switch`,
+        caption: isUnreleased
+          ? `Testing ${params.trackContext.title}${copyCtx.collabMention} at ${params.trackContext.bpm} BPM. ${countdownPhrase}. ${link}`
+          : copyCtx.isFree
+            ? `Testing ${params.trackContext.title}${copyCtx.collabMention} at ${params.trackContext.bpm} BPM. Free DJ download: ${link}`
+            : `Testing ${params.trackContext.title}${copyCtx.collabMention} at ${params.trackContext.bpm} BPM. No filler, straight to impact. ${link}`,
+        hookOverlayText: `Kick switch · ${params.trackContext.title}`,
         hashtags: ["#uptempo", "#zaagkicks", "#hardcore", "#lilsbd"],
       },
       {
         title: `${params.trackContext.title} (${params.trackContext.bpm} BPM Cut)`,
-        caption: `${params.trackContext.title} out now on all platforms — link: ${link}`,
+        caption: isUnreleased
+          ? `${params.trackContext.title}${copyCtx.collabMention} (${params.trackContext.bpm} BPM) — ${countdownPhrase}. ${link}`
+          : copyCtx.isFree
+            ? `${params.trackContext.title}${copyCtx.collabMention} free bootleg download live now — ${link}`
+            : `${params.trackContext.title}${copyCtx.collabMention} out now on all platforms — ${link}`,
         hookOverlayText: `${params.trackContext.bpm} BPM uptempo`,
         hashtags: ["#uptempohardcore", "#harddance", "#lilsbd", "#newmusic"],
       },
     ];
-    return variations[seed % variations.length]!;
+    const base = variations[seed % variations.length]!;
+    return {
+      ...base,
+      platformCopy: buildNormalizedPlatformCopy({
+        baseTitle: base.title,
+        baseCaption: base.caption,
+        baseHashtags: base.hashtags,
+        trackContext: params.trackContext,
+      }),
+    };
   };
 
   if (!apiKey) {
@@ -598,12 +809,18 @@ export async function rerollCopyWithGemini(params: {
   try {
     const prompt = [
       `Write a fresh short-form video copy pack (YouTube Shorts, Instagram Reels, TikTok) for artist ${params.trackContext.stageName}.`,
-      `Track: "${params.trackContext.title}" (${params.trackContext.bpm} BPM).`,
+      `Track: "${params.trackContext.title}" (${params.trackContext.bpm} BPM) [${copyCtx.phase.label}].`,
+      copyCtx.collaborators.length > 0
+        ? `Collaborators: ${copyCtx.collaborators.join(", ")}${copyCtx.handles.length > 0 ? ` (tag: ${copyCtx.handles.join(" ")})` : ""}. Credit them naturally.`
+        : "",
+      `Release type: ${copyCtx.isFree ? "FREE BOOTLEG / DJ DOWNLOAD (direct to free download URL, never Spotify)" : "OFFICIAL STREAMING RELEASE (use the /listen smart link)"}.`,
+      `Release phase guardrail: ${copyCtx.phase.aiCopyDirective}`,
       params.sceneSummary ? `Visual scene: ${params.sceneSummary}.` : "",
-      `Bio/track link: ${params.trackContext.streamingUrl || params.trackContext.defaultBioLink}.`,
+      `Primary CTA link: ${copyCtx.primaryLink}.`,
       params.previousCaption ? `Avoid repeating this previous caption: "${params.previousCaption.slice(0, 180)}"` : "",
       `Tone: English-only, direct, human, professional, zero corny hype clichés or emoji spam. Pure music showcase ONLY — never mention any production course, lessons, or tutorials.`,
-      `Return ONLY valid JSON: {"title":string,"caption":string,"hookOverlayText":string,"hashtags":string[]}`,
+      `Include tailored platformCopy variants: youtube_shorts (searchable title <=100 chars + description with link), instagram_reels (short human caption + 4-5 tags), tiktok (punchy hook + 3-4 tags).`,
+      `Return ONLY valid JSON: {"title":string,"caption":string,"hookOverlayText":string,"hashtags":string[],"platformCopy":{"youtube_shorts":{"title":string,"description":string},"instagram_reels":{"caption":string,"hashtags":string[]},"tiktok":{"caption":string,"hashtags":string[]}}}`,
     ]
       .filter(Boolean)
       .join("\n");
@@ -625,10 +842,18 @@ export async function rerollCopyWithGemini(params: {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const parsed = geminiCopyOutputSchema.parse(parseJsonFromGeminiResponse(json));
+    const normalizedTags = normalizeHashtags(parsed.hashtags);
     return {
       copy: {
         ...parsed,
-        hashtags: normalizeHashtags(parsed.hashtags),
+        hashtags: normalizedTags,
+        platformCopy: buildNormalizedPlatformCopy({
+          baseTitle: parsed.title,
+          baseCaption: parsed.caption,
+          baseHashtags: normalizedTags,
+          trackContext: params.trackContext,
+          rawPlatformCopy: parsed.platformCopy,
+        }),
       },
       source: "gemini",
       model,

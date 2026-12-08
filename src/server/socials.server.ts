@@ -1,10 +1,14 @@
+import { existsSync, unlinkSync } from "node:fs";
 import { and, asc, desc, eq, isNull, or } from "drizzle-orm";
 import { db, ensureSchemaInitialized, getDatabaseMode } from "#/db";
 import {
   artistCatalogItems,
   artistProfiles,
+  type BrollEnergyLevel,
+  type BrollVibeTag,
   type CampaignType,
   type CatalogItemType,
+  type ColorGradePreset,
   type ContentPillar,
   type EditPreset,
   hashtagPresets,
@@ -12,12 +16,14 @@ import {
   type IdeaDifficulty,
   ideaTemplates,
   type PerformanceRating,
+  type PlatformCopyVariants,
   type PlatformDeliveries,
   type PostStatus,
   type PublishablePlatform,
   releaseCampaigns,
   type SocialConnectionMetadata,
   type SocialPlatform,
+  socialBrollClips,
   socialConnections,
   socialPosts,
   socialRawClips,
@@ -25,14 +31,26 @@ import {
   type TrackSectionKind,
 } from "#/db/schema";
 import { auth, getConfiguredAuthInfo } from "#/lib/auth";
-import { CAMPAIGN_ROLLOUT_BLUEPRINTS } from "#/lib/social-blueprints";
 import { songs } from "#/lib/songs";
 import {
   computeRebalancedQueue,
   enqueueDueAutopilotPosts,
   findNextAvailableSlot,
 } from "./autopilot-scheduler.server";
-import { isValidDiscordWebhookUrl, sendTestDiscordAlert } from "./discord-alerts.server";
+import {
+  buildTrackDropCandidates,
+  extractVaultThumbnail,
+  findEvergreenRecycleCandidates,
+  findOpenCadenceSlots,
+  planVaultFillBatch,
+  sanitizeBrollTags,
+  sanitizeEnergyLevel,
+} from "./broll-vault.server";
+import {
+  isValidDiscordWebhookUrl,
+  sendTestDiscordAlert,
+  sendWeeklyDigestForUser,
+} from "./discord-alerts.server";
 import { rerollCopyWithGemini, resolveGeminiConfig } from "./gemini-director.server";
 import {
   enqueueJob,
@@ -46,14 +64,40 @@ import {
   getSystemReadinessDiagnostics,
   runMediaLifecycleCleanup,
 } from "./media-cleanup.server";
-import { getLocalStorageStats } from "./media-storage.server";
+import {
+  buildStudioSetupReminders,
+  type ReadinessProbeId,
+  runLiveReadinessProbes,
+} from "./readiness-probes.server";
+import {
+  deleteMediaObject,
+  ensureLocalMediaFile,
+  getLocalStorageStats,
+  mediaObjectExists,
+} from "./media-storage.server";
 import {
   evaluateTokenHealth,
   isPublishablePlatform,
+  publishImageToInstagramStory,
   publishSocialPostToPlatforms,
   testSocialConnection,
 } from "./social-publisher.server";
-import { planContentPackWindows } from "./video-editor.server";
+import { type PromoStoryTheme, renderPromoStoryCard } from "./promo-story.server";
+import {
+  buildReleaseRolloutPlan,
+  buildTrackDownloadLink,
+  buildTrackSmartLink,
+  computeReleasePhase,
+  isFreeDownloadBootleg,
+  normalizeCollaboratorHandles,
+  resolvePrimaryTrackLink,
+} from "./release-campaigns.server";
+import {
+  extractCoverCandidatesFromLocalMp4,
+  planContentPackWindows,
+  renderCustomCoverFrame,
+} from "./video-editor.server";
+import { probeMediaFile } from "./audio-analysis.server";
 
 export async function requireSessionImpl() {
   await ensureSchemaInitialized();
@@ -141,6 +185,7 @@ export async function getStudioDashboardImpl() {
     rawConnections,
     recentJobs,
     rawClips,
+    brollClips,
   ] = await Promise.all([
     db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
     db
@@ -179,6 +224,11 @@ export async function getStudioDashboardImpl() {
       .from(socialRawClips)
       .where(eq(socialRawClips.userId, userId))
       .orderBy(asc(socialRawClips.orderIndex)),
+    db
+      .select()
+      .from(socialBrollClips)
+      .where(eq(socialBrollClips.userId, userId))
+      .orderBy(desc(socialBrollClips.createdAt)),
   ]);
 
   const connections = rawConnections.map((c) => {
@@ -202,6 +252,20 @@ export async function getStudioDashboardImpl() {
     existingPosts: posts,
   });
 
+  const openSlotsNext14Days = findOpenCadenceSlots({
+    profile: profileRows[0],
+    existingPosts: posts,
+    horizonDays: 14,
+    maxSlots: 12,
+  }).map((d) => d.toISOString());
+
+  const recycleCandidates = findEvergreenRecycleCandidates({
+    posts,
+    catalog,
+    rawClips,
+    minAgeDays: 30,
+  });
+
   const oauthEnvConfigured = {
     instagram_reels: Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET),
     tiktok: Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET),
@@ -212,6 +276,19 @@ export async function getStudioDashboardImpl() {
   };
 
   const geminiCfg = resolveGeminiConfig(profileRows[0]?.geminiModel);
+  const discordWebhookConfigured = isValidDiscordWebhookUrl(
+    profileRows[0]?.discordWebhookUrl ?? "",
+  );
+  const setupReminders = buildStudioSetupReminders({
+    catalog,
+    posts,
+    brollCount: brollClips.length,
+    connectionsCount: connections.length,
+    expiringConnectionCount: connections.filter(
+      (c) => c.tokenHealth === "expired" || c.tokenHealth === "expiring_soon",
+    ).length,
+    discordConfigured: discordWebhookConfigured,
+  });
 
   return {
     user: session.user,
@@ -227,6 +304,9 @@ export async function getStudioDashboardImpl() {
     storageStats: getLocalStorageStats(),
     recentJobs,
     rawClips,
+    brollClips,
+    openSlotsNext14Days,
+    recycleCandidates,
     nextAvailableSlot: nextAvailableSlot.toISOString(),
     geminiStatus: {
       configured: Boolean(geminiCfg.apiKey),
@@ -235,8 +315,9 @@ export async function getStudioDashboardImpl() {
     diagnostics: getSystemReadinessDiagnostics(
       Boolean(geminiCfg.apiKey),
       geminiCfg.model,
-      isValidDiscordWebhookUrl(profileRows[0]?.discordWebhookUrl ?? ""),
+      discordWebhookConfigured,
     ),
+    setupReminders,
   };
 }
 
@@ -254,7 +335,9 @@ export async function updateArtistProfileImpl(data: {
   avoidConsecutiveTrack?: boolean;
   fullAutopilot?: boolean;
   defaultEditPreset?: "subtle" | "punchy" | "hard";
+  defaultColorGrade?: ColorGradePreset;
   burnHookOverlay?: boolean;
+  autoFirstComment?: boolean;
   audioHeadroomDb?: number;
   rawRetentionDays?: number;
   renderedRetentionDays?: number;
@@ -293,7 +376,11 @@ export async function updateArtistProfileImpl(data: {
       ...(data.defaultEditPreset !== undefined
         ? { defaultEditPreset: data.defaultEditPreset }
         : {}),
+      ...(data.defaultColorGrade !== undefined
+        ? { defaultColorGrade: data.defaultColorGrade }
+        : {}),
       ...(data.burnHookOverlay !== undefined ? { burnHookOverlay: data.burnHookOverlay } : {}),
+      ...(data.autoFirstComment !== undefined ? { autoFirstComment: data.autoFirstComment } : {}),
       ...(data.audioHeadroomDb !== undefined ? { audioHeadroomDb: data.audioHeadroomDb } : {}),
       ...(data.rawRetentionDays !== undefined ? { rawRetentionDays: data.rawRetentionDays } : {}),
       ...(data.renderedRetentionDays !== undefined
@@ -328,6 +415,15 @@ export async function testDiscordWebhookImpl(data: { webhookUrl?: string }) {
   }
 
   return sendTestDiscordAlert(targetUrl, profile?.stageName || "LIL SBD");
+}
+
+export async function sendWeeklyDigestNowImpl(data: { webhookUrl?: string }) {
+  const session = await requireSessionImpl();
+  return sendWeeklyDigestForUser(
+    session.user.id,
+    new Date(),
+    data.webhookUrl?.trim() || undefined,
+  );
 }
 
 export async function createAutopilotDraftImpl(data: {
@@ -387,7 +483,7 @@ export async function createAutopilotDraftImpl(data: {
   const defaultCaption =
     data.caption?.trim() ||
     (track
-      ? `${track.title} (${track.bpm ?? 200} BPM). Out everywhere — ${profile?.defaultBioLink || "https://lilsbd.com"}`
+      ? `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`
       : `New uptempo drop — ${profile?.defaultBioLink || "https://lilsbd.com"}`);
 
   const defaultHashtags =
@@ -485,6 +581,9 @@ export async function updateReviewPostImpl(data: {
   caption?: string;
   onScreenHook?: string;
   hashtags?: string[];
+  platformCopy?: PlatformCopyVariants;
+  autoFirstComment?: boolean;
+  firstCommentText?: string;
   platforms?: PublishablePlatform[];
   catalogItemId?: string | null;
   scheduledFor?: string | null;
@@ -505,6 +604,9 @@ export async function updateReviewPostImpl(data: {
     updates.onScreenHookFr = data.onScreenHook;
   }
   if (data.hashtags !== undefined) updates.hashtags = data.hashtags;
+  if (data.platformCopy !== undefined) updates.platformCopy = data.platformCopy;
+  if (data.autoFirstComment !== undefined) updates.autoFirstComment = data.autoFirstComment;
+  if (data.firstCommentText !== undefined) updates.firstCommentText = data.firstCommentText;
   if (data.platforms !== undefined && data.platforms.length > 0) updates.platforms = data.platforms;
   if (data.catalogItemId !== undefined) updates.catalogItemId = data.catalogItemId;
   if (data.scheduledFor !== undefined) {
@@ -667,7 +769,7 @@ export async function createAutoEditPostImpl(data: {
   const isMultiTake = clipsToAttach.length > 1;
   const preset: EditPreset = data.preset ?? profile?.defaultEditPreset ?? "punchy";
   const postId = `post-${userId}-${Date.now()}`;
-  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). Full track everywhere — ${profile?.defaultBioLink || "https://lilsbd.com"}`;
+  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
 
   await db.insert(socialPosts).values({
     id: postId,
@@ -839,7 +941,7 @@ export async function createContentPackImpl(data: {
 
   const accumulatedPosts = [...existingPosts];
   const createdPostIds: string[] = [];
-  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). Full track everywhere — ${profile?.defaultBioLink || "https://lilsbd.com"}`;
+  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
   const baseStamp = Date.now();
 
   for (let i = 0; i < packCount; i++) {
@@ -1029,6 +1131,7 @@ export async function approveAllReviewPostsImpl() {
 export async function rerenderPostImpl(data: {
   postId: string;
   preset?: EditPreset;
+  colorGrade?: ColorGradePreset;
   overrideOffsetSec?: number;
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
@@ -1065,6 +1168,7 @@ export async function rerenderPostImpl(data: {
     skipAiDirector: true,
   };
   if (data.preset !== undefined) payload.preset = data.preset;
+  if (data.colorGrade !== undefined) payload.colorGrade = data.colorGrade;
   if (data.overrideOffsetSec !== undefined) payload.overrideOffsetSec = data.overrideOffsetSec;
   if (data.overrideMasterStartSec !== undefined)
     payload.overrideMasterStartSec = data.overrideMasterStartSec;
@@ -1122,12 +1226,23 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
   const result = await rerollCopyWithGemini({
     trackContext: {
       title: track?.title || post.title,
+      slug: track?.slug ?? null,
       bpm: Math.round(track?.audioAnalysis?.bpm || track?.bpm || 200),
       albumOrChapter: track?.albumOrChapter,
       releaseDate: track?.releaseDate,
+      scheduledFor: post.scheduledFor,
       stageName: profile?.stageName || "LIL SBD",
       defaultBioLink: profile?.defaultBioLink || "https://lilsbd.com",
       streamingUrl: track?.streamingLinks?.spotify || track?.streamingLinks?.soundcloud || null,
+      smartLinkUrl: track?.slug
+        ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
+        : null,
+      downloadUrl: track?.slug
+        ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink)
+        : null,
+      artists: track?.artists ?? [],
+      collaboratorHandles: track?.collaboratorHandles ?? [],
+      isFreeDownload: track ? isFreeDownloadBootleg(track) : false,
     },
     sceneSummary: post.editRecipe?.aiDirector?.sceneSummary,
     previousCaption: post.captionEn,
@@ -1135,7 +1250,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
     variationSeed: Math.floor(Date.now() / 1000) % 997,
   });
 
-  await db
+    await db
     .update(socialPosts)
     .set({
       title: result.copy.title,
@@ -1144,6 +1259,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
       onScreenHookEn: result.copy.hookOverlayText,
       onScreenHookFr: result.copy.hookOverlayText,
       hashtags: result.copy.hashtags,
+      ...(result.copy.platformCopy ? { platformCopy: result.copy.platformCopy } : {}),
       updatedAt: new Date(),
     })
     .where(eq(socialPosts.id, post.id));
@@ -1201,6 +1317,19 @@ export async function runMediaCleanupNowImpl() {
   const session = await requireSessionImpl();
   const summary = await runMediaLifecycleCleanup({ userId: session.user.id });
   return { ok: true, summary };
+}
+
+export async function runReadinessProbesImpl(data?: { probeIds?: ReadinessProbeId[] }) {
+  const session = await requireSessionImpl();
+  const results = await runLiveReadinessProbes({
+    userId: session.user.id,
+    probeIds: data?.probeIds,
+  });
+  return {
+    ok: results.every((r) => r.status !== "failed"),
+    results,
+    checkedAt: new Date().toISOString(),
+  };
 }
 
 export async function upsertSocialConnectionImpl(data: {
@@ -1419,10 +1548,19 @@ export async function syncLilSbdCatalogImpl() {
 
   for (const song of songs) {
     const existing = await db
-      .select({ id: artistCatalogItems.id })
+      .select()
       .from(artistCatalogItems)
       .where(and(eq(artistCatalogItems.userId, userId), eq(artistCatalogItems.slug, song.slug)))
       .limit(1);
+
+    const hasSpotify = "spotify" in song.links && Boolean(song.links.spotify);
+    const songStreamingLinks = {
+      spotify: "spotify" in song.links ? song.links.spotify : undefined,
+      soundcloud: song.links.soundcloud,
+      youtubeMusic: "youtubeMusic" in song.links ? song.links.youtubeMusic : undefined,
+      appleMusic: "appleMusic" in song.links ? song.links.appleMusic : undefined,
+      youtube: song.links.youtube,
+    };
 
     if (existing.length === 0) {
       await db.insert(artistCatalogItems).values({
@@ -1440,15 +1578,33 @@ export async function syncLilSbdCatalogImpl() {
         keySignature: "F Minor",
         genreTag: "Uptempo Hardcore",
         description: `${song.title} by ${song.artists.join(" & ")}${song.album ? ` (${song.album})` : ""}`,
-        streamingLinks: {
-          spotify: "spotify" in song.links ? song.links.spotify : undefined,
-          soundcloud: song.links.soundcloud,
-          youtubeMusic: "youtubeMusic" in song.links ? song.links.youtubeMusic : undefined,
-          appleMusic: "appleMusic" in song.links ? song.links.appleMusic : undefined,
-        },
+        artists: song.artists,
+        collaboratorHandles: [],
+        isFreeDownload: !hasSpotify && song.downloadable !== false,
+        streamingLinks: songStreamingLinks,
         hookTimestamps: [],
       });
       syncedCount++;
+    } else {
+      // Backfill newly added Phase 3 metadata (artists, YouTube link, free-bootleg flag)
+      // without overwriting any user-edited handles, preSaveUrl, BPM, or audioAnalysis.
+      const row = existing[0]!;
+      const needsArtists = !row.artists || row.artists.length === 0;
+      const mergedLinks = {
+        ...songStreamingLinks,
+        ...(row.streamingLinks ?? {}),
+        youtube: row.streamingLinks?.youtube || songStreamingLinks.youtube,
+      };
+      const inferredFree = !hasSpotify && song.downloadable !== false;
+      await db
+        .update(artistCatalogItems)
+        .set({
+          ...(needsArtists ? { artists: song.artists } : {}),
+          ...(inferredFree && !row.isFreeDownload ? { isFreeDownload: true } : {}),
+          streamingLinks: mergedLinks,
+          updatedAt: new Date(),
+        })
+        .where(eq(artistCatalogItems.id, row.id));
     }
   }
 
@@ -1468,11 +1624,16 @@ export async function upsertCatalogItemImpl(data: {
   keySignature: string;
   genreTag: string;
   description?: string;
+  artists?: string[];
+  collaboratorHandles?: string[];
+  isFreeDownload?: boolean;
   streamingLinks: {
     spotify?: string;
     soundcloud?: string;
     youtubeMusic?: string;
     appleMusic?: string;
+    youtube?: string;
+    preSaveUrl?: string;
     courseUrl?: string;
     customUrl?: string;
   };
@@ -1483,6 +1644,12 @@ export async function upsertCatalogItemImpl(data: {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/(^-|-$)/g, "");
+
+  const cleanArtists = data.artists?.map((a) => a.trim()).filter(Boolean);
+  const cleanHandles =
+    data.collaboratorHandles !== undefined
+      ? normalizeCollaboratorHandles(data.collaboratorHandles)
+      : undefined;
 
   if (data.id) {
     await db
@@ -1502,6 +1669,9 @@ export async function upsertCatalogItemImpl(data: {
         keySignature: data.keySignature,
         genreTag: data.genreTag,
         description: data.description ?? null,
+        ...(cleanArtists !== undefined ? { artists: cleanArtists } : {}),
+        ...(cleanHandles !== undefined ? { collaboratorHandles: cleanHandles } : {}),
+        ...(data.isFreeDownload !== undefined ? { isFreeDownload: data.isFreeDownload } : {}),
         streamingLinks: data.streamingLinks,
         updatedAt: new Date(),
       })
@@ -1525,6 +1695,9 @@ export async function upsertCatalogItemImpl(data: {
     keySignature: data.keySignature,
     genreTag: data.genreTag,
     description: data.description ?? null,
+    artists: cleanArtists && cleanArtists.length > 0 ? cleanArtists : ["LIL SBD"],
+    collaboratorHandles: cleanHandles ?? [],
+    isFreeDownload: Boolean(data.isFreeDownload),
     streamingLinks: data.streamingLinks,
     hookTimestamps: [
       { label: "1st Drop", startSec: 40, endSec: 56 },
@@ -2188,93 +2361,86 @@ export async function generateReleaseCampaignImpl(data: {
   ]);
 
   const profile = profileRows[0];
-  const catalogItem = catalogRows[0];
-  const blueprint = CAMPAIGN_ROLLOUT_BLUEPRINTS[data.campaignType];
+  const catalogItem = catalogRows[0] ?? null;
 
   const anchorDate = new Date(data.releaseDate);
-  const dayMs = 86_400_000;
-  const minOffset = Math.min(...blueprint.steps.map((s) => s.dayOffset), 0);
-  const maxOffset = Math.max(...blueprint.steps.map((s) => s.dayOffset), 7);
+  if (Number.isNaN(anchorDate.getTime())) {
+    throw new Error("Invalid release date.");
+  }
+
+  // Keep catalog track releaseDate in sync if user sets a campaign release date
+  if (catalogItem) {
+    await db
+      .update(artistCatalogItems)
+      .set({ releaseDate: anchorDate, updatedAt: new Date() })
+      .where(eq(artistCatalogItems.id, catalogItem.id));
+  }
+
+  const rollout = buildReleaseRolloutPlan({
+    track: catalogItem,
+    title: data.title.trim(),
+    campaignType: data.campaignType === "course_promo" ? "single_release" : data.campaignType,
+    releaseDate: anchorDate,
+    stageName: profile?.stageName ?? "LIL SBD",
+    defaultBioLink: profile?.defaultBioLink ?? "https://lilsbd.com",
+    cadenceTime: profile?.cadenceTime ?? "18:00",
+  });
 
   const campaignId = `camp-${userId}-${Date.now()}`;
+  const dayMs = 86_400_000;
+  const [hStr, mStr] = (profile?.cadenceTime ?? "18:00").split(":");
+  const cadenceH = Number.isFinite(Number(hStr)) ? Number(hStr) : 18;
+  const cadenceM = Number.isFinite(Number(mStr)) ? Number(mStr) : 0;
 
   await db.insert(releaseCampaigns).values({
     id: campaignId,
     userId,
     catalogItemId: catalogItem?.id ?? null,
-    title: data.title,
-    campaignType: data.campaignType,
+    title: data.title.trim(),
+    campaignType: data.campaignType === "course_promo" ? "single_release" : data.campaignType,
     status: "active",
-    startDate: new Date(anchorDate.getTime() + minOffset * dayMs),
+    startDate: rollout.startDate,
     releaseDate: anchorDate,
-    endDate: new Date(anchorDate.getTime() + maxOffset * dayMs),
-    notes: data.notes ?? blueprint.description,
+    endDate: rollout.endDate,
+    notes: data.notes?.trim() || `${rollout.steps.length}-post music rollout`,
+    checklist: rollout.checklist,
+    storyAssets: [],
   });
 
-  const vars = {
-    trackTitle: catalogItem?.title ?? data.title,
-    bpm: catalogItem?.bpm ?? 200,
-    stageName: profile?.stageName ?? "LIL SBD",
-    genre: catalogItem?.genreTag ?? profile?.genre ?? "Uptempo Hardcore",
-  };
+  const trackTitle = catalogItem?.title ?? data.title.trim();
 
-  for (let i = 0; i < blueprint.steps.length; i++) {
-    const step = blueprint.steps[i]!;
+  for (let i = 0; i < rollout.steps.length; i++) {
+    const step = rollout.steps[i]!;
     const scheduledFor = new Date(anchorDate.getTime() + step.dayOffset * dayMs);
-    const stepTitle = interpolateTemplateText(
-      `${vars.trackTitle} — ${step.titleSuffix}`,
-      vars,
-    );
-    const rawCap = interpolateTemplateText(step.captionEn, vars);
-    const rawCta = interpolateTemplateText(step.ctaEn, vars);
-    const combinedCaption =
-      rawCta && !rawCap.includes(rawCta) ? `${rawCap}\n\n${rawCta}`.trim() : rawCap;
-
-    const filteredPlatforms = step.platforms.filter(isPublishablePlatform);
+    scheduledFor.setUTCHours(cadenceH, cadenceM, 0, 0);
 
     await db.insert(socialPosts).values({
       id: `post-${campaignId}-${i + 1}`,
       userId,
       campaignId,
       catalogItemId: catalogItem?.id ?? null,
-      title: stepTitle,
+      title: `${trackTitle} — ${step.titleSuffix}`,
       status: i === 0 ? "filming" : "idea",
-      platforms:
-        filteredPlatforms.length > 0
-          ? filteredPlatforms
-          : ["instagram_reels", "tiktok", "youtube_shorts"],
+      reviewStatus: "needs_review",
+      platforms: step.platforms,
       pillar: step.pillar,
       scheduledFor,
       sortOrder: i + 1,
-      onScreenHookEn: interpolateTemplateText(step.onScreenHookEn, vars),
-      onScreenHookFr: interpolateTemplateText(step.onScreenHookFr, vars),
-      hookVariantsEn: {
-        showcase: interpolateTemplateText(step.onScreenHookEn, vars),
-        curiosity: `Wait for the switch on ${vars.trackTitle} (${vars.bpm} BPM)...`,
-        tutorial: `Inside the session of ${vars.trackTitle}:`,
-      },
-      hookVariantsFr: {
-        showcase: interpolateTemplateText(step.onScreenHookFr, vars),
-        curiosity: `Attends le switch sur ${vars.trackTitle} (${vars.bpm} BPM)...`,
-        tutorial: `Dans la session de ${vars.trackTitle} :`,
-      },
-      shotList: step.shotList.map((s, idx) => ({
+      onScreenHookEn: step.onScreenHook,
+      onScreenHookFr: step.onScreenHook,
+      hookVariantsEn: { showcase: step.onScreenHook },
+      hookVariantsFr: { showcase: step.onScreenHook },
+      shotList: step.shotList.map((text, idx) => ({
         id: `s-${idx + 1}`,
-        text: interpolateTemplateText(s, vars),
+        text,
         completed: false,
       })),
       audioTimestamp: step.audioTimestamp,
-      captionEn: combinedCaption,
-      captionFr: combinedCaption,
+      captionEn: step.caption,
+      captionFr: step.caption,
       ctaEn: "",
       ctaFr: "",
-      hashtags: [
-        "#uptempohardcore",
-        "#zaagkick",
-        "#harddance",
-        "#lilsbd",
-        "#newmusic",
-      ],
+      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
       preFlightChecklist: {
         highResExport: false,
         coverFrameSelected: false,
@@ -2284,7 +2450,7 @@ export async function generateReleaseCampaignImpl(data: {
     });
   }
 
-  return { campaignId, generatedPostsCount: blueprint.steps.length };
+  return { campaignId, generatedPostsCount: rollout.steps.length };
 }
 
 export async function deleteCampaignImpl(data: { id: string; deletePosts: boolean }) {
@@ -2336,4 +2502,1077 @@ export async function deleteHashtagPresetImpl(data: { id: string }) {
       ),
     );
   return { ok: true };
+}
+
+// ============================================================================
+// 8. B-Roll Vault, On-Demand "Fill Next 2 Weeks" & Evergreen Recycle Engine
+// ============================================================================
+
+export async function updateBrollClipImpl(data: {
+  id: string;
+  label?: string;
+  tags?: BrollVibeTag[];
+  energyLevel?: BrollEnergyLevel;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const existing = await db
+    .select()
+    .from(socialBrollClips)
+    .where(and(eq(socialBrollClips.id, data.id), eq(socialBrollClips.userId, userId)))
+    .limit(1);
+
+  if (existing.length === 0) {
+    throw new Error("Vault clip not found.");
+  }
+
+  const updateSet: Partial<typeof socialBrollClips.$inferInsert> = {
+    updatedAt: new Date(),
+  };
+  if (typeof data.label === "string") {
+    updateSet.label = data.label.trim().slice(0, 80) || existing[0]!.fileName;
+  }
+  if (Array.isArray(data.tags)) {
+    const cleaned = sanitizeBrollTags(data.tags);
+    updateSet.tags = cleaned.length > 0 ? cleaned : ["rave"];
+  }
+  if (data.energyLevel) {
+    updateSet.energyLevel = sanitizeEnergyLevel(data.energyLevel);
+  }
+
+  const [updated] = await db
+    .update(socialBrollClips)
+    .set(updateSet)
+    .where(eq(socialBrollClips.id, data.id))
+    .returning();
+
+  return { clip: updated! };
+}
+
+export async function deleteBrollClipImpl(data: { id: string }) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rows = await db
+    .select()
+    .from(socialBrollClips)
+    .where(and(eq(socialBrollClips.id, data.id), eq(socialBrollClips.userId, userId)))
+    .limit(1);
+
+  const clip = rows[0];
+  if (!clip) {
+    throw new Error("Vault clip not found.");
+  }
+
+  await db.delete(socialBrollClips).where(eq(socialBrollClips.id, clip.id));
+
+  // Only delete underlying media if no remaining raw clips or vault rows still reference it
+  const [rawRefs, otherVaultRefs] = await Promise.all([
+    db
+      .select({ id: socialRawClips.id })
+      .from(socialRawClips)
+      .where(eq(socialRawClips.storageKey, clip.storageKey))
+      .limit(1),
+    db
+      .select({ id: socialBrollClips.id })
+      .from(socialBrollClips)
+      .where(eq(socialBrollClips.storageKey, clip.storageKey))
+      .limit(1),
+  ]);
+
+  if (rawRefs.length === 0 && otherVaultRefs.length === 0) {
+    await deleteMediaObject(clip.storageKey).catch(() => {});
+  }
+
+  if (clip.thumbnailUrl && clip.thumbnailUrl.includes("/thumbs/")) {
+    await deleteMediaObject(clip.thumbnailUrl).catch(() => {});
+  }
+
+  return { ok: true };
+}
+
+/**
+ * Promotes an existing raw clip from Review Inbox / any post into the B-Roll Vault,
+ * automatically exempting its storage key from raw-clip retention cleanup.
+ */
+export async function saveRawClipToVaultImpl(data: {
+  rawClipId: string;
+  label?: string;
+  tags?: BrollVibeTag[];
+  energyLevel?: BrollEnergyLevel;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rawRows = await db
+    .select()
+    .from(socialRawClips)
+    .where(and(eq(socialRawClips.id, data.rawClipId), eq(socialRawClips.userId, userId)))
+    .limit(1);
+
+  const rawClip = rawRows[0];
+  if (!rawClip) {
+    throw new Error("Raw clip not found.");
+  }
+
+  // Deduplicate if this exact storageKey is already protected in the Vault
+  const existingVault = await db
+    .select()
+    .from(socialBrollClips)
+    .where(
+      and(
+        eq(socialBrollClips.userId, userId),
+        eq(socialBrollClips.storageKey, rawClip.storageKey),
+      ),
+    )
+    .limit(1);
+
+  if (existingVault[0]) {
+    return { clip: existingVault[0], alreadyExisted: true };
+  }
+
+  const postRows = await db
+    .select({ thumbnailUrl: socialPosts.thumbnailUrl, title: socialPosts.title })
+    .from(socialPosts)
+    .where(eq(socialPosts.id, rawClip.postId))
+    .limit(1);
+
+  let thumbnailUrl: string | null = postRows[0]?.thumbnailUrl ?? null;
+  try {
+    const local = await ensureLocalMediaFile(rawClip.storageKey);
+    try {
+      const extracted = await extractVaultThumbnail(
+        local.localPath,
+        rawClip.durationSec ?? 15,
+        rawClip.fileName,
+      );
+      if (extracted) thumbnailUrl = extracted;
+    } finally {
+      if (local.isTemporary && existsSync(local.localPath)) {
+        try {
+          unlinkSync(local.localPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // Keep fallback post thumbnail
+  }
+
+  const tags = sanitizeBrollTags(data.tags ?? []);
+  const energyLevel = sanitizeEnergyLevel(data.energyLevel);
+  const label =
+    data.label?.trim().slice(0, 80) ||
+    postRows[0]?.title?.trim().slice(0, 80) ||
+    rawClip.fileName.replace(/\.[^/.]+$/, "").replace(/[_-]+/g, " ").trim().slice(0, 80) ||
+    "Saved Take";
+
+  const now = new Date();
+  const [created] = await db
+    .insert(socialBrollClips)
+    .values({
+      id: `broll-${userId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId,
+      storageKey: rawClip.storageKey,
+      thumbnailUrl,
+      label,
+      fileName: rawClip.fileName,
+      sizeBytes: rawClip.sizeBytes,
+      durationSec: rawClip.durationSec,
+      width: rawClip.width,
+      height: rawClip.height,
+      fps: rawClip.fps,
+      tags: tags.length > 0 ? tags : ["performance"],
+      energyLevel,
+      usageCount: 0,
+      sourceRawClipId: rawClip.id,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+
+  return { clip: created!, alreadyExisted: false };
+}
+
+/**
+ * On-demand "Fill Next 2 Weeks" generator: pairs unused track drops with tagged B-Roll Vault
+ * footage using smart anti-repeat rules and queues FFmpeg + AI Director renders into Review Inbox.
+ */
+export async function generateVaultFillBatchImpl(data: {
+  slotCount?: number;
+  horizonDays?: number;
+  trackIds?: string[];
+  vibeTags?: BrollVibeTag[];
+  clipStyle?: "auto" | "single" | "mashup";
+  preset?: EditPreset;
+  platforms?: PublishablePlatform[];
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const [profileRows, catalog, brollClips, existingPosts] = await Promise.all([
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(eq(artistCatalogItems.userId, userId))
+      .orderBy(desc(artistCatalogItems.releaseDate)),
+    db
+      .select()
+      .from(socialBrollClips)
+      .where(eq(socialBrollClips.userId, userId))
+      .orderBy(desc(socialBrollClips.createdAt)),
+    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+  ]);
+
+  const profile = profileRows[0];
+  if (brollClips.length === 0) {
+    throw new Error("Upload at least 1 B-Roll clip to your Vault first.");
+  }
+
+  const filteredTracks =
+    data.trackIds && data.trackIds.length > 0
+      ? catalog.filter((t) => data.trackIds!.includes(t.id))
+      : catalog;
+  const tracksWithAudio = filteredTracks.filter((t) =>
+    Boolean(t.masterAudioPath || t.audioPreviewUrl),
+  );
+  if (tracksWithAudio.length === 0) {
+    throw new Error("Select at least 1 track with master audio in Tracks & Settings.");
+  }
+
+  const planned = planVaultFillBatch({
+    profile,
+    tracks: tracksWithAudio,
+    brollClips,
+    existingPosts,
+    slotCount: data.slotCount,
+    horizonDays: data.horizonDays ?? 14,
+    vibeTags: data.vibeTags,
+    clipStyle: data.clipStyle ?? "auto",
+    preset: data.preset ?? profile?.defaultEditPreset ?? "punchy",
+  });
+
+  if (planned.length === 0) {
+    throw new Error("No open cadence slots available in that window.");
+  }
+
+  const chosenPlatforms: PublishablePlatform[] =
+    data.platforms && data.platforms.length > 0
+      ? data.platforms
+      : (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
+          isPublishablePlatform,
+        );
+  const finalPlatforms: PublishablePlatform[] =
+    chosenPlatforms.length > 0
+      ? chosenPlatforms
+      : ["youtube_shorts", "instagram_reels", "tiktok"];
+
+  const trackMap = new Map(tracksWithAudio.map((t) => [t.id, t]));
+  const clipUsageIncrements = new Map<string, number>();
+  const createdPostIds: string[] = [];
+  const baseStamp = Date.now();
+  const now = new Date();
+
+  for (let i = 0; i < planned.length; i++) {
+    const item = planned[i]!;
+    const track = trackMap.get(item.catalogItemId)!;
+    const isMultiTake = item.clips.length > 1;
+    const postId = `post-${userId}-${baseStamp}-vault-${i}`;
+    const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      catalogItemId: track.id,
+      title: `${track.title} — ${item.dropLabel}`,
+      status: "editing",
+      reviewStatus: "processing",
+      editMode: isMultiTake ? "multi_take" : "single_take",
+      platforms: finalPlatforms,
+      pillar: "drop_showcase",
+      scheduledFor: item.scheduledFor,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      captionEn: defaultCaption,
+      captionFr: defaultCaption,
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      shotList: [],
+    });
+
+    for (let cIdx = 0; cIdx < item.clips.length; cIdx++) {
+      const placement = item.clips[cIdx]!;
+      await db.insert(socialRawClips).values({
+        id: `raw-${userId}-${baseStamp}-${i}-${cIdx}-${Math.random().toString(36).slice(2, 5)}`,
+        userId,
+        postId,
+        storageKey: placement.storageKey,
+        fileName: placement.fileName,
+        sizeBytes: placement.sizeBytes,
+        durationSec: placement.durationSec,
+        width: placement.width,
+        height: placement.height,
+        fps: placement.fps,
+        detectedOffsetSec: placement.detectedOffsetSec,
+        syncConfidence: 1,
+        orderIndex: cIdx,
+      });
+      clipUsageIncrements.set(
+        placement.brollClipId,
+        (clipUsageIncrements.get(placement.brollClipId) ?? 0) + 1,
+      );
+    }
+
+    await enqueueJob({
+      userId,
+      postId,
+      catalogItemId: track.id,
+      jobType: "render_video",
+      stageLabel: `Vault Fill ${i + 1}/${planned.length}: ${track.title} (${item.dropLabel})`,
+      payload: {
+        postId,
+        preset: item.preset,
+        burnHookOverlay: profile?.burnHookOverlay ?? false,
+        fullAutopilot: false,
+        overrideMasterStartSec: item.masterStartSec,
+        overrideDurationSec: item.durationSec,
+        packSectionLabel: item.dropLabel,
+        variationSeed: item.variationSeed,
+        vaultSource: {
+          kind: "broll_vault",
+          brollClipIds: item.clips.map((c) => c.brollClipId),
+          dropKey: item.dropKey,
+        },
+      },
+      maxAttempts: 2,
+    });
+
+    createdPostIds.push(postId);
+  }
+
+  // Persist incremented usageCount & lastUsedAt on each selected Vault clip
+  for (const [clipId, delta] of clipUsageIncrements.entries()) {
+    const original = brollClips.find((c) => c.id === clipId);
+    if (!original) continue;
+    await db
+      .update(socialBrollClips)
+      .set({
+        usageCount: (original.usageCount ?? 0) + delta,
+        lastUsedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(socialBrollClips.id, clipId));
+  }
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    createdCount: createdPostIds.length,
+    postIds: createdPostIds,
+    slots: planned.map((p) => p.scheduledFor.toISOString()),
+  };
+}
+
+/**
+ * Evergreen Repost / Recycle Engine: resurfaces a published post or quiet back-catalog
+ * track with an alternate drop, fresh B-roll (or surviving raw clips), and fresh AI copy.
+ */
+export async function recycleEvergreenPostImpl(data: {
+  catalogItemId: string;
+  sourcePostId?: string;
+  brollClipIds?: string[];
+  vibeTags?: BrollVibeTag[];
+  preset?: EditPreset;
+  platforms?: PublishablePlatform[];
+  useOriginalClips?: boolean;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const [profileRows, trackRows, existingPosts, brollClips] = await Promise.all([
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(
+          eq(artistCatalogItems.id, data.catalogItemId),
+          eq(artistCatalogItems.userId, userId),
+        ),
+      )
+      .limit(1),
+    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db
+      .select()
+      .from(socialBrollClips)
+      .where(eq(socialBrollClips.userId, userId))
+      .orderBy(desc(socialBrollClips.createdAt)),
+  ]);
+
+  const profile = profileRows[0];
+  const track = trackRows[0];
+  if (!track || !(track.masterAudioPath || track.audioPreviewUrl)) {
+    throw new Error("Track not found or missing master audio.");
+  }
+
+  const sourcePost = data.sourcePostId
+    ? existingPosts.find((p) => p.id === data.sourcePostId)
+    : undefined;
+
+  const drops = buildTrackDropCandidates(track);
+  const prevStart = sourcePost?.editRecipe?.masterStartSec;
+  const chosenDrop =
+    prevStart !== undefined
+      ? (drops.find((d) => Math.abs(d.masterStartSec - prevStart) >= 8) ?? drops[0]!)
+      : drops[0]!;
+
+  const chosenPreset: EditPreset =
+    data.preset ??
+    (sourcePost?.editRecipe?.preset === "punchy"
+      ? "hard"
+      : sourcePost?.editRecipe?.preset === "hard"
+        ? "punchy"
+        : (profile?.defaultEditPreset ?? "punchy"));
+
+  const chosenPlatforms: PublishablePlatform[] =
+    data.platforms && data.platforms.length > 0
+      ? data.platforms
+      : (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
+          isPublishablePlatform,
+        );
+  const finalPlatforms: PublishablePlatform[] =
+    chosenPlatforms.length > 0
+      ? chosenPlatforms
+      : ["youtube_shorts", "instagram_reels", "tiktok"];
+
+  const nextSlot = findNextAvailableSlot({
+    profile,
+    existingPosts,
+    catalogItemId: track.id,
+  });
+
+  // Resolve footage: either surviving raw clips from source post or B-Roll Vault clips
+  let clipPlacements: Array<{
+    brollClipId?: string;
+    storageKey: string;
+    fileName: string;
+    sizeBytes: number;
+    durationSec: number;
+    width: number | null;
+    height: number | null;
+    fps: number | null;
+    detectedOffsetSec: number | null;
+    syncConfidence: number | null;
+  }> = [];
+
+  if (data.useOriginalClips && sourcePost) {
+    const sourceRaw = await db
+      .select()
+      .from(socialRawClips)
+      .where(eq(socialRawClips.postId, sourcePost.id))
+      .orderBy(asc(socialRawClips.orderIndex));
+
+    for (const c of sourceRaw) {
+      if (await mediaObjectExists(c.storageKey)) {
+        clipPlacements.push({
+          storageKey: c.storageKey,
+          fileName: c.fileName,
+          sizeBytes: c.sizeBytes,
+          durationSec: c.durationSec ?? 16,
+          width: c.width,
+          height: c.height,
+          fps: c.fps,
+          detectedOffsetSec: c.detectedOffsetSec,
+          syncConfidence: c.syncConfidence,
+        });
+      }
+    }
+  }
+
+  let effectiveDuration = chosenDrop.durationSec;
+  let effectiveMasterStart = chosenDrop.masterStartSec;
+
+  if (clipPlacements.length === 0) {
+    const vaultPool =
+      data.brollClipIds && data.brollClipIds.length > 0
+        ? brollClips.filter((c) => data.brollClipIds!.includes(c.id))
+        : brollClips;
+
+    if (vaultPool.length === 0) {
+      throw new Error("Upload at least 1 B-Roll clip to your Vault to recycle this track.");
+    }
+
+    const planned = planVaultFillBatch({
+      profile,
+      tracks: [track],
+      brollClips: vaultPool,
+      existingPosts,
+      slotCount: 1,
+      horizonDays: 30,
+      vibeTags: data.vibeTags,
+      clipStyle: "auto",
+      preset: chosenPreset,
+    });
+
+    const firstPlan = planned[0];
+    if (!firstPlan || firstPlan.clips.length === 0) {
+      throw new Error("Could not pair B-Roll Vault footage for this track.");
+    }
+
+    effectiveMasterStart = firstPlan.masterStartSec;
+    effectiveDuration = firstPlan.durationSec;
+    clipPlacements = firstPlan.clips.map((c) => ({
+      brollClipId: c.brollClipId,
+      storageKey: c.storageKey,
+      fileName: c.fileName,
+      sizeBytes: c.sizeBytes,
+      durationSec: c.durationSec,
+      width: c.width,
+      height: c.height,
+      fps: c.fps,
+      detectedOffsetSec: c.detectedOffsetSec,
+      syncConfidence: 1,
+    }));
+  }
+
+  const baseStamp = Date.now();
+  const now = new Date();
+  const postId = `post-${userId}-${baseStamp}-recycle`;
+  const isMultiTake = clipPlacements.length > 1;
+  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+
+  await db.insert(socialPosts).values({
+    id: postId,
+    userId,
+    catalogItemId: track.id,
+    title: `${track.title} — ${chosenDrop.label} (Fresh Cut)`,
+    status: "editing",
+    reviewStatus: "processing",
+    editMode: isMultiTake ? "multi_take" : "single_take",
+    platforms: finalPlatforms,
+    pillar: "drop_showcase",
+    scheduledFor: nextSlot,
+    autoPublish: false,
+    platformDeliveries: {},
+    onScreenHookEn: "",
+    onScreenHookFr: "",
+    captionEn: defaultCaption,
+    captionFr: defaultCaption,
+    ctaEn: "",
+    ctaFr: "",
+    hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+    shotList: [],
+  });
+
+  const usedBrollIds: string[] = [];
+  for (let i = 0; i < clipPlacements.length; i++) {
+    const c = clipPlacements[i]!;
+    await db.insert(socialRawClips).values({
+      id: `raw-${userId}-${baseStamp}-rec-${i}-${Math.random().toString(36).slice(2, 5)}`,
+      userId,
+      postId,
+      storageKey: c.storageKey,
+      fileName: c.fileName,
+      sizeBytes: c.sizeBytes,
+      durationSec: c.durationSec,
+      width: c.width,
+      height: c.height,
+      fps: c.fps,
+      detectedOffsetSec: c.detectedOffsetSec,
+      syncConfidence: c.syncConfidence,
+      orderIndex: i,
+    });
+    if (c.brollClipId) usedBrollIds.push(c.brollClipId);
+  }
+
+  for (const clipId of usedBrollIds) {
+    const original = brollClips.find((c) => c.id === clipId);
+    if (!original) continue;
+    await db
+      .update(socialBrollClips)
+      .set({
+        usageCount: (original.usageCount ?? 0) + 1,
+        lastUsedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(socialBrollClips.id, clipId));
+  }
+
+  const job = await enqueueJob({
+    userId,
+    postId,
+    catalogItemId: track.id,
+    jobType: "render_video",
+    stageLabel: `Recycling ${track.title} (${chosenDrop.label})...`,
+    payload: {
+      postId,
+      preset: chosenPreset,
+      burnHookOverlay: profile?.burnHookOverlay ?? false,
+      fullAutopilot: false,
+      overrideMasterStartSec: effectiveMasterStart,
+      overrideDurationSec: effectiveDuration,
+      packSectionLabel: chosenDrop.label,
+      variationSeed: Math.floor(Math.random() * 500) + 17,
+      vaultSource: {
+        kind: "evergreen_recycle",
+        brollClipIds: usedBrollIds,
+        dropKey: chosenDrop.dropKey,
+        ...(sourcePost ? { recycledFromPostId: sourcePost.id } : {}),
+      },
+    },
+    maxAttempts: 2,
+  });
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    postId,
+    jobId: job.id,
+    scheduledFor: nextSlot.toISOString(),
+    dropLabel: chosenDrop.label,
+  };
+}
+
+// ============================================================================
+// 9. Cover Frame Picker & Custom Instagram Cover Renderer
+// ============================================================================
+
+export async function extractPostCoverCandidatesImpl(data: { postId: string }) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rows = await db
+    .select()
+    .from(socialPosts)
+    .where(and(eq(socialPosts.id, data.postId), eq(socialPosts.userId, userId)))
+    .limit(1);
+  const post = rows[0];
+  if (!post || !post.videoUrl) {
+    throw new Error("Post has no rendered video yet.");
+  }
+
+  const localVideo = await ensureLocalMediaFile(post.videoUrl);
+  try {
+    const probed = await probeMediaFile(localVideo.localPath).catch(() => ({ durationSec: 15 }));
+    const durationSec =
+      probed.durationSec > 0
+        ? probed.durationSec
+        : post.editRecipe
+          ? Math.max(1, post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)
+          : 15;
+    const firstFlash = post.editRecipe?.fxEvents?.find((e) => e.type === "drop_flash");
+    const candidates = await extractCoverCandidatesFromLocalMp4({
+      localMp4Path: localVideo.localPath,
+      durationSec,
+      dropImpactRelSec: firstFlash?.timeSec,
+      cleanSlug: `post-${post.id.slice(-8)}`,
+    });
+
+    const nextRecipe = post.editRecipe
+      ? { ...post.editRecipe, coverCandidates: candidates }
+      : {
+          mode: "manual" as const,
+          preset: "punchy" as const,
+          colorGrade: "clean_natural" as const,
+          masterStartSec: 0,
+          masterEndSec: durationSec,
+          audioHeadroomDb: -1.5,
+          burnHookOverlay: false,
+          segments: [],
+          fxEvents: [],
+          coverCandidates: candidates,
+        };
+
+    await db
+      .update(socialPosts)
+      .set({
+        editRecipe: nextRecipe,
+        thumbnailUrl: post.thumbnailUrl || candidates[1]?.url || candidates[0]?.url || null,
+        updatedAt: new Date(),
+      })
+      .where(eq(socialPosts.id, post.id));
+
+    return { candidates };
+  } finally {
+    if (localVideo.isTemporary && existsSync(localVideo.localPath)) {
+      try {
+        unlinkSync(localVideo.localPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function setPostCoverFrameImpl(data: {
+  postId: string;
+  offsetSec: number;
+  titleText?: string;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rows = await db
+    .select()
+    .from(socialPosts)
+    .where(and(eq(socialPosts.id, data.postId), eq(socialPosts.userId, userId)))
+    .limit(1);
+  const post = rows[0];
+  if (!post || !post.videoUrl) {
+    throw new Error("Post has no video to extract a cover frame from.");
+  }
+
+  const renderedCover = await renderCustomCoverFrame({
+    videoStorageKeyOrPath: post.videoUrl,
+    offsetSec: Math.max(0, data.offsetSec),
+    titleText: data.titleText,
+    outputSlug: `${post.title || "cover"}-${post.id.slice(-6)}`,
+  });
+
+  const baseDuration = post.editRecipe
+    ? Math.max(1, post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)
+    : 15;
+  const nextRecipe = post.editRecipe
+    ? {
+        ...post.editRecipe,
+        coverOffsetSec: renderedCover.offsetSec,
+        coverTitleText: data.titleText?.trim() || undefined,
+      }
+    : {
+        mode: "manual" as const,
+        preset: "punchy" as const,
+        colorGrade: "clean_natural" as const,
+        masterStartSec: 0,
+        masterEndSec: baseDuration,
+        audioHeadroomDb: -1.5,
+        burnHookOverlay: false,
+        segments: [],
+        fxEvents: [],
+        coverOffsetSec: renderedCover.offsetSec,
+        coverTitleText: data.titleText?.trim() || undefined,
+      };
+
+  await db
+    .update(socialPosts)
+    .set({
+      thumbnailUrl: renderedCover.url,
+      editRecipe: nextRecipe,
+      preFlightChecklist: {
+        ...(post.preFlightChecklist ?? {
+          highResExport: true,
+          coverFrameSelected: true,
+          audioSynced: true,
+          linkInBioUpdated: false,
+        }),
+        coverFrameSelected: true,
+      },
+      updatedAt: new Date(),
+    })
+    .where(eq(socialPosts.id, post.id));
+
+  return {
+    thumbnailUrl: renderedCover.url,
+    coverOffsetSec: renderedCover.offsetSec,
+  };
+}
+
+// ============================================================================
+// 10. Release Rollout Tools, Smart Link Meta & 9:16 Promo Story Cards
+// ============================================================================
+
+export async function updateTrackReleaseMetaImpl(data: {
+  catalogItemId: string;
+  releaseDate?: string;
+  artists?: string[];
+  collaboratorHandles?: string[];
+  isFreeDownload?: boolean;
+  preSaveUrl?: string;
+  spotify?: string;
+  soundcloud?: string;
+  youtubeMusic?: string;
+  appleMusic?: string;
+  youtube?: string;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rows = await db
+    .select()
+    .from(artistCatalogItems)
+    .where(
+      and(eq(artistCatalogItems.id, data.catalogItemId), eq(artistCatalogItems.userId, userId)),
+    )
+    .limit(1);
+  const track = rows[0];
+  if (!track) {
+    throw new Error("Track not found in catalog.");
+  }
+
+  const nextLinks = { ...(track.streamingLinks ?? {}) };
+  if (data.preSaveUrl !== undefined) nextLinks.preSaveUrl = data.preSaveUrl.trim() || undefined;
+  if (data.spotify !== undefined) nextLinks.spotify = data.spotify.trim() || undefined;
+  if (data.soundcloud !== undefined) nextLinks.soundcloud = data.soundcloud.trim() || undefined;
+  if (data.youtubeMusic !== undefined)
+    nextLinks.youtubeMusic = data.youtubeMusic.trim() || undefined;
+  if (data.appleMusic !== undefined) nextLinks.appleMusic = data.appleMusic.trim() || undefined;
+  if (data.youtube !== undefined) nextLinks.youtube = data.youtube.trim() || undefined;
+
+  const updates: Partial<typeof artistCatalogItems.$inferInsert> = {
+    streamingLinks: nextLinks,
+    updatedAt: new Date(),
+  };
+
+  if (data.releaseDate !== undefined) {
+    const parsed = new Date(data.releaseDate);
+    if (!Number.isNaN(parsed.getTime())) {
+      updates.releaseDate = parsed;
+    }
+  }
+  if (data.artists !== undefined) {
+    const cleaned = data.artists.map((a) => a.trim()).filter(Boolean);
+    updates.artists = cleaned.length > 0 ? cleaned : ["LIL SBD"];
+  }
+  if (data.collaboratorHandles !== undefined) {
+    updates.collaboratorHandles = normalizeCollaboratorHandles(data.collaboratorHandles);
+  }
+  if (data.isFreeDownload !== undefined) {
+    updates.isFreeDownload = data.isFreeDownload;
+  }
+
+  const [updated] = await db
+    .update(artistCatalogItems)
+    .set(updates)
+    .where(eq(artistCatalogItems.id, track.id))
+    .returning();
+
+  return { track: updated! };
+}
+
+export async function toggleCampaignChecklistItemImpl(data: {
+  campaignId: string;
+  itemId: string;
+  completed: boolean;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const rows = await db
+    .select()
+    .from(releaseCampaigns)
+    .where(and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, userId)))
+    .limit(1);
+  const campaign = rows[0];
+  if (!campaign) {
+    throw new Error("Campaign not found.");
+  }
+
+  const nextChecklist = (campaign.checklist ?? []).map((item) =>
+    item.id === data.itemId ? { ...item, completed: data.completed } : item,
+  );
+
+  await db
+    .update(releaseCampaigns)
+    .set({ checklist: nextChecklist, updatedAt: new Date() })
+    .where(eq(releaseCampaigns.id, campaign.id));
+
+  return { checklist: nextChecklist };
+}
+
+export async function updateCampaignStatusImpl(data: {
+  campaignId: string;
+  status: "planning" | "active" | "completed";
+}) {
+  const session = await requireSessionImpl();
+  await db
+    .update(releaseCampaigns)
+    .set({ status: data.status, updatedAt: new Date() })
+    .where(
+      and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, session.user.id)),
+    );
+  return { ok: true };
+}
+
+export async function generatePromoStoryCardImpl(data: {
+  catalogItemId: string;
+  campaignId?: string | null;
+  badgeText?: string;
+  footerText?: string;
+  themeVariant?: PromoStoryTheme;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const [trackRows, profileRows] = await Promise.all([
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(eq(artistCatalogItems.id, data.catalogItemId), eq(artistCatalogItems.userId, userId)),
+      )
+      .limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+  ]);
+
+  const track = trackRows[0];
+  if (!track) {
+    throw new Error("Select a valid track to generate a Promo Story Card.");
+  }
+  const profile = profileRows[0];
+
+  const isFree = isFreeDownloadBootleg(track);
+  const phase = computeReleasePhase(track.releaseDate, new Date(), isFree);
+  const resolvedBadge = data.badgeText?.trim() || phase.badgeSuggestion;
+  const rawLink = resolvePrimaryTrackLink(track, profile?.defaultBioLink);
+  const cleanDisplayLink = rawLink.replace(/^https?:\/\//i, "");
+  const resolvedFooter = data.footerText?.trim() || cleanDisplayLink;
+
+  const rendered = await renderPromoStoryCard({
+    title: track.title,
+    artists: track.artists && track.artists.length > 0 ? track.artists : [profile?.stageName || "LIL SBD"],
+    bpm: track.audioAnalysis?.bpm ? Math.round(track.audioAnalysis.bpm) : track.bpm,
+    badgeText: resolvedBadge,
+    footerText: resolvedFooter,
+    artworkUrl: track.artworkUrl,
+    themeVariant: data.themeVariant ?? "dark_purple",
+    outputSlug: `${track.slug || track.title}-${resolvedBadge.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+  });
+
+  const asset = {
+    id: `story-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    url: rendered.publicUrl,
+    storageKey: rendered.storageKey,
+    badgeText: rendered.badgeText,
+    themeVariant: rendered.themeVariant,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (data.campaignId) {
+    const campRows = await db
+      .select()
+      .from(releaseCampaigns)
+      .where(and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, userId)))
+      .limit(1);
+    const camp = campRows[0];
+    if (camp) {
+      const nextAssets = [asset, ...(camp.storyAssets ?? [])].slice(0, 12);
+      await db
+        .update(releaseCampaigns)
+        .set({ storyAssets: nextAssets, updatedAt: new Date() })
+        .where(eq(releaseCampaigns.id, camp.id));
+    }
+  }
+
+  return {
+    asset,
+    width: rendered.width,
+    height: rendered.height,
+    sizeBytes: rendered.sizeBytes,
+  };
+}
+
+export async function publishPromoStoryToInstagramImpl(data: {
+  imageUrl: string;
+  title?: string;
+  catalogItemId?: string | null;
+  campaignId?: string | null;
+  storyAssetId?: string | null;
+  scheduledFor?: string | null;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const connRows = await db
+    .select()
+    .from(socialConnections)
+    .where(
+      and(
+        eq(socialConnections.userId, userId),
+        eq(socialConnections.platform, "instagram_reels"),
+      ),
+    )
+    .limit(1);
+  const igConn = connRows[0];
+  if (!igConn) {
+    throw new Error("Connect your Instagram Business account in Settings before publishing Stories.");
+  }
+
+  // Scheduled IG Story -> create an approved Autopilot post targeting instagram_story
+  if (data.scheduledFor) {
+    const scheduledDate = new Date(data.scheduledFor);
+    if (Number.isNaN(scheduledDate.getTime())) {
+      throw new Error("Invalid schedule date for Instagram Story.");
+    }
+    const postId = `story-post-${userId}-${Date.now()}`;
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      campaignId: data.campaignId ?? null,
+      catalogItemId: data.catalogItemId ?? null,
+      title: data.title?.trim() || "IG Promo Story Card",
+      status: "ready",
+      reviewStatus: "approved",
+      editMode: "manual",
+      platforms: ["instagram_story"],
+      pillar: "release_promo",
+      scheduledFor: scheduledDate,
+      thumbnailUrl: data.imageUrl,
+      autoPublish: true,
+      platformDeliveries: {
+        instagram_story: {
+          status: "scheduled",
+          updatedAt: new Date().toISOString(),
+        },
+      },
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      captionEn: "",
+      captionFr: "",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      shotList: [],
+    });
+
+    ensureBackgroundWorkerRunning();
+    return {
+      mode: "scheduled" as const,
+      postId,
+      scheduledFor: scheduledDate.toISOString(),
+    };
+  }
+
+  // Immediate IG Story Publish
+  const delivery = await publishImageToInstagramStory(data.imageUrl, igConn);
+
+  // Record delivery status on campaign storyAsset if linked
+  if (data.campaignId && data.storyAssetId) {
+    const campRows = await db
+      .select()
+      .from(releaseCampaigns)
+      .where(and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, userId)))
+      .limit(1);
+    const camp = campRows[0];
+    if (camp) {
+      const updatedAssets = (camp.storyAssets ?? []).map((a) =>
+        a.id === data.storyAssetId ? { ...a, igDelivery: delivery } : a,
+      );
+      await db
+        .update(releaseCampaigns)
+        .set({ storyAssets: updatedAssets, updatedAt: new Date() })
+        .where(eq(releaseCampaigns.id, camp.id));
+    }
+  }
+
+  return {
+    mode: "published" as const,
+    delivery,
+  };
 }

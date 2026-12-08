@@ -1,6 +1,10 @@
 import { and, eq, lte, ne } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "#/db";
 import {
+  type ArtistCatalogItemRecord,
+  type ArtistProfileRecord,
+  artistCatalogItems,
+  artistProfiles,
   type PlatformDeliveries,
   type PlatformDeliveryState,
   type PublishablePlatform,
@@ -11,6 +15,11 @@ import {
   socialPosts,
 } from "#/db/schema";
 import { getLegacySocialsDir, readMediaBuffer } from "./media-storage.server";
+import {
+  computeReleasePhase,
+  isFreeDownloadBootleg,
+  resolvePrimaryTrackLink,
+} from "./release-campaigns.server";
 
 export const SOCIAL_UPLOADS_DIR = getLegacySocialsDir();
 
@@ -20,6 +29,12 @@ export function ensureUploadsDir(): string {
 
 export function isPublishablePlatform(p: SocialPlatform): p is PublishablePlatform {
   return p === "instagram_reels" || p === "tiktok" || p === "youtube_shorts";
+}
+
+export function isDirectlyDeliverablePlatform(
+  p: SocialPlatform,
+): p is PublishablePlatform | "instagram_story" {
+  return isPublishablePlatform(p) || p === "instagram_story";
 }
 
 export function assemblePostCaption(post: {
@@ -47,6 +62,171 @@ export function assemblePostCaption(post: {
     sections.push(tags);
   }
   return sections.join("\n\n").trim();
+}
+
+/**
+ * Resolves platform-native title & caption/description from `post.platformCopy`,
+ * falling back cleanly to the shared caption when no per-platform override is set.
+ */
+export function assemblePlatformPostCopy(
+  post: Pick<
+    SocialPostRecord,
+    "title" | "onScreenHookEn" | "captionEn" | "ctaEn" | "hashtags" | "platformCopy"
+  >,
+  platform: PublishablePlatform,
+): { title: string; caption: string } {
+  const sharedCaption = assemblePostCaption(post);
+  const sharedTags = (post.hashtags ?? []).filter(Boolean).join(" ").trim();
+
+  if (platform === "youtube_shorts") {
+    const yt = post.platformCopy?.youtube_shorts;
+    const rawTitle = (
+      yt?.title?.trim() ||
+      post.title.trim() ||
+      post.onScreenHookEn?.trim() ||
+      "New Short"
+    ).replace(/[<>]/g, "");
+    const titleWithShorts = rawTitle.toLowerCase().includes("#shorts")
+      ? rawTitle.slice(0, 100)
+      : `${rawTitle.slice(0, 91)} #Shorts`;
+    const description = yt?.description?.trim() || sharedCaption;
+    return { title: titleWithShorts, caption: description };
+  }
+
+  if (platform === "instagram_reels") {
+    const ig = post.platformCopy?.instagram_reels;
+    const body = ig?.caption?.trim();
+    const tags = ig?.hashtags?.length ? ig.hashtags.filter(Boolean).join(" ").trim() : sharedTags;
+    if (body) {
+      const full = tags && !body.includes(tags) ? `${body}\n\n${tags}` : body;
+      return { title: post.title, caption: full.trim() };
+    }
+    return { title: post.title, caption: sharedCaption };
+  }
+
+  // TikTok
+  const tt = post.platformCopy?.tiktok;
+  const body = tt?.caption?.trim();
+  const tags = tt?.hashtags?.length ? tt.hashtags.filter(Boolean).join(" ").trim() : sharedTags;
+  if (body) {
+    const full = tags && !body.includes(tags) ? `${body}\n\n${tags}` : body;
+    return { title: post.title, caption: full.trim().slice(0, 2200) };
+  }
+  return { title: post.title, caption: sharedCaption.slice(0, 2200) };
+}
+
+export function buildAutoFirstCommentText(params: {
+  post: Pick<SocialPostRecord, "firstCommentText" | "scheduledFor">;
+  track?: Pick<
+    ArtistCatalogItemRecord,
+    "title" | "slug" | "bpm" | "releaseDate" | "isFreeDownload" | "streamingLinks" | "audioAnalysis"
+  > | null;
+  profile?: Pick<ArtistProfileRecord, "defaultBioLink"> | null;
+}): string {
+  const custom = params.post.firstCommentText?.trim();
+  if (custom) return custom.slice(0, 400);
+
+  const track = params.track;
+  const bioFallback = params.profile?.defaultBioLink?.trim() || "https://lilsbd.com";
+  if (!track) {
+    return `More music & releases: ${bioFallback}`;
+  }
+
+  const bpm = Math.round(track.audioAnalysis?.bpm || track.bpm || 200);
+  const isFree = isFreeDownloadBootleg(track);
+  const link = resolvePrimaryTrackLink(track, bioFallback);
+  const phase = computeReleasePhase(track.releaseDate, new Date(), isFree);
+
+  if (!phase.canSayOutNow) {
+    const dateStr = new Date(track.releaseDate).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      timeZone: "UTC",
+    });
+    return `Track ID: ${track.title} (${bpm} BPM) — drops ${dateStr}. Link: ${link}`;
+  }
+
+  if (isFree) {
+    return `Track ID: ${track.title} (${bpm} BPM) — Free WAV/MP3 download: ${link}`;
+  }
+
+  return `Track ID: ${track.title} (${bpm} BPM) — Stream everywhere: ${link}`;
+}
+
+export async function postInstagramFirstComment(params: {
+  mediaId: string;
+  text: string;
+  accessToken: string;
+}): Promise<{ ok: boolean; commentId?: string; error?: string }> {
+  try {
+    const body = new URLSearchParams({
+      message: params.text,
+      access_token: params.accessToken,
+    });
+    const res = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(params.mediaId)}/comments`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString(),
+      },
+    );
+    const json = (await res.json()) as { id?: string; error?: { message?: string } };
+    if (!res.ok || !json.id) {
+      return {
+        ok: false,
+        error: json.error?.message || `Instagram comment failed (${res.status})`,
+      };
+    }
+    return { ok: true, commentId: json.id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Network error posting IG comment",
+    };
+  }
+}
+
+export async function postYouTubeFirstComment(params: {
+  videoId: string;
+  text: string;
+  accessToken: string;
+}): Promise<{ ok: boolean; commentId?: string; error?: string }> {
+  try {
+    const res = await fetch(
+      "https://www.googleapis.com/youtube/v3/commentThreads?part=snippet",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${params.accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+        },
+        body: JSON.stringify({
+          snippet: {
+            videoId: params.videoId,
+            topLevelComment: {
+              snippet: {
+                textOriginal: params.text,
+              },
+            },
+          },
+        }),
+      },
+    );
+    const json = (await res.json()) as { id?: string; error?: { message?: string } };
+    if (!res.ok || !json.id) {
+      return {
+        ok: false,
+        error: json.error?.message || `YouTube comment failed (${res.status})`,
+      };
+    }
+    return { ok: true, commentId: json.id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Network error posting YouTube comment",
+    };
+  }
 }
 
 function getPublicBaseUrl(): string {
@@ -83,6 +263,49 @@ async function loadVideoBuffer(videoUrl: string): Promise<Uint8Array> {
 // 1. Instagram Reels Publisher (Meta Graph API v21.0)
 // ============================================================================
 
+export function buildInstagramReelCreateParams(params: {
+  post: Pick<
+    SocialPostRecord,
+    "title" | "onScreenHookEn" | "captionEn" | "ctaEn" | "hashtags" | "platformCopy" | "thumbnailUrl" | "editRecipe"
+  >;
+  publicVideoUrl: string;
+  accessToken: string;
+}): URLSearchParams {
+  const { caption } = assemblePlatformPostCopy(params.post, "instagram_reels");
+  const createParams = new URLSearchParams({
+    media_type: "REELS",
+    video_url: params.publicVideoUrl,
+    caption,
+    share_to_feed: "true",
+    access_token: params.accessToken,
+  });
+
+  if (params.post.thumbnailUrl) {
+    const publicCoverUrl = resolvePublicVideoUrl(params.post.thumbnailUrl);
+    const isPublicHttps =
+      publicCoverUrl.startsWith("https://") &&
+      !publicCoverUrl.includes("localhost") &&
+      !publicCoverUrl.includes("127.0.0.1");
+    if (isPublicHttps) {
+      createParams.set("cover_url", publicCoverUrl);
+    } else if (
+      typeof params.post.editRecipe?.coverOffsetSec === "number" &&
+      Number.isFinite(params.post.editRecipe.coverOffsetSec) &&
+      params.post.editRecipe.coverOffsetSec >= 0
+    ) {
+      createParams.set("thumb_offset", String(Math.round(params.post.editRecipe.coverOffsetSec * 1000)));
+    }
+  } else if (
+    typeof params.post.editRecipe?.coverOffsetSec === "number" &&
+    Number.isFinite(params.post.editRecipe.coverOffsetSec) &&
+    params.post.editRecipe.coverOffsetSec >= 0
+  ) {
+    createParams.set("thumb_offset", String(Math.round(params.post.editRecipe.coverOffsetSec * 1000)));
+  }
+
+  return createParams;
+}
+
 async function publishToInstagramReels(
   post: SocialPostRecord,
   connection: SocialConnectionRecord,
@@ -98,17 +321,14 @@ async function publishToInstagramReels(
     );
   }
 
-  const caption = assemblePostCaption(post);
   const igUserId = connection.externalAccountId.trim();
   const accessToken = connection.accessToken.trim();
 
-  // Step 1: Create Reel Media Container
-  const createParams = new URLSearchParams({
-    media_type: "REELS",
-    video_url: publicVideoUrl,
-    caption,
-    share_to_feed: "true",
-    access_token: accessToken,
+  // Step 1: Create Reel Media Container (includes custom cover_url or thumb_offset)
+  const createParams = buildInstagramReelCreateParams({
+    post,
+    publicVideoUrl,
+    accessToken,
   });
 
   const createRes = await fetch(
@@ -210,6 +430,125 @@ async function publishToInstagramReels(
 }
 
 // ============================================================================
+// 1b. Instagram Stories Publisher (Meta Graph API v21.0 — media_type=STORIES)
+// ============================================================================
+
+export function buildInstagramStoryCreateParams(params: {
+  publicImageUrl: string;
+  accessToken: string;
+}): URLSearchParams {
+  return new URLSearchParams({
+    media_type: "STORIES",
+    image_url: params.publicImageUrl,
+    access_token: params.accessToken,
+  });
+}
+
+export async function publishImageToInstagramStory(
+  imageUrl: string,
+  connection: SocialConnectionRecord,
+): Promise<PlatformDeliveryState> {
+  if (!imageUrl?.trim()) {
+    throw new Error("Generate or attach a 9:16 promo story image before publishing to IG Stories.");
+  }
+
+  const publicImageUrl = resolvePublicVideoUrl(imageUrl);
+  if (publicImageUrl.includes("localhost") || publicImageUrl.includes("127.0.0.1")) {
+    throw new Error(
+      "Instagram Graph API requires a public HTTPS URL to fetch the Story image. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
+    );
+  }
+
+  const igUserId = connection.externalAccountId.trim();
+  const accessToken = connection.accessToken.trim();
+
+  const createParams = buildInstagramStoryCreateParams({
+    publicImageUrl,
+    accessToken,
+  });
+
+  const createRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: createParams.toString(),
+    },
+  );
+
+  const createJson = (await createRes.json()) as {
+    id?: string;
+    error?: { message?: string };
+  };
+
+  if (!createRes.ok || !createJson.id) {
+    throw new Error(
+      createJson.error?.message || `Instagram Story container creation failed (${createRes.status})`,
+    );
+  }
+
+  const creationId = createJson.id;
+
+  // Poll container status until FINISHED (images typically finish in 1-2s)
+  let isReady = false;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const statusRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+    );
+    const statusJson = (await statusRes.json()) as {
+      status_code?: string;
+      status?: string;
+    };
+    if (statusJson.status_code === "FINISHED") {
+      isReady = true;
+      break;
+    }
+    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
+      throw new Error(
+        `Instagram Story processing failed: ${statusJson.status || statusJson.status_code}`,
+      );
+    }
+  }
+
+  if (!isReady) {
+    throw new Error("Instagram Story container is still processing. Retry in a few seconds.");
+  }
+
+  const publishParams = new URLSearchParams({
+    creation_id: creationId,
+    access_token: accessToken,
+  });
+
+  const publishRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: publishParams.toString(),
+    },
+  );
+
+  const publishJson = (await publishRes.json()) as {
+    id?: string;
+    error?: { message?: string };
+  };
+
+  if (!publishRes.ok || !publishJson.id) {
+    throw new Error(
+      publishJson.error?.message || `Instagram Story media_publish failed (${publishRes.status})`,
+    );
+  }
+
+  return {
+    status: "published",
+    externalPostId: publishJson.id,
+    externalUrl: "https://www.instagram.com/",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+// ============================================================================
 // 2. TikTok Publisher (Content Posting API v2 — Inbox Draft or Direct Post)
 // ============================================================================
 
@@ -280,7 +619,7 @@ async function publishToTikTok(
   }
 
   const mode = connection.metadata?.tiktokPostMode ?? "inbox";
-  const caption = assemblePostCaption(post).slice(0, 2200);
+  const { caption } = assemblePlatformPostCopy(post, "tiktok");
 
   const initEndpoint =
     mode === "direct"
@@ -435,15 +774,9 @@ async function publishToYouTubeShorts(
   const videoBytes = await loadVideoBuffer(post.videoUrl);
   const videoSize = videoBytes.byteLength;
 
-  const baseTitle = (post.onScreenHookEn?.trim() || post.title.trim() || "New Short").replace(
-    /[<>]/g,
-    "",
-  );
-  const titleWithShorts = baseTitle.toLowerCase().includes("#shorts")
-    ? baseTitle.slice(0, 100)
-    : `${baseTitle.slice(0, 91)} #Shorts`;
-
-  const description = assemblePostCaption(post);
+  const ytCopy = assemblePlatformPostCopy(post, "youtube_shorts");
+  const titleWithShorts = ytCopy.title;
+  const description = ytCopy.caption;
   const privacyStatus = connection.metadata?.youtubePrivacy ?? "public";
 
   const metadataBody = {
@@ -517,7 +850,7 @@ async function publishToYouTubeShorts(
 export async function publishSocialPostToPlatforms(
   postId: string,
   userId: string,
-  targetPlatforms?: PublishablePlatform[],
+  targetPlatforms?: Array<PublishablePlatform | "instagram_story">,
 ): Promise<{
   deliveries: PlatformDeliveries;
   allSucceeded: boolean;
@@ -525,37 +858,54 @@ export async function publishSocialPostToPlatforms(
 }> {
   await ensureSchemaInitialized();
 
-  const [postRows, userConnections] = await Promise.all([
+  const [postRows, userConnections, profileRows] = await Promise.all([
     db
       .select()
       .from(socialPosts)
       .where(and(eq(socialPosts.id, postId), eq(socialPosts.userId, userId)))
       .limit(1),
     db.select().from(socialConnections).where(eq(socialConnections.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
   ]);
 
   const post = postRows[0];
   if (!post) {
     throw new Error("Post not found");
   }
+  const profile = profileRows[0] ?? null;
 
-  const platformsToRun: PublishablePlatform[] =
+  const trackRows = post.catalogItemId
+    ? await db
+        .select()
+        .from(artistCatalogItems)
+        .where(eq(artistCatalogItems.id, post.catalogItemId))
+        .limit(1)
+    : [];
+  const linkedTrack = trackRows[0] ?? null;
+
+  const shouldPostFirstComment = post.autoFirstComment !== false;
+  const firstCommentMessage = shouldPostFirstComment
+    ? buildAutoFirstCommentText({ post, track: linkedTrack, profile })
+    : "";
+
+  const platformsToRun: Array<PublishablePlatform | "instagram_story"> =
     targetPlatforms && targetPlatforms.length > 0
       ? targetPlatforms
-      : (post.platforms ?? []).filter(isPublishablePlatform);
+      : (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
 
   if (platformsToRun.length === 0) {
-    throw new Error("Select at least one platform (IG Reels, TikTok, or YouTube Shorts).");
+    throw new Error("Select at least one platform (IG Reels, IG Story, TikTok, or YouTube Shorts).");
   }
 
   const deliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
 
   for (const platform of platformsToRun) {
-    const conn = userConnections.find((c) => c.platform === platform);
+    const connPlatform = platform === "instagram_story" ? "instagram_reels" : platform;
+    const conn = userConnections.find((c) => c.platform === connPlatform);
     if (!conn) {
       deliveries[platform] = {
         status: "failed",
-        error: `No ${platform.replace("_", " ")} account connected in Catalog & Accounts.`,
+        error: `No ${connPlatform.replace("_", " ")} account connected in Settings.`,
         updatedAt: new Date().toISOString(),
       };
       continue;
@@ -563,11 +913,37 @@ export async function publishSocialPostToPlatforms(
 
     try {
       if (platform === "instagram_reels") {
-        deliveries[platform] = await publishToInstagramReels(post, conn);
+        const res = await publishToInstagramReels(post, conn);
+        if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
+          const commentRes = await postInstagramFirstComment({
+            mediaId: res.externalPostId,
+            text: firstCommentMessage,
+            accessToken: conn.accessToken.trim(),
+          });
+          res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
+          res.firstCommentId = commentRes.commentId;
+          res.firstCommentError = commentRes.error;
+        }
+        deliveries[platform] = res;
+      } else if (platform === "instagram_story") {
+        const storyImage = post.thumbnailUrl || post.videoUrl || "";
+        deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
       } else if (platform === "tiktok") {
         deliveries[platform] = await publishToTikTok(post, conn);
       } else if (platform === "youtube_shorts") {
-        deliveries[platform] = await publishToYouTubeShorts(post, conn);
+        const res = await publishToYouTubeShorts(post, conn);
+        if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
+          const freshToken = await ensureFreshYouTubeToken(conn);
+          const commentRes = await postYouTubeFirstComment({
+            videoId: res.externalPostId,
+            text: firstCommentMessage,
+            accessToken: freshToken,
+          });
+          res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
+          res.firstCommentId = commentRes.commentId;
+          res.firstCommentError = commentRes.error;
+        }
+        deliveries[platform] = res;
       }
     } catch (err) {
       deliveries[platform] = {
@@ -579,7 +955,7 @@ export async function publishSocialPostToPlatforms(
   }
 
   const states = platformsToRun.map((p) => deliveries[p]?.status);
-  const allTargetPlatforms = (post.platforms ?? []).filter(isPublishablePlatform);
+  const allTargetPlatforms = (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
   const allPostPlatformsSucceeded =
     allTargetPlatforms.length > 0 &&
     allTargetPlatforms.every((p) => {

@@ -79,7 +79,7 @@ export function StudioSelect({
     <div className={cn("relative w-full", wrapperClassName)}>
       <select
         className={cn(
-          "h-9 w-full cursor-pointer appearance-none border border-border/80 bg-background/85 pr-8 pl-3 text-xs font-medium text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50",
+          "h-9 w-full cursor-pointer appearance-none border border-border/80 bg-background/85 pr-8 pl-3 text-xs font-medium text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 [&>option]:bg-popover [&>option]:text-foreground",
           className,
         )}
         {...props}

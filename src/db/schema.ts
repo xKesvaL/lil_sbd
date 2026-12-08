@@ -85,7 +85,12 @@ export type ContentPillar =
 
 export type CatalogItemType = "track" | "ep" | "course_lesson" | "lead_magnet";
 
-export type CampaignType = "single_release" | "ep_rollout" | "course_promo" | "evergreen_growth";
+export type CampaignType =
+  | "single_release"
+  | "ep_rollout"
+  | "free_bootleg_drop"
+  | "course_promo"
+  | "evergreen_growth";
 
 export type IdeaCategory =
   | "kick_sound_design"
@@ -110,8 +115,30 @@ export interface StreamingLinks {
   soundcloud?: string;
   youtubeMusic?: string;
   appleMusic?: string;
+  youtube?: string;
+  preSaveUrl?: string;
   courseUrl?: string;
   customUrl?: string;
+}
+
+export type ReleasePhase = "teaser" | "countdown" | "release_day" | "post_release" | "catalog";
+
+export interface ReleaseChecklistItem {
+  id: string;
+  label: string;
+  phase: ReleasePhase;
+  dayOffset: number;
+  completed: boolean;
+}
+
+export interface GeneratedStoryAsset {
+  id: string;
+  url: string;
+  storageKey: string;
+  badgeText: string;
+  themeVariant: "dark_purple" | "minimal_dark" | "raw_violet";
+  createdAt: string;
+  igDelivery?: PlatformDeliveryState;
 }
 
 export interface ShotListItem {
@@ -151,6 +178,24 @@ export interface PlatformDeliveryState {
   externalUrl?: string;
   error?: string;
   updatedAt?: string;
+  firstCommentStatus?: "posted" | "skipped" | "failed";
+  firstCommentId?: string;
+  firstCommentError?: string;
+}
+
+export interface PlatformCopyVariants {
+  youtube_shorts?: {
+    title?: string;
+    description?: string;
+  };
+  instagram_reels?: {
+    caption?: string;
+    hashtags?: string[];
+  };
+  tiktok?: {
+    caption?: string;
+    hashtags?: string[];
+  };
 }
 
 export type PlatformDeliveries = Partial<Record<SocialPlatform, PlatformDeliveryState>>;
@@ -167,6 +212,27 @@ export type EditMode = "single_take" | "multi_take" | "manual";
 export type ReviewStatus = "processing" | "needs_review" | "approved" | "published" | "failed";
 
 export type EditPreset = "subtle" | "punchy" | "hard";
+
+export type ColorGradePreset =
+  | "clean_natural"
+  | "midnight_purple"
+  | "club_tungsten"
+  | "raw_hard";
+
+export interface CoverFrameCandidate {
+  offsetSec: number;
+  url: string;
+}
+
+export type BrollVibeTag =
+  | "rave"
+  | "studio"
+  | "dark_night"
+  | "performance"
+  | "crowd"
+  | "behind_the_scenes";
+
+export type BrollEnergyLevel = "low" | "medium" | "high";
 
 export type BackgroundJobType =
   | "analyze_track"
@@ -228,6 +294,10 @@ export interface EditRecipeFxEvent {
 export interface PostEditRecipe {
   mode: EditMode;
   preset: EditPreset;
+  colorGrade?: ColorGradePreset;
+  coverOffsetSec?: number;
+  coverTitleText?: string;
+  coverCandidates?: CoverFrameCandidate[];
   masterStartSec: number;
   masterEndSec: number;
   audioHeadroomDb: number;
@@ -250,6 +320,12 @@ export interface PostEditRecipe {
     aiSource: "gemini" | "deterministic_fallback" | "skipped";
     holdReason?: string;
     evaluatedAt: string;
+  };
+  vaultSource?: {
+    kind: "broll_vault" | "evergreen_recycle";
+    brollClipIds: string[];
+    dropKey?: string;
+    recycledFromPostId?: string;
   };
 }
 
@@ -297,7 +373,12 @@ export const artistProfiles = pgTable("artist_profiles", {
   avoidConsecutiveTrack: boolean("avoid_consecutive_track").notNull().default(true),
   fullAutopilot: boolean("full_autopilot").notNull().default(false),
   defaultEditPreset: text("default_edit_preset").$type<EditPreset>().notNull().default("punchy"),
+  defaultColorGrade: text("default_color_grade")
+    .$type<ColorGradePreset>()
+    .notNull()
+    .default("clean_natural"),
   burnHookOverlay: boolean("burn_hook_overlay").notNull().default(false),
+  autoFirstComment: boolean("auto_first_comment").notNull().default(true),
   audioHeadroomDb: doublePrecision("audio_headroom_db").notNull().default(-1.5),
   rawRetentionDays: integer("raw_retention_days").notNull().default(7),
   renderedRetentionDays: integer("rendered_retention_days").notNull().default(90),
@@ -326,6 +407,9 @@ export const artistCatalogItems = pgTable("artist_catalog_items", {
   keySignature: text("key_signature").default("F Minor"),
   genreTag: text("genre_tag").default("Uptempo Hardcore"),
   description: text("description"),
+  artists: jsonb("artists").$type<string[]>().notNull().default([]),
+  collaboratorHandles: jsonb("collaborator_handles").$type<string[]>().notNull().default([]),
+  isFreeDownload: boolean("is_free_download").notNull().default(false),
   streamingLinks: jsonb("streaming_links").$type<StreamingLinks>().notNull().default({}),
   hookTimestamps: jsonb("hook_timestamps").$type<HookTimestamp[]>().notNull().default([]),
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -354,6 +438,8 @@ export const releaseCampaigns = pgTable("release_campaigns", {
   releaseDate: timestamp("release_date").notNull(),
   endDate: timestamp("end_date").notNull(),
   notes: text("notes"),
+  checklist: jsonb("checklist").$type<ReleaseChecklistItem[]>().notNull().default([]),
+  storyAssets: jsonb("story_assets").$type<GeneratedStoryAsset[]>().notNull().default([]),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -444,6 +530,9 @@ export const socialPosts = pgTable("social_posts", {
   ctaEn: text("cta_en").notNull().default(""),
   ctaFr: text("cta_fr").notNull().default(""),
   hashtags: jsonb("hashtags").$type<string[]>().notNull().default([]),
+  platformCopy: jsonb("platform_copy").$type<PlatformCopyVariants>().notNull().default({}),
+  autoFirstComment: boolean("auto_first_comment").notNull().default(true),
+  firstCommentText: text("first_comment_text").notNull().default(""),
   preFlightChecklist: jsonb("pre_flight_checklist")
     .$type<PreFlightChecklist>()
     .notNull()
@@ -536,6 +625,29 @@ export const backgroundJobs = pgTable("background_jobs", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+export const socialBrollClips = pgTable("social_broll_clips", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  storageKey: text("storage_key").notNull(),
+  thumbnailUrl: text("thumbnail_url"),
+  label: text("label").notNull().default(""),
+  fileName: text("file_name").notNull(),
+  sizeBytes: integer("size_bytes").notNull().default(0),
+  durationSec: doublePrecision("duration_sec"),
+  width: integer("width"),
+  height: integer("height"),
+  fps: doublePrecision("fps"),
+  tags: jsonb("tags").$type<BrollVibeTag[]>().notNull().default([]),
+  energyLevel: text("energy_level").$type<BrollEnergyLevel>().notNull().default("high"),
+  usageCount: integer("usage_count").notNull().default(0),
+  lastUsedAt: timestamp("last_used_at"),
+  sourceRawClipId: text("source_raw_clip_id"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
 export type ArtistProfileRecord = typeof artistProfiles.$inferSelect;
 export type SocialConnectionRecord = typeof socialConnections.$inferSelect;
 export type ArtistCatalogItemRecord = typeof artistCatalogItems.$inferSelect;
@@ -544,5 +656,6 @@ export type IdeaTemplateRecord = typeof ideaTemplates.$inferSelect;
 export type SocialPostRecord = typeof socialPosts.$inferSelect;
 export type HashtagPresetRecord = typeof hashtagPresets.$inferSelect;
 export type SocialRawClipRecord = typeof socialRawClips.$inferSelect;
+export type SocialBrollClipRecord = typeof socialBrollClips.$inferSelect;
 export type BackgroundJobRecord = typeof backgroundJobs.$inferSelect;
 
