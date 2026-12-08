@@ -2348,7 +2348,9 @@ export async function publishPostNowImpl(data: {
   platforms?: Array<PublishablePlatform | "instagram_story">;
 }) {
   const session = await requireSessionImpl();
-  return publishSocialPostToPlatforms(data.postId, session.user.id, data.platforms);
+  return publishSocialPostToPlatforms(data.postId, session.user.id, data.platforms, {
+    isImmediatePublish: true,
+  });
 }
 
 export async function updatePostStatusImpl(data: {

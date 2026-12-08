@@ -14,7 +14,11 @@ import {
   socialConnections,
   socialPosts,
 } from "#/db/schema";
-import { getLegacySocialsDir, readMediaBuffer } from "./media-storage.server";
+import {
+  getLegacySocialsDir,
+  readMediaBuffer,
+  tryNormalizeStorageKey,
+} from "./media-storage.server";
 import {
   computeReleasePhase,
   isFreeDownloadBootleg,
@@ -246,11 +250,21 @@ export function resolvePublicVideoUrl(videoUrl: string): string {
 }
 
 async function loadVideoBuffer(videoUrl: string): Promise<Uint8Array> {
-  if (videoUrl.startsWith("/api/socials/media/")) {
-    return readMediaBuffer(videoUrl);
+  const trimmed = videoUrl.trim();
+  const base = getPublicBaseUrl();
+  const mediaPrefix = `${base}/api/socials/media/`;
+  if (trimmed.startsWith("/api/socials/media/")) {
+    return readMediaBuffer(trimmed);
+  }
+  if (trimmed.startsWith(mediaPrefix)) {
+    return readMediaBuffer(trimmed.slice(base.length));
+  }
+  const ownStorageKey = tryNormalizeStorageKey(trimmed);
+  if (ownStorageKey) {
+    return readMediaBuffer(ownStorageKey);
   }
 
-  const resolvedUrl = resolvePublicVideoUrl(videoUrl);
+  const resolvedUrl = resolvePublicVideoUrl(trimmed);
   const res = await fetch(resolvedUrl);
   if (!res.ok) {
     throw new Error(`Could not fetch video from URL (${res.status}): ${resolvedUrl}`);
@@ -626,6 +640,15 @@ async function publishToTikTok(
       ? "https://open.tiktokapis.com/v2/post/publish/video/init/"
       : "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/";
 
+  // TikTok Content Posting API v2 caps single chunk_size at 64 MiB.
+  // Use a single chunk for videos <= 60 MiB; otherwise 10 MiB chunks with remainder merged
+  // into the final chunk (per TikTok's chunking rules: floor(video_size / chunk_size)).
+  const TIKTOK_SINGLE_CHUNK_MAX = 60 * 1024 * 1024;
+  const TIKTOK_MULTI_CHUNK_SIZE = 10 * 1024 * 1024;
+  const chunkSize = videoSize <= TIKTOK_SINGLE_CHUNK_MAX ? videoSize : TIKTOK_MULTI_CHUNK_SIZE;
+  const totalChunkCount =
+    videoSize <= TIKTOK_SINGLE_CHUNK_MAX ? 1 : Math.max(1, Math.floor(videoSize / chunkSize));
+
   const initPayload =
     mode === "direct"
       ? {
@@ -639,16 +662,16 @@ async function publishToTikTok(
           source_info: {
             source: "FILE_UPLOAD",
             video_size: videoSize,
-            chunk_size: videoSize,
-            total_chunk_count: 1,
+            chunk_size: chunkSize,
+            total_chunk_count: totalChunkCount,
           },
         }
       : {
           source_info: {
             source: "FILE_UPLOAD",
             video_size: videoSize,
-            chunk_size: videoSize,
-            total_chunk_count: 1,
+            chunk_size: chunkSize,
+            total_chunk_count: totalChunkCount,
           },
         };
 
@@ -681,18 +704,26 @@ async function publishToTikTok(
   const uploadUrl = initJson.data.upload_url;
   const publishId = initJson.data.publish_id ?? `tt-${Date.now()}`;
 
-  const uploadRes = await fetch(uploadUrl, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "video/mp4",
-      "Content-Length": String(videoSize),
-      "Content-Range": `bytes 0-${videoSize - 1}/${videoSize}`,
-    },
-    body: Buffer.from(videoBytes),
-  });
+  for (let chunkIdx = 0; chunkIdx < totalChunkCount; chunkIdx++) {
+    const start = chunkIdx * chunkSize;
+    const endExclusive = chunkIdx === totalChunkCount - 1 ? videoSize : start + chunkSize;
+    const slice = videoBytes.subarray(start, endExclusive);
+    const uploadRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "video/mp4",
+        "Content-Length": String(slice.byteLength),
+        "Content-Range": `bytes ${start}-${endExclusive - 1}/${videoSize}`,
+      },
+      body: Buffer.from(slice),
+    });
 
-  if (!uploadRes.ok) {
-    throw new Error(`TikTok binary upload failed (${uploadRes.status})`);
+    if (!uploadRes.ok) {
+      const errText = await uploadRes.text().catch(() => "");
+      throw new Error(
+        `TikTok binary upload failed (${uploadRes.status}${errText ? `: ${errText.slice(0, 180)}` : ""})`,
+      );
+    }
   }
 
   return {
@@ -851,6 +882,7 @@ export async function publishSocialPostToPlatforms(
   postId: string,
   userId: string,
   targetPlatforms?: Array<PublishablePlatform | "instagram_story">,
+  options?: { isImmediatePublish?: boolean },
 ): Promise<{
   deliveries: PlatformDeliveries;
   allSucceeded: boolean;
@@ -888,10 +920,13 @@ export async function publishSocialPostToPlatforms(
     ? buildAutoFirstCommentText({ post, track: linkedTrack, profile })
     : "";
 
-  const platformsToRun: Array<PublishablePlatform | "instagram_story"> =
-    targetPlatforms && targetPlatforms.length > 0
-      ? targetPlatforms
-      : (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
+  const platformsToRun: Array<PublishablePlatform | "instagram_story"> = Array.from(
+    new Set(
+      targetPlatforms && targetPlatforms.length > 0
+        ? targetPlatforms
+        : (post.platforms ?? []).filter(isDirectlyDeliverablePlatform),
+    ),
+  );
 
   if (platformsToRun.length === 0) {
     throw new Error("Select at least one platform (IG Reels, IG Story, TikTok, or YouTube Shorts).");
@@ -899,60 +934,70 @@ export async function publishSocialPostToPlatforms(
 
   const deliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
 
-  for (const platform of platformsToRun) {
-    const connPlatform = platform === "instagram_story" ? "instagram_reels" : platform;
-    const conn = userConnections.find((c) => c.platform === connPlatform);
-    if (!conn) {
-      deliveries[platform] = {
-        status: "failed",
-        error: `No ${connPlatform.replace("_", " ")} account connected in Settings.`,
-        updatedAt: new Date().toISOString(),
-      };
-      continue;
-    }
-
-    try {
-      if (platform === "instagram_reels") {
-        const res = await publishToInstagramReels(post, conn);
-        if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
-          const commentRes = await postInstagramFirstComment({
-            mediaId: res.externalPostId,
-            text: firstCommentMessage,
-            accessToken: conn.accessToken.trim(),
-          });
-          res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
-          res.firstCommentId = commentRes.commentId;
-          res.firstCommentError = commentRes.error;
-        }
-        deliveries[platform] = res;
-      } else if (platform === "instagram_story") {
-        const storyImage = post.thumbnailUrl || post.videoUrl || "";
-        deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
-      } else if (platform === "tiktok") {
-        deliveries[platform] = await publishToTikTok(post, conn);
-      } else if (platform === "youtube_shorts") {
-        const res = await publishToYouTubeShorts(post, conn);
-        if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
-          const freshToken = await ensureFreshYouTubeToken(conn);
-          const commentRes = await postYouTubeFirstComment({
-            videoId: res.externalPostId,
-            text: firstCommentMessage,
-            accessToken: freshToken,
-          });
-          res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
-          res.firstCommentId = commentRes.commentId;
-          res.firstCommentError = commentRes.error;
-        }
-        deliveries[platform] = res;
+  // Publish all target channels in parallel (cuts multi-platform Publish Now latency 2-3x
+  // and prevents slow Instagram container polling from blocking TikTok/YouTube uploads).
+  // Already-delivered channels are safely skipped so retrying a partial publish never double-posts.
+  await Promise.all(
+    platformsToRun.map(async (platform) => {
+      const existingStatus = deliveries[platform]?.status;
+      if (existingStatus === "published" || existingStatus === "inbox_ready") {
+        return;
       }
-    } catch (err) {
-      deliveries[platform] = {
-        status: "failed",
-        error: err instanceof Error ? err.message : "Publishing failed",
-        updatedAt: new Date().toISOString(),
-      };
-    }
-  }
+
+      const connPlatform = platform === "instagram_story" ? "instagram_reels" : platform;
+      const conn = userConnections.find((c) => c.platform === connPlatform);
+      if (!conn) {
+        deliveries[platform] = {
+          status: "failed",
+          error: `No ${connPlatform.replace("_", " ")} account connected in Settings.`,
+          updatedAt: new Date().toISOString(),
+        };
+        return;
+      }
+
+      try {
+        if (platform === "instagram_reels") {
+          const res = await publishToInstagramReels(post, conn);
+          if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
+            const commentRes = await postInstagramFirstComment({
+              mediaId: res.externalPostId,
+              text: firstCommentMessage,
+              accessToken: conn.accessToken.trim(),
+            });
+            res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
+            res.firstCommentId = commentRes.commentId;
+            res.firstCommentError = commentRes.error;
+          }
+          deliveries[platform] = res;
+        } else if (platform === "instagram_story") {
+          const storyImage = post.thumbnailUrl || post.videoUrl || "";
+          deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
+        } else if (platform === "tiktok") {
+          deliveries[platform] = await publishToTikTok(post, conn);
+        } else if (platform === "youtube_shorts") {
+          const res = await publishToYouTubeShorts(post, conn);
+          if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
+            const freshToken = await ensureFreshYouTubeToken(conn);
+            const commentRes = await postYouTubeFirstComment({
+              videoId: res.externalPostId,
+              text: firstCommentMessage,
+              accessToken: freshToken,
+            });
+            res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
+            res.firstCommentId = commentRes.commentId;
+            res.firstCommentError = commentRes.error;
+          }
+          deliveries[platform] = res;
+        }
+      } catch (err) {
+        deliveries[platform] = {
+          status: "failed",
+          error: err instanceof Error ? err.message : "Publishing failed",
+          updatedAt: new Date().toISOString(),
+        };
+      }
+    }),
+  );
 
   const states = platformsToRun.map((p) => deliveries[p]?.status);
   const allTargetPlatforms = (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
@@ -973,21 +1018,41 @@ export async function publishSocialPostToPlatforms(
     post.publishedUrl ||
     null;
 
+  const now = new Date();
+  const hasFutureSlot =
+    post.scheduledFor !== null &&
+    post.scheduledFor !== undefined &&
+    new Date(post.scheduledFor).getTime() > now.getTime();
+
+  // When publishing immediately ("Publish Now") or finishing early before a future slot,
+  // clear the future scheduledFor date so the post does NOT linger on a future calendar day
+  // or block an upcoming cadence slot.
+  const statusUpdates: Record<string, unknown> = {
+    platformDeliveries: deliveries,
+    updatedAt: now,
+  };
+
+  if (allPostPlatformsSucceeded) {
+    statusUpdates.status = "posted";
+    statusUpdates.reviewStatus = "published";
+    statusUpdates.postedAt = now;
+    statusUpdates.autoPublish = false;
+    statusUpdates.publishedUrl = firstPublishedUrl;
+    if (options?.isImmediatePublish || hasFutureSlot) {
+      statusUpdates.scheduledFor = now;
+    }
+  } else if (options?.isImmediatePublish && anySucceeded) {
+    // Partial immediate publish (e.g. IG live, TikTok/YT failed): take it off the future
+    // scheduled slot and disable autoPublish so the user can retry only the failed channels.
+    statusUpdates.autoPublish = false;
+    statusUpdates.scheduledFor = now;
+    statusUpdates.postedAt = post.postedAt ?? now;
+    statusUpdates.publishedUrl = firstPublishedUrl;
+  }
+
   await db
     .update(socialPosts)
-    .set({
-      platformDeliveries: deliveries,
-      ...(allPostPlatformsSucceeded
-        ? {
-            status: "posted",
-            reviewStatus: "published",
-            postedAt: new Date(),
-            autoPublish: false,
-            publishedUrl: firstPublishedUrl,
-          }
-        : {}),
-      updatedAt: new Date(),
-    })
+    .set(statusUpdates)
     .where(eq(socialPosts.id, post.id));
 
   return { deliveries, allSucceeded, anySucceeded };

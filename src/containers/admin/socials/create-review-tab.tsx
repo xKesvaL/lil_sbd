@@ -434,6 +434,22 @@ function ReviewInboxCard({
   const track = catalog.find((c) => c.id === catalogItemId) ?? null;
   const connectedPlatforms = new Set(connections.map((c) => c.platform));
   const linkedSelectedTargets = platforms.filter((p) => connectedPlatforms.has(p));
+  const pendingLinkedTargets = linkedSelectedTargets.filter((p) => {
+    const st = post.platformDeliveries?.[p]?.status;
+    return st !== "published" && st !== "inbox_ready";
+  });
+  const publishTargets =
+    pendingLinkedTargets.length > 0 ? pendingLinkedTargets : linkedSelectedTargets;
+  const deliveryEntries = platforms
+    .map((p) => ({ platform: p, delivery: post.platformDeliveries?.[p] }))
+    .filter(
+      (entry): entry is { platform: PublishablePlatform; delivery: NonNullable<typeof entry.delivery> } =>
+        Boolean(entry.delivery && entry.delivery.status !== "idle" && entry.delivery.status !== "scheduled"),
+    );
+  const failedDeliveryEntries = deliveryEntries.filter((e) => e.delivery.status === "failed");
+  const hasPartialPublish =
+    deliveryEntries.some((e) => e.delivery.status === "published" || e.delivery.status === "inbox_ready") &&
+    pendingLinkedTargets.length > 0;
   const isProcessing = post.reviewStatus === "processing" || Boolean(activeJob);
   const isFailed = post.reviewStatus === "failed";
   const needsFootage = !isStoryPost && !post.videoUrl && !isProcessing && !isFailed;
@@ -588,17 +604,36 @@ function ReviewInboxCard({
     try {
       await saveChanges(true);
       const res = await publishPostNowServerFn({
-        data: { postId: post.id, platforms: linkedSelectedTargets },
+        data: { postId: post.id, platforms: publishTargets },
       });
       await onRefresh();
       setConfirmPublishOpen(false);
       if (res.allSucceeded) {
-        toast.success(`Published "${title}" live!`);
+        const liveLabels = publishTargets.map((p) => PLATFORM_META[p].shortLabel).join(", ");
+        toast.success(`Published "${title}" to ${liveLabels}!`);
       } else if (res.anySucceeded) {
-        toast.success("Published to connected channel(s); check Queue for any errors.");
+        const succeededLabels = publishTargets
+          .filter((p) => {
+            const st = res.deliveries[p]?.status;
+            return st === "published" || st === "inbox_ready";
+          })
+          .map((p) => PLATFORM_META[p].shortLabel);
+        const failedDetails = publishTargets
+          .filter((p) => res.deliveries[p]?.status === "failed")
+          .map((p) => `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error || "Failed"}`);
+        toast.warning(
+          `Published to ${succeededLabels.join(", ")}, but failed on ${failedDetails.join(" • ")}`,
+          { duration: 9000 },
+        );
       } else {
-        const firstErr = Object.values(res.deliveries).find((d) => d?.error)?.error;
-        toast.error(firstErr || "Publishing failed");
+        const failedDetails = publishTargets
+          .map((p) =>
+            res.deliveries[p]?.error
+              ? `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error}`
+              : null,
+          )
+          .filter(Boolean);
+        toast.error(failedDetails.join(" • ") || "Publishing failed", { duration: 8000 });
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Publish failed");
@@ -1737,6 +1772,7 @@ function ReviewInboxCard({
                 const meta = PLATFORM_META[p];
                 const active = platforms.includes(p);
                 const isLinked = connectedPlatforms.has(p);
+                const deliv = post.platformDeliveries?.[p];
                 return (
                   <button
                     key={p}
@@ -1744,9 +1780,13 @@ function ReviewInboxCard({
                     aria-pressed={active}
                     onClick={() => togglePlatform(p)}
                     title={
-                      isLinked
-                        ? `${meta.label} — Connected`
-                        : `${meta.label} — Not connected yet (link in Settings)`
+                      deliv?.error
+                        ? `${meta.label} — Failed: ${deliv.error}`
+                        : deliv?.status === "published" || deliv?.status === "inbox_ready"
+                          ? `${meta.label} — Already delivered`
+                          : isLinked
+                            ? `${meta.label} — Connected`
+                            : `${meta.label} — Not connected yet (link in Settings)`
                     }
                     className={cn(
                       "inline-flex h-8 cursor-pointer items-center gap-1.5 border px-2.5 text-xs font-medium transition-colors",
@@ -1758,7 +1798,17 @@ function ReviewInboxCard({
                     {active ? <IconCheck className="size-3 shrink-0" /> : null}
                     <meta.Icon className="size-3.5 shrink-0" />
                     <span>{meta.shortLabel}</span>
-                    {!isLinked ? (
+                    {deliv?.status === "failed" ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-rose-400"
+                        title={deliv.error || "Publish failed"}
+                      />
+                    ) : deliv?.status === "published" || deliv?.status === "inbox_ready" ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-emerald-400"
+                        title={deliv.status === "inbox_ready" ? "Sent to TikTok Inbox" : "Published live"}
+                      />
+                    ) : !isLinked ? (
                       <span
                         className="size-1.5 shrink-0 rounded-full bg-amber-400"
                         title="Account not connected yet"
@@ -1768,6 +1818,21 @@ function ReviewInboxCard({
                 );
               })}
             </div>
+            {failedDeliveryEntries.length > 0 ? (
+              <div className="space-y-1 border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200">
+                <p className="font-semibold">
+                  {hasPartialPublish
+                    ? "Partial publish — some channels failed (already-live channels won't be double-posted):"
+                    : "Publish error:"}
+                </p>
+                {failedDeliveryEntries.map(({ platform, delivery }) => (
+                  <p key={platform} className="text-rose-100/90">
+                    <span className="font-semibold">{PLATFORM_META[platform].label}:</span>{" "}
+                    {delivery.error || "Publishing failed"}
+                  </p>
+                ))}
+              </div>
+            ) : null}
           </div>
 
           {/* Hashtags Preview + Lightweight Inline Tag Editor */}
@@ -2246,7 +2311,13 @@ function ReviewInboxCard({
                   ) : (
                     <IconRocket className="size-4" />
                   )}
-                  <span>{isPublishing ? "Publishing..." : "Publish Now"}</span>
+                  <span>
+                    {isPublishing
+                      ? "Publishing..."
+                      : hasPartialPublish
+                        ? "Publish Remaining"
+                        : "Publish Now"}
+                  </span>
                 </Button>
               )}
 
@@ -2329,11 +2400,11 @@ function ReviewInboxCard({
       <ConfirmActionDialog
         open={confirmPublishOpen}
         onOpenChange={setConfirmPublishOpen}
-        title="Publish live right now?"
-        description={`This will immediately upload "${title || "this video"}" to ${linkedSelectedTargets
+        title={hasPartialPublish ? "Publish remaining channels now?" : "Publish live right now?"}
+        description={`This will immediately upload "${title || "this video"}" to ${publishTargets
           .map((p) => PLATFORM_META[p].label)
-          .join(", ")} without waiting for the scheduled slot.`}
-        confirmLabel="Publish Now"
+          .join(", ")} without waiting for a scheduled slot.`}
+        confirmLabel={hasPartialPublish ? "Publish Remaining" : "Publish Now"}
         variant="default"
         isPending={isPublishing}
         onConfirm={handlePublishNow}
@@ -2351,6 +2422,8 @@ interface SavedDropPrefs {
   packCount?: PackCountOption;
   selectedPreset?: EditPreset;
   selectedPlatforms?: PublishablePlatform[];
+  /** Connected platforms at the time preferences were last saved, so newly linked channels auto-enable */
+  knownConnectedPlatforms?: PublishablePlatform[];
   fullAutopilot?: boolean;
   verifySyncBeforeEdit?: boolean;
 }
@@ -2501,8 +2574,22 @@ export function CreateReviewTab({
     const savedPlatforms = saved.selectedPlatforms?.filter((p): p is PublishablePlatform =>
       PUBLISHABLE_PLATFORMS.includes(p),
     );
+    const currentConnected = connections
+      .map((c) => c.platform)
+      .filter((p): p is PublishablePlatform => PUBLISHABLE_PLATFORMS.includes(p));
     if (savedPlatforms && savedPlatforms.length > 0) {
-      setSelectedPlatforms(savedPlatforms);
+      // Auto-include any channel connected AFTER preferences were saved (and also upgrade
+      // legacy localStorage snapshots that didn't record knownConnectedPlatforms).
+      const prevKnown = Array.isArray(saved.knownConnectedPlatforms)
+        ? new Set(saved.knownConnectedPlatforms)
+        : null;
+      const newlyConnected = prevKnown
+        ? currentConnected.filter((p) => !prevKnown.has(p))
+        : currentConnected;
+      const merged = Array.from(new Set([...savedPlatforms, ...newlyConnected]));
+      setSelectedPlatforms(merged);
+    } else if (currentConnected.length > 0) {
+      setSelectedPlatforms(currentConnected);
     }
     prefsHydratedRef.current = true;
 
@@ -2538,6 +2625,9 @@ export function CreateReviewTab({
   useEffect(() => {
     if (!prefsHydratedRef.current || typeof window === "undefined") return;
     try {
+      const knownConnectedPlatforms = connections
+        .map((c) => c.platform)
+        .filter((p): p is PublishablePlatform => PUBLISHABLE_PLATFORMS.includes(p));
       const prefs: SavedDropPrefs = {
         selectedTrackId,
         ingestMode,
@@ -2545,6 +2635,7 @@ export function CreateReviewTab({
         packCount,
         selectedPreset,
         selectedPlatforms,
+        knownConnectedPlatforms,
         fullAutopilot,
         verifySyncBeforeEdit,
       };
@@ -2559,6 +2650,7 @@ export function CreateReviewTab({
     packCount,
     selectedPreset,
     selectedPlatforms,
+    connections,
     fullAutopilot,
     verifySyncBeforeEdit,
   ]);

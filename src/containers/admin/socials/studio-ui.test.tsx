@@ -5,6 +5,7 @@ import type {
   ArtistCatalogItemRecord,
   ArtistProfileRecord,
   ReleaseCampaignRecord,
+  SocialPostRecord,
 } from "#/db/schema";
 
 const mockRunReadinessProbes = vi.fn();
@@ -32,18 +33,32 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("#/server/socials", () => ({
   analyzeAllCatalogTracksServerFn: vi.fn(),
   analyzeCatalogTrackServerFn: vi.fn(),
+  approveAllReviewPostsServerFn: vi.fn(),
+  approveReviewPostServerFn: vi.fn(),
+  createAutoEditPostServerFn: vi.fn(),
+  createAutopilotDraftServerFn: vi.fn(),
+  createContentPackServerFn: vi.fn(),
   createHashtagPresetServerFn: vi.fn(),
   deleteCampaignServerFn: vi.fn(),
   deleteCatalogItemServerFn: vi.fn(),
   deleteHashtagPresetServerFn: vi.fn(),
+  deleteSocialPostServerFn: vi.fn(),
   deleteStoredMediaServerFn: (...args: unknown[]) => mockDeleteStoredMedia(...args),
   disconnectSocialAccountServerFn: vi.fn(),
   generatePromoStoryCardServerFn: (...args: unknown[]) => mockGeneratePromoStory(...args),
   generateReleaseCampaignServerFn: (...args: unknown[]) => mockGenerateRollout(...args),
   listStoredMediaServerFn: (...args: unknown[]) => mockListStoredMedia(...args),
+  previewSyncRawClipsServerFn: vi.fn(),
+  publishPostNowServerFn: vi.fn(),
   publishPromoStoryToInstagramServerFn: vi.fn(),
+  rebalanceAutopilotQueueServerFn: vi.fn(),
+  rerenderPostServerFn: vi.fn(),
+  rerollPostCopyServerFn: vi.fn(),
+  rerollPostEditServerFn: vi.fn(),
+  retryFailedPublishServerFn: vi.fn(),
   runMediaCleanupNowServerFn: vi.fn(),
   runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
+  saveRawClipToVaultServerFn: vi.fn(),
   sendWeeklyDigestNowServerFn: vi.fn(),
   syncLilSbdCatalogServerFn: vi.fn().mockResolvedValue({ syncedCount: 0 }),
   testDiscordWebhookServerFn: vi.fn(),
@@ -53,12 +68,15 @@ vi.mock("#/server/socials", () => ({
   updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
   updateHashtagPresetServerFn: vi.fn(),
+  updateReviewPostServerFn: vi.fn(),
   updateTrackAudioMetadataServerFn: vi.fn(),
   updateTrackReleaseMetaServerFn: vi.fn(),
   upsertCatalogItemServerFn: vi.fn(),
   upsertSocialConnectionServerFn: vi.fn(),
 }));
 
+import { AutopilotQueueTab } from "./autopilot-queue-tab";
+import { CreateReviewTab } from "./create-review-tab";
 import { ReleasesTab } from "./releases-tab";
 import { SafeZoneOverlay, WaveformTrimScrubber } from "./review-visual-tools";
 import { StudioSelect } from "./studio-ui";
@@ -571,5 +589,175 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
 
     fireEvent.click(screen.getByTitle(/Snap to Main Zaag Drop/i));
     expect(onSnapDrop).toHaveBeenCalledWith(38.5);
+  });
+
+  it("auto-enables newly connected TikTok & YouTube Shorts even when legacy localStorage only had Instagram selected", async () => {
+    window.localStorage.setItem(
+      "lil-sbd:studio-drop-prefs:v1",
+      JSON.stringify({ selectedPlatforms: ["instagram_reels"] }),
+    );
+
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[]}
+        rawClips={[]}
+        brollClips={[]}
+        connections={[
+          {
+            id: "c-ig",
+            platform: "instagram_reels",
+            accountName: "@lilsbd",
+            externalAccountId: "ig-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: {},
+            updatedAt: NOW,
+          },
+          {
+            id: "c-tt",
+            platform: "tiktok",
+            accountName: "@lilsbd",
+            externalAccountId: "tt-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: { tiktokPostMode: "inbox" },
+            updatedAt: NOW,
+          },
+          {
+            id: "c-yt",
+            platform: "youtube_shorts",
+            accountName: "LIL SBD",
+            externalAccountId: "yt-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: { youtubePrivacy: "public" },
+            updatedAt: NOW,
+          },
+        ]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      const igBtn = screen.getByRole("button", { name: /^IG Reel$/i });
+      const ttBtn = screen.getByRole("button", { name: /^TikTok$/i });
+      const ytBtn = screen.getByRole("button", { name: /^YT Short$/i });
+      expect(igBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(ttBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(ytBtn.getAttribute("aria-pressed")).toBe("true");
+    });
+
+    window.localStorage.removeItem("lil-sbd:studio-drop-prefs:v1");
+  });
+
+  it("places immediately-published posts on their postedAt date on the calendar instead of a stale future scheduledFor slot", () => {
+    const today = new Date();
+    const todayMidday = new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 12, 0, 0),
+    );
+    const futureDay = new Date(todayMidday.getTime() + 3 * 86_400_000);
+    // Keep both dates inside the current displayed month (if near end of month, pick 3 days ago as postedAt and today as scheduledFor)
+    const inSameMonth = futureDay.getUTCMonth() === todayMidday.getUTCMonth();
+    const postedDate = inSameMonth
+      ? todayMidday
+      : new Date(todayMidday.getTime() - 3 * 86_400_000);
+    const staleScheduledDate = inSameMonth ? futureDay : todayMidday;
+
+    const postedPost: SocialPostRecord = {
+      id: "post-pub-now",
+      userId: "u1",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "Live Immediately Clip",
+      status: "posted",
+      reviewStatus: "published",
+      editMode: "multi_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: staleScheduledDate,
+      postedAt: postedDate,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/live.mp4",
+      videoFileName: "live.mp4",
+      videoSizeBytes: 5_000_000,
+      thumbnailUrl: null,
+      autoPublish: false,
+      platformDeliveries: {
+        instagram_reels: { status: "published", updatedAt: postedDate.toISOString() },
+        tiktok: { status: "inbox_ready", updatedAt: postedDate.toISOString() },
+        youtube_shorts: { status: "published", updatedAt: postedDate.toISOString() },
+      },
+      editRecipe: null,
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Live now",
+      captionFr: "Live now",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: null,
+      preFlightChecklist: null,
+      publishedUrl: "https://www.instagram.com/reel/live/",
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: postedDate,
+      updatedAt: postedDate,
+    };
+
+    render(
+      <AutopilotQueueTab
+        profile={MOCK_PROFILE}
+        posts={[postedPost]}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        recentJobs={[]}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    const postedDayLabel = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric",
+    }).format(postedDate);
+    const staleDayLabel = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric",
+    }).format(staleScheduledDate);
+
+    // Calendar cell for postedAt has 1 post; stale future scheduledFor cell has 0 posts
+    expect(
+      screen.getByRole("button", { name: new RegExp(`${postedDayLabel} — 1 post`, "i") }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: new RegExp(`${staleDayLabel} — 1 post`, "i") }),
+    ).toBeNull();
   });
 });

@@ -240,4 +240,178 @@ describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story 
     expect(storyResult.deliveries.instagram_story?.status).toBe("published");
     expect(apiLog.some((c) => c.body?.includes("media_type=STORIES"))).toBe(true);
   });
+
+  it("Publish Now dispatches IG + TikTok + YT Shorts in parallel, clears future scheduledFor off the calendar, and skips already-live channels on partial retry", async () => {
+    await ensureSchemaInitialized();
+    process.env.PUBLIC_APP_URL = "https://lilsbd.com";
+
+    const userId = `u-now-${Date.now()}`;
+    const postId = `post-now-${Date.now()}`;
+    const futureSlot = new Date(Date.now() + 4 * 86_400_000);
+
+    await db.insert(user).values({
+      id: userId,
+      name: "LIL SBD",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+    });
+    await db.insert(artistProfiles).values({
+      id: `prof-${userId}`,
+      userId,
+      stageName: "LIL SBD",
+      defaultBioLink: "https://lilsbd.com",
+      autoFirstComment: false,
+    });
+    await db.insert(socialConnections).values([
+      {
+        id: `conn-${userId}-ig`,
+        userId,
+        platform: "instagram_reels",
+        accountName: "@lilsbd",
+        externalAccountId: "ig-biz-777",
+        accessToken: "ig-token",
+        metadata: {},
+      },
+      {
+        id: `conn-${userId}-tt`,
+        userId,
+        platform: "tiktok",
+        accountName: "@lilsbd",
+        externalAccountId: "tt-open-777",
+        accessToken: "tt-token",
+        metadata: { tiktokPostMode: "inbox" },
+      },
+      {
+        id: `conn-${userId}-yt`,
+        userId,
+        platform: "youtube_shorts",
+        accountName: "LIL SBD",
+        externalAccountId: "UC777",
+        accessToken: "yt-token",
+        metadata: { youtubePrivacy: "public" },
+      },
+    ]);
+
+    const storedVideo = await putMediaObject(
+      buildStorageKey("rendered", "publish-now-clip.mp4"),
+      new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]),
+      "video/mp4",
+    );
+    createdMediaKeys.push(storedVideo.key);
+
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      title: "Immediate Multi-Channel Drop",
+      status: "ready",
+      reviewStatus: "needs_review",
+      autoPublish: true,
+      scheduledFor: futureSlot,
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      videoUrl: storedVideo.publicUrl,
+      captionEn: "Full send",
+      hashtags: ["#uptempohardcore"],
+      autoFirstComment: false,
+      platformDeliveries: {},
+    });
+
+    let igPublishCalls = 0;
+    let failTikTokOnce = true;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/ig-biz-777/media") && !url.includes("media_publish")) {
+          igPublishCalls++;
+          return new Response(JSON.stringify({ id: "ig-c-1" }), { status: 200 });
+        }
+        if (url.includes("fields=status_code")) {
+          return new Response(JSON.stringify({ status_code: "FINISHED" }), { status: 200 });
+        }
+        if (url.includes("/ig-biz-777/media_publish")) {
+          return new Response(JSON.stringify({ id: "ig-p-1" }), { status: 200 });
+        }
+        if (url.includes("fields=permalink")) {
+          return new Response(JSON.stringify({ permalink: "https://www.instagram.com/reel/p1/" }), {
+            status: 200,
+          });
+        }
+        if (url.includes("open.tiktokapis.com/v2/post/publish/inbox/video/init")) {
+          if (failTikTokOnce) {
+            failTikTokOnce = false;
+            return new Response(
+              JSON.stringify({ error: { code: "rate_limit", message: "Temporary TikTok error" } }),
+              { status: 429 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                publish_id: "tt-pub-1",
+                upload_url: "https://upload.tiktokapis.com/video/1",
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === "https://upload.tiktokapis.com/video/1") {
+          return new Response("", { status: 201 });
+        }
+        if (url.includes("upload/youtube/v3/videos?uploadType=resumable")) {
+          return new Response("", {
+            status: 200,
+            headers: { location: "https://upload.googleapis.com/yt/1" },
+          });
+        }
+        if (url === "https://upload.googleapis.com/yt/1") {
+          return new Response(JSON.stringify({ id: "yt-vid-1" }), { status: 200 });
+        }
+        return new Response("Not Found", { status: 404 });
+      }),
+    );
+
+    // Attempt 1: Publish Now -> IG & YouTube succeed, TikTok temporarily fails
+    const firstTry = await publishSocialPostToPlatforms(
+      postId,
+      userId,
+      ["instagram_reels", "tiktok", "youtube_shorts"],
+      { isImmediatePublish: true },
+    );
+    expect(firstTry.anySucceeded).toBe(true);
+    expect(firstTry.allSucceeded).toBe(false);
+    expect(firstTry.deliveries.instagram_reels?.status).toBe("published");
+    expect(firstTry.deliveries.youtube_shorts?.status).toBe("published");
+    expect(firstTry.deliveries.tiktok?.status).toBe("failed");
+    expect(igPublishCalls).toBe(1);
+
+    // Even on partial Publish Now, the future calendar slot MUST be cleared & autoPublish turned off
+    const [afterPartial] = await db
+      .select()
+      .from(socialPosts)
+      .where(eq(socialPosts.id, postId))
+      .limit(1);
+    expect(afterPartial?.autoPublish).toBe(false);
+    expect(afterPartial?.scheduledFor?.getTime()).toBeLessThan(Date.now() + 10_000);
+
+    // Attempt 2: Retrying Publish Now MUST skip already-live IG & YT (no double-post!) and finish TikTok
+    const secondTry = await publishSocialPostToPlatforms(
+      postId,
+      userId,
+      ["instagram_reels", "tiktok", "youtube_shorts"],
+      { isImmediatePublish: true },
+    );
+    expect(secondTry.allSucceeded).toBe(true);
+    expect(secondTry.deliveries.tiktok?.status).toBe("inbox_ready");
+    expect(igPublishCalls).toBe(1); // Instagram was NOT double-posted!
+
+    const [afterComplete] = await db
+      .select()
+      .from(socialPosts)
+      .where(eq(socialPosts.id, postId))
+      .limit(1);
+    expect(afterComplete?.status).toBe("posted");
+    expect(afterComplete?.reviewStatus).toBe("published");
+    expect(afterComplete?.scheduledFor?.getTime()).toBeLessThan(Date.now() + 10_000);
+  });
 });

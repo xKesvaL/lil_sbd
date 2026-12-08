@@ -182,7 +182,7 @@ export function AutopilotQueueTab({
       return;
     }
     const connectedSet = new Set(connections.map((c) => c.platform));
-    const targets: Array<PublishablePlatform | "instagram_story"> = isStoryPost
+    const allLinkedTargets: Array<PublishablePlatform | "instagram_story"> = isStoryPost
       ? connectedSet.has("instagram_reels")
         ? ["instagram_story"]
         : []
@@ -191,6 +191,11 @@ export function AutopilotQueueTab({
             PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform) &&
             connectedSet.has(p as PublishablePlatform),
         );
+    const pendingTargets = allLinkedTargets.filter((p) => {
+      const st = post.platformDeliveries?.[p]?.status;
+      return st !== "published" && st !== "inbox_ready";
+    });
+    const targets = pendingTargets.length > 0 ? pendingTargets : allLinkedTargets;
     if (targets.length === 0) {
       toast.error("Connect at least one target channel in Settings first.", {
         action: {
@@ -214,12 +219,31 @@ export function AutopilotQueueTab({
       await onRefresh();
       setPostToPublish(null);
       if (res.allSucceeded) {
-        toast.success(`Published "${post.title}" live!`);
+        const liveLabels = targets.map((p) => PLATFORM_META[p].shortLabel).join(", ");
+        toast.success(`Published "${post.title}" to ${liveLabels}!`);
       } else if (res.anySucceeded) {
-        toast.success("Published to connected channels (see per-channel status).");
+        const succeededLabels = targets
+          .filter((p) => {
+            const st = res.deliveries[p]?.status;
+            return st === "published" || st === "inbox_ready";
+          })
+          .map((p) => PLATFORM_META[p].shortLabel);
+        const failedDetails = targets
+          .filter((p) => res.deliveries[p]?.status === "failed")
+          .map((p) => `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error || "Failed"}`);
+        toast.warning(
+          `Published to ${succeededLabels.join(", ")}, but failed on ${failedDetails.join(" • ")}`,
+          { duration: 9000 },
+        );
       } else {
-        const firstErr = Object.values(res.deliveries).find((d) => d?.error)?.error;
-        toast.error(firstErr || "Publishing failed");
+        const failedDetails = targets
+          .map((p) =>
+            res.deliveries[p]?.error
+              ? `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error}`
+              : null,
+          )
+          .filter(Boolean);
+        toast.error(failedDetails.join(" • ") || "Publishing failed", { duration: 8000 });
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Publishing failed");
@@ -349,10 +373,16 @@ export function AutopilotQueueTab({
   const isCurrentMonth =
     year === todayY && month === (todayM ? todayM - 1 : new Date().getUTCMonth());
 
+  const getCalendarDateForPost = (p: SocialPostRecord) =>
+    p.status === "posted" || p.reviewStatus === "published"
+      ? p.postedAt || p.scheduledFor
+      : p.scheduledFor;
+
   const getPostsForDate = (dateStr: string) =>
     posts.filter((p) => {
-      if (!p.scheduledFor) return false;
-      return getStudioDateKey(p.scheduledFor, studioTz) === dateStr;
+      const effectiveDate = getCalendarDateForPost(p);
+      if (!effectiveDate) return false;
+      return getStudioDateKey(effectiveDate, studioTz) === dateStr;
     });
 
   const selectedDayPosts = selectedDateStr ? getPostsForDate(selectedDateStr) : [];
@@ -1021,7 +1051,8 @@ export function AutopilotQueueTab({
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-semibold text-foreground">{p.title}</p>
                         <p className="text-xs text-muted-foreground">
-                          {formatStudioDateTime(p.scheduledFor, studioTz)}
+                          {p.status === "posted" ? "Published " : ""}
+                          {formatStudioDateTime(getCalendarDateForPost(p), studioTz)}
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
