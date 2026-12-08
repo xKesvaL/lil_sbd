@@ -45,6 +45,7 @@ import type {
   SocialBrollClipRecord,
   SocialPostRecord,
   SocialRawClipRecord,
+  TrackAudioAnalysis,
 } from "#/db/schema";
 import { cn } from "#/lib/utils";
 import {
@@ -54,6 +55,7 @@ import {
   createAutopilotDraftServerFn,
   createContentPackServerFn,
   deleteSocialPostServerFn,
+  previewSyncRawClipsServerFn,
   publishPostNowServerFn,
   rerenderPostServerFn,
   rerollPostCopyServerFn,
@@ -77,6 +79,7 @@ import {
   WaveformTrimScrubber,
 } from "./review-visual-tools";
 import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
+import { PreEditSyncStudio, type StagedSyncClip } from "./pre-edit-sync-studio";
 import {
   InAppCameraStudio,
   type PackCountOption,
@@ -133,9 +136,15 @@ interface CreateReviewTabProps {
 }
 
 const PRESET_LABELS: Record<EditPreset, { label: string; hint: string }> = {
-  subtle: { label: "Subtle", hint: "Light beat zoom + clean grade" },
-  punchy: { label: "Punchy", hint: "Beat zooms + kick shakes + drop flash" },
-  hard: { label: "Hard", hint: "Half-bar zaag shakes + heavy drop punch" },
+  subtle: { label: "Subtle", hint: "Clean bar punch-zooms, gentle handheld drift & soft vignette" },
+  punchy: {
+    label: "Punchy",
+    hint: "Half-bar drop zooms, real kick shakes, Dutch-tilt hits & drop flash",
+  },
+  hard: {
+    label: "Hard",
+    hint: "Kinetic zooms, virtual lens punch-ins, Dutch-tilt kicks, shakes & lighting pump",
+  },
 };
 
 function formatSlot(dateLike?: Date | string | null): string {
@@ -292,6 +301,16 @@ function ReviewInboxCard({
       ? primaryClip.detectedOffsetSec.toFixed(2)
       : "",
   );
+  const [tweakClipOffsets, setTweakClipOffsets] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const c of postRawClips) {
+      map[c.id] =
+        c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+          ? c.detectedOffsetSec.toFixed(2)
+          : "0.00";
+    }
+    return map;
+  });
   const [tweakStartSec, setTweakStartSec] = useState<string>(
     post.editRecipe ? post.editRecipe.masterStartSec.toFixed(1) : "",
   );
@@ -401,11 +420,24 @@ function ReviewInboxCard({
     }
   }, [post.editRecipe]);
 
+  const clipOffsetsSignature = postRawClips
+    .map((c) => `${c.id}:${c.detectedOffsetSec ?? ""}`)
+    .join("|");
+
   useEffect(() => {
     if (primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined) {
       setTweakOffsetSec(primaryClip.detectedOffsetSec.toFixed(2));
     }
-  }, [primaryClip?.detectedOffsetSec]);
+    const nextMap: Record<string, string> = {};
+    for (const c of postRawClips) {
+      nextMap[c.id] =
+        c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+          ? c.detectedOffsetSec.toFixed(2)
+          : "0.00";
+    }
+    setTweakClipOffsets(nextMap);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [primaryClip?.detectedOffsetSec, clipOffsetsSignature]);
 
   const track = catalog.find((c) => c.id === catalogItemId) ?? null;
   const connectedPlatforms = new Set(connections.map((c) => c.platform));
@@ -485,6 +517,19 @@ function ReviewInboxCard({
       const parsedDuration =
         tweakDurationSec.trim() !== "" ? Number(tweakDurationSec) : undefined;
 
+      const overrideClipOffsets: Record<string, number> = {};
+      if (postRawClips.length > 1) {
+        for (const c of postRawClips) {
+          const rawVal = tweakClipOffsets[c.id];
+          if (rawVal !== undefined && rawVal.trim() !== "") {
+            const num = Number(rawVal);
+            if (Number.isFinite(num) && num >= 0) {
+              overrideClipOffsets[c.id] = num;
+            }
+          }
+        }
+      }
+
       await rerenderPostServerFn({
         data: {
           postId: post.id,
@@ -493,6 +538,7 @@ function ReviewInboxCard({
           ...(parsedOffset !== undefined && Number.isFinite(parsedOffset)
             ? { overrideOffsetSec: parsedOffset }
             : {}),
+          ...(Object.keys(overrideClipOffsets).length > 0 ? { overrideClipOffsets } : {}),
           ...(parsedStart !== undefined && Number.isFinite(parsedStart)
             ? { overrideMasterStartSec: parsedStart }
             : {}),
@@ -1849,14 +1895,22 @@ function ReviewInboxCard({
                         htmlFor={`${idPrefix}-offset`}
                         className="block text-xs font-semibold text-muted-foreground"
                       >
-                        Sync Offset (sec)
+                        {postRawClips.length > 1 ? "Angle 1 Sync (sec)" : "Sync Offset (sec)"}
                       </label>
                       <input
                         id={`${idPrefix}-offset`}
                         type="number"
                         step="0.05"
                         value={tweakOffsetSec}
-                        onChange={(e) => setTweakOffsetSec(e.target.value)}
+                        onChange={(e) => {
+                          setTweakOffsetSec(e.target.value);
+                          if (primaryClip) {
+                            setTweakClipOffsets((prev) => ({
+                              ...prev,
+                              [primaryClip.id]: e.target.value,
+                            }));
+                          }
+                        }}
                         className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                       />
                       <p className="mt-0.5 text-[0.68rem] text-muted-foreground">
@@ -1903,6 +1957,83 @@ function ReviewInboxCard({
                       </p>
                     </div>
                   </div>
+
+                  {postRawClips.length > 1 ? (
+                    <div className="space-y-2 border border-border/60 bg-background/45 p-2.5">
+                      <p className="text-[0.7rem] font-semibold text-muted-foreground">
+                        Per-Angle Sync Offsets (adjust any low-volume angle &amp; Re-Render)
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {postRawClips.map((clip, idx) => {
+                          const valStr =
+                            tweakClipOffsets[clip.id] ??
+                            (clip.detectedOffsetSec !== null && clip.detectedOffsetSec !== undefined
+                              ? clip.detectedOffsetSec.toFixed(2)
+                              : "0.00");
+                          const confPct =
+                            clip.syncConfidence !== null && clip.syncConfidence !== undefined
+                              ? Math.round(clip.syncConfidence * 100)
+                              : null;
+                          const setClipVal = (nextStr: string) => {
+                            setTweakClipOffsets((prev) => ({ ...prev, [clip.id]: nextStr }));
+                            if (idx === 0) setTweakOffsetSec(nextStr);
+                          };
+                          return (
+                            <div
+                              key={clip.id}
+                              className="flex flex-wrap items-center justify-between gap-1.5 border border-border/50 bg-card/50 px-2 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold text-foreground">
+                                  Angle {idx + 1}
+                                </span>
+                                {confPct !== null ? (
+                                  <span
+                                    className={cn(
+                                      "ml-1.5 font-mono text-[0.65rem]",
+                                      confPct < 35 ? "text-amber-300" : "text-emerald-300",
+                                    )}
+                                  >
+                                    ({confPct}%)
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = Number(valStr) || 0;
+                                    setClipVal(Math.max(0, cur - 0.1).toFixed(2));
+                                  }}
+                                  className="h-6 cursor-pointer border border-border/75 bg-background/70 px-1.5 font-mono text-[0.65rem] hover:border-violet-400"
+                                >
+                                  -.1
+                                </button>
+                                <input
+                                  type="number"
+                                  aria-label={`Angle ${idx + 1} sync offset seconds`}
+                                  step="0.05"
+                                  value={valStr}
+                                  onChange={(e) => setClipVal(e.target.value)}
+                                  className="h-6 w-16 border border-border/75 bg-background px-1.5 font-mono text-[0.7rem] text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = Number(valStr) || 0;
+                                    setClipVal((cur + 0.1).toFixed(2));
+                                  }}
+                                  className="h-6 cursor-pointer border border-border/75 bg-background/70 px-1.5 font-mono text-[0.65rem] hover:border-violet-400"
+                                >
+                                  +.1
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {track?.audioAnalysis?.drops?.length ? (
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -2219,6 +2350,7 @@ interface SavedDropPrefs {
   selectedPreset?: EditPreset;
   selectedPlatforms?: PublishablePlatform[];
   fullAutopilot?: boolean;
+  verifySyncBeforeEdit?: boolean;
 }
 
 const PACK_COUNT_OPTIONS: PackCountOption[] = ["auto", 2, 4, 6, 8];
@@ -2266,6 +2398,14 @@ export function CreateReviewTab({
     profile.defaultEditPreset || "punchy",
   );
   const [fullAutopilot, setFullAutopilot] = useState<boolean>(Boolean(profile.fullAutopilot));
+  const [verifySyncBeforeEdit, setVerifySyncBeforeEdit] = useState<boolean>(false);
+  const [stagedSyncSession, setStagedSyncSession] = useState<{
+    track: ArtistCatalogItemRecord;
+    trackAnalysis: TrackAudioAnalysis;
+    behavior: StudioOutputBehavior;
+    clips: StagedSyncClip[];
+  } | null>(null);
+  const [isSubmittingStagedSync, setIsSubmittingStagedSync] = useState(false);
   const [selectedPlatforms, setSelectedPlatforms] = useState<PublishablePlatform[]>(() => {
     const connected = connections.map((c) => c.platform);
     if (connected.length > 0) return connected;
@@ -2352,6 +2492,9 @@ export function CreateReviewTab({
     if (typeof saved.fullAutopilot === "boolean") {
       setFullAutopilot(saved.fullAutopilot);
     }
+    if (typeof saved.verifySyncBeforeEdit === "boolean") {
+      setVerifySyncBeforeEdit(saved.verifySyncBeforeEdit);
+    }
     const savedPlatforms = saved.selectedPlatforms?.filter((p): p is PublishablePlatform =>
       PUBLISHABLE_PLATFORMS.includes(p),
     );
@@ -2400,6 +2543,7 @@ export function CreateReviewTab({
         selectedPreset,
         selectedPlatforms,
         fullAutopilot,
+        verifySyncBeforeEdit,
       };
       window.localStorage.setItem(DROP_PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
@@ -2413,6 +2557,7 @@ export function CreateReviewTab({
     selectedPreset,
     selectedPlatforms,
     fullAutopilot,
+    verifySyncBeforeEdit,
   ]);
 
   const reviewPosts = posts.filter(
@@ -2851,6 +2996,97 @@ export function CreateReviewTab({
     );
   };
 
+  const submitSyncedAutoEditClips = async (
+    targetTrack: ArtistCatalogItemRecord,
+    behavior: StudioOutputBehavior,
+    clips: StagedSyncClip[],
+  ): Promise<number> => {
+    const rawClipPayloads = clips.map((c) => ({
+      storageKey: c.storageKey,
+      fileName: c.fileName,
+      sizeBytes: c.sizeBytes,
+      durationSec: c.durationSec ?? null,
+      width: c.width ?? null,
+      height: c.height ?? null,
+      fps: c.fps ?? null,
+      detectedOffsetSec: c.detectedOffsetSec,
+      syncConfidence: c.syncConfidence,
+    }));
+
+    if (behavior === "pack" && rawClipPayloads.length <= 6) {
+      const res = await createContentPackServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: rawClipPayloads,
+          packCount,
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      toast.success(
+        `Queued Content Pack: ${res.count} distinct videos from ${rawClipPayloads.length} synced clip${rawClipPayloads.length > 1 ? "s" : ""} of ${targetTrack.title}.`,
+      );
+      return res.count;
+    }
+
+    if (behavior === "mashup" && rawClipPayloads.length >= 2 && rawClipPayloads.length <= 6) {
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: rawClipPayloads,
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      toast.success(
+        fullAutopilot
+          ? `Queued ${rawClipPayloads.length}-angle mashup on Full Autopilot.`
+          : `Queued ${rawClipPayloads.length}-angle beat-cut mashup (${PRESET_LABELS[selectedPreset].label}) for ${targetTrack.title}.`,
+      );
+      return 1;
+    }
+
+    let created = 0;
+    for (const clip of rawClipPayloads) {
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: [clip],
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      created++;
+    }
+    toast.success(
+      fullAutopilot
+        ? `Queued ${created} clip(s) on Full Autopilot.`
+        : `Queued ${PRESET_LABELS[selectedPreset].label} edit for ${created} synced clip(s).`,
+    );
+    return created;
+  };
+
+  const handleConfirmStagedSync = async () => {
+    if (!stagedSyncSession) return;
+    setIsSubmittingStagedSync(true);
+    try {
+      await submitSyncedAutoEditClips(
+        stagedSyncSession.track,
+        stagedSyncSession.behavior,
+        stagedSyncSession.clips,
+      );
+      setStagedSyncSession(null);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not queue synced edit");
+    } finally {
+      setIsSubmittingStagedSync(false);
+    }
+  };
+
   const handleFilesSelected = async (files: FileList | File[]) => {
     const videoFiles = Array.from(files).filter(
       (f) => f.type.startsWith("video/") || /\.(mp4|mov|m4v|webm)$/i.test(f.name),
@@ -2917,12 +3153,12 @@ export function CreateReviewTab({
     };
 
     try {
-      if ((isContentPack || isMultiTakeMashup) && selectedTrack) {
+      if (useAutoEdit && selectedTrack) {
         const uploadedTakes: Array<{
           storageKey: string;
           fileName: string;
           sizeBytes: number;
-          durationSec?: number | null;
+          durationSec: number | null;
           width?: number | null;
           height?: number | null;
           fps?: number | null;
@@ -2930,7 +3166,10 @@ export function CreateReviewTab({
 
         for (let i = 0; i < videoFiles.length; i++) {
           const file = videoFiles[i]!;
-          const prefix = `Take ${i + 1}/${videoFiles.length}${isContentPack ? " (Content Pack)" : " (Mashup)"}: ${file.name}`;
+          const prefix =
+            videoFiles.length > 1
+              ? `Take ${i + 1}/${videoFiles.length}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${file.name}`
+              : file.name;
           setUploadProgressPct(0);
           setUploadCountText(`${prefix} — Checking video...`);
           const json = await uploadMediaWithOptimization<RawUploadApiResult>({
@@ -2943,7 +3182,7 @@ export function CreateReviewTab({
             onProgress: bindProgress(prefix),
           });
           if (!json?.storageKey) {
-            throw new Error(`Failed to upload take ${file.name}`);
+            throw new Error(`Failed to upload clip ${file.name}`);
           }
           uploadedTakes.push({
             storageKey: json.storageKey,
@@ -2956,38 +3195,60 @@ export function CreateReviewTab({
           });
         }
 
-        if (isContentPack) {
-          const res = await createContentPackServerFn({
-            data: {
-              catalogItemId: selectedTrack.id,
-              rawClips: uploadedTakes,
-              packCount,
-              preset: selectedPreset,
-              platforms: selectedPlatforms,
-              fullAutopilot,
-            },
+        // Pre-edit acoustic sync check across uploaded takes BEFORE starting renders
+        setUploadProgressPct(100);
+        setUploadCountText(
+          uploadedTakes.length > 1
+            ? `Checking acoustic sync across ${uploadedTakes.length} angles...`
+            : `Checking acoustic sync to ${selectedTrack.title}...`,
+        );
+        setUploadStageSubtext("Detecting beat alignment so low-volume angles can be synced first...");
+
+        const syncCheck = await previewSyncRawClipsServerFn({
+          data: {
+            catalogItemId: selectedTrack.id,
+            clips: uploadedTakes.map((t) => ({
+              storageKey: t.storageKey,
+              durationSec: t.durationSec,
+            })),
+          },
+        });
+
+        const stagedClips: StagedSyncClip[] = uploadedTakes.map((t, idx) => {
+          const s = syncCheck.results[idx];
+          return {
+            ...t,
+            detectedOffsetSec: s?.offsetSec ?? 0,
+            syncConfidence: s?.confidence ?? 0.15,
+            method: s?.method ?? "drop_snap_fallback",
+            audioRmsDb: s?.audioRmsDb ?? -60,
+            needsManualSync: s?.needsManualSync ?? true,
+          };
+        });
+
+        const lowAudioAngles = stagedClips
+          .map((c, idx) => (c.needsManualSync ? `Angle ${idx + 1}` : null))
+          .filter((v): v is string => Boolean(v));
+
+        if (verifySyncBeforeEdit || lowAudioAngles.length > 0) {
+          setStagedSyncSession({
+            track: selectedTrack,
+            trackAnalysis: syncCheck.trackAnalysis,
+            behavior: multiFileBehavior,
+            clips: stagedClips,
           });
-          createdCount += res.count;
-          toast.success(
-            `Queued Content Pack: ${res.count} distinct videos from ${uploadedTakes.length} clip${uploadedTakes.length > 1 ? "s" : ""} of ${selectedTrack.title}.`,
+          toast.info(
+            lowAudioAngles.length > 0
+              ? `${lowAudioAngles.join(", ")} had low music audio — sync it to ${selectedTrack.title} below before starting the edit.`
+              : `Sync preview ready — verify alignment below, then start your edit.`,
           );
           return;
         }
 
-        await createAutoEditPostServerFn({
-          data: {
-            catalogItemId: selectedTrack.id,
-            rawClips: uploadedTakes,
-            preset: selectedPreset,
-            platforms: selectedPlatforms,
-            fullAutopilot,
-          },
-        });
-        createdCount++;
-        toast.success(
-          fullAutopilot
-            ? `Queued ${uploadedTakes.length}-angle mashup on Full Autopilot.`
-            : `Queued ${uploadedTakes.length}-angle beat-cut mashup (${PRESET_LABELS[selectedPreset].label}) for ${selectedTrack.title}.`,
+        createdCount += await submitSyncedAutoEditClips(
+          selectedTrack,
+          multiFileBehavior,
+          stagedClips,
         );
         return;
       }
@@ -3001,74 +3262,33 @@ export function CreateReviewTab({
         setUploadProgressPct(0);
         setUploadCountText(`${prefix} — Checking video...`);
 
-        if (useAutoEdit && selectedTrack) {
-          const json = await uploadMediaWithOptimization<RawUploadApiResult>({
-            file,
-            purpose: "raw",
-            signal: abortController.signal,
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: bindProgress(prefix),
-          });
-          if (!json?.storageKey) {
-            throw new Error(`Failed to upload raw clip ${file.name}`);
-          }
-
-          await createAutoEditPostServerFn({
-            data: {
-              catalogItemId: selectedTrack.id,
-              rawClips: [
-                {
-                  storageKey: json.storageKey,
-                  fileName: json.fileName || file.name,
-                  sizeBytes: json.sizeBytes ?? file.size,
-                  durationSec: json.durationSec ?? null,
-                  width: json.width ?? null,
-                  height: json.height ?? null,
-                  fps: json.fps ?? null,
-                },
-              ],
-              preset: selectedPreset,
-              platforms: selectedPlatforms,
-              fullAutopilot,
-            },
-          });
-        } else {
-          const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
-            file,
-            purpose: "direct",
-            signal: abortController.signal,
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: bindProgress(prefix),
-          });
-          if (!json?.videoUrl) {
-            throw new Error(`Failed to upload ${file.name}`);
-          }
-
-          await createAutopilotDraftServerFn({
-            data: {
-              catalogItemId: selectedTrackId || null,
-              videoUrl: json.videoUrl,
-              videoFileName: json.videoFileName || file.name,
-              videoSizeBytes: json.videoSizeBytes ?? file.size,
-              platforms: selectedPlatforms,
-              editMode: "manual",
-            },
-          });
+        const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
+          file,
+          purpose: "direct",
+          signal: abortController.signal,
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onProgress: bindProgress(prefix),
+        });
+        if (!json?.videoUrl) {
+          throw new Error(`Failed to upload ${file.name}`);
         }
+
+        await createAutopilotDraftServerFn({
+          data: {
+            catalogItemId: selectedTrackId || null,
+            videoUrl: json.videoUrl,
+            videoFileName: json.videoFileName || file.name,
+            videoSizeBytes: json.videoSizeBytes ?? file.size,
+            platforms: selectedPlatforms,
+            editMode: "manual",
+          },
+        });
         createdCount++;
       }
 
-      toast.success(
-        useAutoEdit
-          ? fullAutopilot
-            ? `Queued ${createdCount} clip(s) on Full Autopilot.`
-            : `Queued auto-sync & ${PRESET_LABELS[selectedPreset].label} edit for ${createdCount} clip(s).`
-          : `Added ${createdCount} clip(s) to Review Inbox.`,
-      );
+      toast.success(`Added ${createdCount} clip(s) to Review Inbox.`);
     } catch (err) {
       if (isUploadAbortError(err)) {
         toast.info(
@@ -3201,6 +3421,33 @@ export function CreateReviewTab({
                 <span>Direct Upload</span>
               </button>
             </div>
+
+            {ingestMode === "auto_edit" ? (
+              <label
+                htmlFor={`${dropZoneId}-sync-first`}
+                title="Always open the interactive Pre-Edit Sync Studio after uploading (it also opens automatically whenever any angle has low/quiet music audio)"
+                className={cn(
+                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
+                  verifySyncBeforeEdit
+                    ? "border-violet-400/55 bg-primary/18 text-violet-100"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconWaveSine
+                  className={cn(
+                    "size-3.5",
+                    verifySyncBeforeEdit ? "text-violet-300" : "text-muted-foreground",
+                  )}
+                />
+                <span>Sync First</span>
+                <Switch
+                  id={`${dropZoneId}-sync-first`}
+                  size="sm"
+                  checked={verifySyncBeforeEdit}
+                  onCheckedChange={(checked) => setVerifySyncBeforeEdit(checked)}
+                />
+              </label>
+            ) : null}
 
             {needsMasterAudio ? (
               <label
@@ -3674,6 +3921,27 @@ export function CreateReviewTab({
           </>
         )}
       </section>
+
+      {stagedSyncSession ? (
+        <PreEditSyncStudio
+          track={stagedSyncSession.track}
+          trackAnalysis={stagedSyncSession.trackAnalysis}
+          clips={stagedSyncSession.clips}
+          outputModeLabel={
+            stagedSyncSession.behavior === "pack"
+              ? "Content Pack"
+              : stagedSyncSession.clips.length > 1 && stagedSyncSession.behavior === "mashup"
+                ? "Multi-Angle Mashup"
+                : "Auto-Edit"
+          }
+          isSubmitting={isSubmittingStagedSync}
+          onChangeClips={(nextClips) =>
+            setStagedSyncSession((prev) => (prev ? { ...prev, clips: nextClips } : null))
+          }
+          onConfirm={() => void handleConfirmStagedSync()}
+          onCancel={() => setStagedSyncSession(null)}
+        />
+      ) : null}
 
       {/* ====================================================================
           2. 1-TAP VERTICAL REVIEW INBOX

@@ -101,7 +101,12 @@ import {
   planContentPackWindows,
   renderCustomCoverFrame,
 } from "./video-editor.server";
-import { probeMediaFile } from "./audio-analysis.server";
+import {
+  analyzeAudioFile,
+  probeMediaFile,
+  resolveCatalogAudioFile,
+} from "./audio-analysis.server";
+import { syncRawClipFilesToMasterFile } from "./audio-sync.server";
 
 export async function requireSessionImpl() {
   await ensureSchemaInitialized();
@@ -1158,11 +1163,96 @@ export async function approveAllReviewPostsImpl() {
   return { approvedCount };
 }
 
+export async function previewSyncRawClipsImpl(data: {
+  catalogItemId: string;
+  clips: Array<{ storageKey: string; durationSec?: number | null }>;
+}) {
+  const session = await requireSessionImpl();
+  const userId = session.user.id;
+
+  const trackRows = await db
+    .select()
+    .from(artistCatalogItems)
+    .where(
+      and(
+        eq(artistCatalogItems.id, data.catalogItemId),
+        eq(artistCatalogItems.userId, userId),
+      ),
+    )
+    .limit(1);
+  const track = trackRows[0];
+  if (!track) {
+    throw new Error("Track not found in catalog.");
+  }
+
+  const masterFile = await resolveCatalogAudioFile(track);
+  try {
+    let trackAnalysis = track.audioAnalysis;
+    if (!trackAnalysis || (trackAnalysis.version ?? 1) < 3) {
+      trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm, {
+        lockedBpm: track.audioAnalysis?.bpmLocked && track.bpm ? track.bpm : null,
+      });
+      // Preserve any manual markers when lazily upgrading
+      const manualMarkers = (track.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
+      if (manualMarkers.length > 0) {
+        const merged = [...trackAnalysis.drops];
+        for (const m of manualMarkers) {
+          if (!merged.some((d) => Math.abs(d.dropImpactSec - m.dropImpactSec) < 0.75)) {
+            merged.push(m);
+          }
+        }
+        merged.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+        trackAnalysis.drops = merged;
+      }
+      await db
+        .update(artistCatalogItems)
+        .set({
+          bpm: track.audioAnalysis?.bpmLocked && track.bpm ? track.bpm : Math.round(trackAnalysis.bpm),
+          audioAnalysis: trackAnalysis,
+          updatedAt: new Date(),
+        })
+        .where(eq(artistCatalogItems.id, track.id));
+    }
+
+    const syncResults = await syncRawClipFilesToMasterFile({
+      rawClipStorageKeysOrPaths: data.clips.map((c) => c.storageKey),
+      masterAudioLocalPath: masterFile.localPath,
+      trackAnalysis,
+    });
+
+    return {
+      trackAnalysis,
+      results: data.clips.map((clip, idx) => {
+        const sync = syncResults[idx]!;
+        const needsManualSync =
+          sync.method === "drop_snap_fallback" || sync.confidence < 0.35;
+        return {
+          storageKey: clip.storageKey,
+          offsetSec: sync.offsetSec,
+          confidence: sync.confidence,
+          method: sync.method,
+          audioRmsDb: sync.audioRmsDb ?? -60,
+          needsManualSync,
+        };
+      }),
+    };
+  } finally {
+    if (masterFile.isTemporary && existsSync(masterFile.localPath)) {
+      try {
+        unlinkSync(masterFile.localPath);
+      } catch {
+        // Ignore scratch cleanup errors
+      }
+    }
+  }
+}
+
 export async function rerenderPostImpl(data: {
   postId: string;
   preset?: EditPreset;
   colorGrade?: ColorGradePreset;
   overrideOffsetSec?: number;
+  overrideClipOffsets?: Record<string, number>;
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
   audioHeadroomDb?: number;
@@ -1192,7 +1282,7 @@ export async function rerenderPostImpl(data: {
     })
     .where(eq(socialPosts.id, post.id));
 
-  const payload: Record<string, string | number | boolean | null> = {
+  const payload: Record<string, string | number | boolean | null | Record<string, number>> = {
     postId: post.id,
     // Keep manual tweaks/preset switches/cut shuffles fast and preserve user's edited copy
     skipAiDirector: true,
@@ -1200,6 +1290,9 @@ export async function rerenderPostImpl(data: {
   if (data.preset !== undefined) payload.preset = data.preset;
   if (data.colorGrade !== undefined) payload.colorGrade = data.colorGrade;
   if (data.overrideOffsetSec !== undefined) payload.overrideOffsetSec = data.overrideOffsetSec;
+  if (data.overrideClipOffsets && Object.keys(data.overrideClipOffsets).length > 0) {
+    payload.overrideClipOffsets = data.overrideClipOffsets;
+  }
   if (data.overrideMasterStartSec !== undefined)
     payload.overrideMasterStartSec = data.overrideMasterStartSec;
   if (data.overrideDurationSec !== undefined)

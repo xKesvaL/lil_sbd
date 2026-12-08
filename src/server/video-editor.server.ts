@@ -42,34 +42,68 @@ const PRESET_FX_CONFIG: Record<
     contrast: number;
     saturation: number;
     beatStrideInDrop: number; // trigger punch-zoom every N beats during drop
+    maxBeatFx: number;
+    baseOverscan: number;
+    driftPx: number;
+    buildupZoom: number;
+    rollRad: number; // damped Dutch-tilt camera roll on impacts (radians)
+    virtualPunchIn: number; // alternating wide/tight virtual lens reframing on single-take drops
+    contrastPulse: number; // beat-synced lighting/contrast pump amplitude
+    vignetteAngle: number; // subtle dark-edge club framing to de-emphasize static walls
   }
 > = {
   subtle: {
-    zoomAmp: 0.055,
-    dropZoomBoost: 0.03,
-    shakePx: 6,
-    flashBrightness: 0.06,
-    contrast: 1.05,
-    saturation: 1.05,
+    zoomAmp: 0.09,
+    dropZoomBoost: 0.045,
+    shakePx: 11,
+    flashBrightness: 0.09,
+    contrast: 1.06,
+    saturation: 1.07,
     beatStrideInDrop: 4, // every bar
+    maxBeatFx: 20,
+    baseOverscan: 0.04,
+    driftPx: 5,
+    buildupZoom: 0.035,
+    rollRad: 0,
+    virtualPunchIn: 0,
+    contrastPulse: 0.03,
+    vignetteAngle: 0.45,
   },
   punchy: {
-    zoomAmp: 0.095,
-    dropZoomBoost: 0.045,
-    shakePx: 14,
-    flashBrightness: 0.1,
-    contrast: 1.08,
-    saturation: 1.09,
-    beatStrideInDrop: 4, // every bar (strong punch)
+    // Matches & refines the kinetic intensity previously in "Hard"
+    zoomAmp: 0.14,
+    dropZoomBoost: 0.065,
+    shakePx: 22,
+    flashBrightness: 0.15,
+    contrast: 1.1,
+    saturation: 1.11,
+    beatStrideInDrop: 2, // every half-bar on drops
+    maxBeatFx: 24,
+    baseOverscan: 0.065,
+    driftPx: 10,
+    buildupZoom: 0.06,
+    rollRad: 0.024, // ~1.4 deg damped tilt kick on drops & highlights
+    virtualPunchIn: 0.06,
+    contrastPulse: 0.065,
+    vignetteAngle: 0.6,
   },
   hard: {
-    zoomAmp: 0.135,
-    dropZoomBoost: 0.06,
-    shakePx: 22,
-    flashBrightness: 0.14,
-    contrast: 1.11,
-    saturation: 1.12,
-    beatStrideInDrop: 2, // every half-bar on hard zaag sections
+    // High-energy kinetic camera motion designed to bring fixed-POV apartment footage to life
+    zoomAmp: 0.19,
+    dropZoomBoost: 0.09,
+    shakePx: 34,
+    flashBrightness: 0.21,
+    contrast: 1.13,
+    saturation: 1.14,
+    beatStrideInDrop: 2, // every half-bar in drops + bar-synced light pump & lens cuts
+    maxBeatFx: 30,
+    baseOverscan: 0.105,
+    driftPx: 15,
+    buildupZoom: 0.09,
+    rollRad: 0.046, // ~2.6 deg alternating damped Dutch-tilt kick
+    virtualPunchIn: 0.12, // crisp virtual 2-lens wide/tight framing toggle on single-take drops
+    contrastPulse: 0.12,
+    vignetteAngle: 0.74,
   },
 };
 
@@ -204,8 +238,9 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
   }
 
   // Filter out triggers too close to an already-added drop impact and cap total count
-  const maxBeatFx = 22;
+  const maxBeatFx = fxCfg.maxBeatFx;
   let added = 0;
+  let dropBarCounter = 0;
   for (const masterT of chosenTriggers) {
     if (added >= maxBeatFx) break;
     const rel = Number((masterT - masterStartSec).toFixed(3));
@@ -216,14 +251,31 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
     fxEvents.push({
       timeSec: rel,
       type: "punch_zoom",
-      intensity: strong ? 0.85 : 0.45,
+      intensity: strong ? (preset === "hard" ? 0.92 : 0.85) : 0.48,
     });
     if (strong) {
       fxEvents.push({
         timeSec: rel,
         type: "micro_shake",
-        intensity: 0.72,
+        intensity: preset === "hard" ? 0.84 : 0.72,
       });
+      // On Hard preset, add a crisp rhythmic bar-1 light pulse every 2nd drop bar (never a strobe)
+      if (preset === "hard") {
+        dropBarCounter++;
+        const isBarDownbeat = barsInWindow.some((b) => Math.abs(b - masterT) < 0.08);
+        if (isBarDownbeat && dropBarCounter % 2 === 1) {
+          const nearFlash = fxEvents.some(
+            (e) => e.type === "drop_flash" && Math.abs(e.timeSec - rel) < 0.85,
+          );
+          if (!nearFlash) {
+            fxEvents.push({
+              timeSec: rel,
+              type: "drop_flash",
+              intensity: 0.42,
+            });
+          }
+        }
+      }
     }
     added++;
   }
@@ -311,14 +363,18 @@ export function buildColorGradeFilters(
   baseContrast: number,
   baseSaturation: number,
   brightnessExpr: string,
+  contrastBoostExpr?: string,
 ): string[] {
   const grade: ColorGradePreset = colorGrade ?? "clean_natural";
+  const formatContrast = (c: number) =>
+    contrastBoostExpr ? `'${c}+${contrastBoostExpr}'` : String(c);
+
   switch (grade) {
     case "midnight_purple": {
       const c = Number((baseContrast * 1.02).toFixed(3));
       const s = Number((baseSaturation * 1.01).toFixed(3));
       return [
-        `eq=contrast=${c}:saturation=${s}:gamma=0.98:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.98:brightness='${brightnessExpr}':eval=frame`,
         `colorbalance=rs=0.022:gs=-0.014:bs=0.045:rm=0.008:gm=-0.006:bm=0.014:rh=0.004:gh=0.000:bh=0.008`,
       ];
     }
@@ -326,7 +382,7 @@ export function buildColorGradeFilters(
       const c = Number((baseContrast * 1.03).toFixed(3));
       const s = Number((baseSaturation * 0.99).toFixed(3));
       return [
-        `eq=contrast=${c}:saturation=${s}:gamma=0.96:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.96:brightness='${brightnessExpr}':eval=frame`,
         `colorbalance=rs=0.014:gs=0.002:bs=-0.016:rh=0.016:gh=0.006:bh=-0.012`,
       ];
     }
@@ -334,21 +390,24 @@ export function buildColorGradeFilters(
       const c = Number((baseContrast * 1.05).toFixed(3));
       const s = Number((baseSaturation * 0.92).toFixed(3));
       return [
-        `eq=contrast=${c}:saturation=${s}:gamma=0.97:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.97:brightness='${brightnessExpr}':eval=frame`,
         `unsharp=3:3:0.35:3:3:0.0`,
       ];
     }
     case "clean_natural":
     default:
       return [
-        `eq=contrast=${baseContrast}:saturation=${baseSaturation}:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(baseContrast)}:saturation=${baseSaturation}:brightness='${brightnessExpr}':eval=frame`,
       ];
   }
 }
 
 /**
- * Builds the FFmpeg filtergraph expression for smooth beat-synced punch-zoom,
- * damped kick micro-shakes, drop flash, clean contrast grade, and optional safe-zone hook text.
+ * Builds the FFmpeg filtergraph expression for kinetic apartment-friendly camera motion:
+ * - Subtle handheld breathing drift + pre-drop tension push-in
+ * - Virtual 2-lens wide/tight framing cuts on single-take drops (Punchy / Hard)
+ * - Beat-synced punch-zooms, damped kick shakes, and alternating Dutch-tilt camera roll kicks
+ * - Drop flash, bass-reactive contrast pump, signature brand color grade, and club edge vignette
  */
 export function buildSingleTakeFiltergraph(
   recipe: PostEditRecipe,
@@ -364,54 +423,155 @@ export function buildSingleTakeFiltergraph(
   const cfg = PRESET_FX_CONFIG[recipe.preset] ?? PRESET_FX_CONFIG.punchy;
   const durationSec = Math.max(0.5, Number((recipe.masterEndSec - recipe.masterStartSec).toFixed(3)));
 
-  // Build summed damped exponential expressions for zoom, shake, and flash
-  const zoomEvents = recipe.fxEvents.filter((e) => e.type === "punch_zoom").slice(0, 24);
-  const shakeEvents = recipe.fxEvents.filter((e) => e.type === "micro_shake").slice(0, 16);
-  const flashEvents = recipe.fxEvents.filter((e) => e.type === "drop_flash").slice(0, 8);
+  // Scale pixel offsets proportionally to render resolution (so 360p previews match 1080p!)
+  const resScale = width / 1080;
 
+  // Build summed damped exponential expressions for zoom, shake, roll, and flash
+  const zoomEvents = recipe.fxEvents.filter((e) => e.type === "punch_zoom").slice(0, 30);
+  const shakeEvents = recipe.fxEvents.filter((e) => e.type === "micro_shake").slice(0, 22);
+  const flashEvents = recipe.fxEvents.filter((e) => e.type === "drop_flash").slice(0, 12);
+
+  // 1. Pre-drop buildup slow push-in leading right up to the primary drop impact
+  const primaryDropFlash = flashEvents.find((e) => e.intensity >= 0.95 && e.timeSec >= 1.2);
+  const buildupZoomTerms: string[] = [];
+  if (primaryDropFlash && cfg.buildupZoom > 0) {
+    const b1 = primaryDropFlash.timeSec;
+    const b0 = Math.max(0, Number((b1 - 3.6).toFixed(3)));
+    const bDur = Math.max(0.4, Number((b1 - b0).toFixed(3)));
+    buildupZoomTerms.push(
+      `between(t,${b0.toFixed(3)},${b1.toFixed(3)})*${cfg.buildupZoom.toFixed(4)}*((t-${b0.toFixed(3)})/${bDur.toFixed(3)})`,
+    );
+  }
+
+  // 2. Virtual 2-lens wide/tight framing toggle on single-take drops (breaks static tripod look cleanly!)
+  const virtualCutZoomTerms: string[] = [];
+  const virtualCutYTerms: string[] = [];
+  if (recipe.mode === "single_take" && cfg.virtualPunchIn > 0 && durationSec >= 6) {
+    const cutAnchor = primaryDropFlash ? primaryDropFlash.timeSec : Math.min(3.0, durationSec * 0.25);
+    const phraseLen = recipe.preset === "hard" ? 2.4 : 3.2;
+    let cursor = cutAnchor;
+    let tight = true;
+    let count = 0;
+    while (cursor < durationSec - 0.8 && count < 6) {
+      const segEnd = Math.min(durationSec, cursor + phraseLen);
+      if (tight && segEnd - cursor >= 0.8) {
+        virtualCutZoomTerms.push(
+          `between(t,${cursor.toFixed(3)},${segEnd.toFixed(3)})*${cfg.virtualPunchIn.toFixed(4)}`,
+        );
+        // Slightly favor upper-body/face framing during tight punch-in
+        const yShiftPx = Math.round(height * 0.022);
+        virtualCutYTerms.push(
+          `between(t,${cursor.toFixed(3)},${segEnd.toFixed(3)})*(-${yShiftPx})`,
+        );
+        count++;
+      }
+      tight = !tight;
+      cursor = segEnd;
+    }
+  }
+
+  // 3. Beat-synced punch-zoom spikes
   const zoomTerms = zoomEvents.map((e) => {
     const t0 = e.timeSec.toFixed(3);
     const t1 = (e.timeSec + 0.34).toFixed(3);
-    const amp = ((cfg.zoomAmp + (e.intensity >= 0.99 ? cfg.dropZoomBoost : 0)) * e.intensity).toFixed(
-      4,
-    );
-    return `between(t,${t0},${t1})*${amp}*exp(-11*(t-${t0}))`;
+    const amp = (
+      (cfg.zoomAmp + (e.intensity >= 0.99 ? cfg.dropZoomBoost : 0)) *
+      e.intensity
+    ).toFixed(4);
+    return `between(t,${t0},${t1})*${amp}*exp(-10.5*(t-${t0}))`;
   });
 
-  // Always keep a tiny base overscan (0.025) whenever shake events exist so crop never hits edge
-  const baseOverscan = shakeEvents.length > 0 ? 0.03 : 0.0;
+  const allZoomTerms = [...buildupZoomTerms, ...virtualCutZoomTerms, ...zoomTerms];
+  const baseOverscan = cfg.baseOverscan;
   const zoomExpr =
-    zoomTerms.length > 0
-      ? `min(0.24,${baseOverscan.toFixed(3)}+${zoomTerms.join("+")})`
+    allZoomTerms.length > 0
+      ? `min(0.36,${baseOverscan.toFixed(3)}+${allZoomTerms.join("+")})`
       : baseOverscan.toFixed(3);
+
+  // 4. Organic handheld breathing drift + damped multi-axis kick shakes
+  const driftPx = Number((cfg.driftPx * resScale).toFixed(2));
+  const shakePx = cfg.shakePx * resScale;
+  const driftXExpr =
+    driftPx > 0.1
+      ? `(${driftPx}*sin(1.45*t)+${(driftPx * 0.45).toFixed(2)}*cos(2.7*t))`
+      : "0";
+  const driftYExpr =
+    driftPx > 0.1
+      ? `(${(driftPx * 0.72).toFixed(2)}*cos(1.15*t)+${(driftPx * 0.35).toFixed(2)}*sin(2.3*t))`
+      : "0";
 
   const shakeXTerms = shakeEvents.map((e, idx) => {
     const t0 = e.timeSec.toFixed(3);
-    const t1 = (e.timeSec + 0.24).toFixed(3);
-    const amp = (cfg.shakePx * e.intensity).toFixed(2);
+    const t1 = (e.timeSec + 0.25).toFixed(3);
+    const amp = (shakePx * e.intensity).toFixed(2);
     const sign = idx % 2 === 0 ? "" : "-";
-    return `between(t,${t0},${t1})*${sign}${amp}*sin(78*(t-${t0}))*exp(-14*(t-${t0}))`;
+    return `between(t,${t0},${t1})*${sign}${amp}*sin(76*(t-${t0}))*exp(-13.5*(t-${t0}))`;
   });
 
   const shakeYTerms = shakeEvents.map((e, idx) => {
     const t0 = e.timeSec.toFixed(3);
-    const t1 = (e.timeSec + 0.24).toFixed(3);
-    const amp = (cfg.shakePx * 0.65 * e.intensity).toFixed(2);
+    const t1 = (e.timeSec + 0.25).toFixed(3);
+    const amp = (shakePx * 0.68 * e.intensity).toFixed(2);
     const sign = idx % 2 === 0 ? "-" : "";
-    return `between(t,${t0},${t1})*${sign}${amp}*cos(64*(t-${t0}))*exp(-14*(t-${t0}))`;
+    return `between(t,${t0},${t1})*${sign}${amp}*cos(62*(t-${t0}))*exp(-13.5*(t-${t0}))`;
   });
 
-  const shakeXExpr = shakeXTerms.length > 0 ? shakeXTerms.join("+") : "0";
-  const shakeYExpr = shakeYTerms.length > 0 ? shakeYTerms.join("+") : "0";
+  const shakeXExpr = [driftXExpr, ...shakeXTerms].join("+");
+  const shakeYExpr = [driftYExpr, ...virtualCutYTerms, ...shakeYTerms].join("+");
 
+  // 5. Damped Dutch-tilt rotational kick on major impacts & heavy drop hits (Punchy & Hard)
+  const rollTerms: string[] = [];
+  if (cfg.rollRad > 0) {
+    const rollCandidates: EditRecipeFxEvent[] = [];
+    for (const fe of flashEvents) {
+      if (fe.intensity >= (recipe.preset === "hard" ? 0.4 : 0.72)) {
+        rollCandidates.push(fe);
+      }
+    }
+    if (recipe.preset === "hard") {
+      let shakeSkip = 0;
+      for (const se of shakeEvents) {
+        if (se.intensity < 0.72) continue;
+        shakeSkip++;
+        if (shakeSkip % 2 !== 0) continue;
+        if (!rollCandidates.some((r) => Math.abs(r.timeSec - se.timeSec) < 0.45)) {
+          rollCandidates.push({ ...se, intensity: se.intensity * 0.68 });
+        }
+      }
+    }
+    rollCandidates
+      .sort((a, b) => a.timeSec - b.timeSec)
+      .slice(0, recipe.preset === "hard" ? 12 : 6)
+      .forEach((e, idx) => {
+        const t0 = e.timeSec.toFixed(3);
+        const t1 = (e.timeSec + 0.28).toFixed(3);
+        const rad = (cfg.rollRad * Math.min(1, e.intensity)).toFixed(4);
+        const sign = idx % 2 === 0 ? "" : "-";
+        // Peaks cleanly on the kick transient (cos(0)=1) and springs back smoothly in 280ms
+        rollTerms.push(`between(t,${t0},${t1})*${sign}${rad}*cos(20*(t-${t0}))*exp(-11.5*(t-${t0}))`);
+      });
+  }
+
+  // 6. Drop impact flash + bass-reactive contrast punch
   const flashTerms = flashEvents.map((e) => {
     const t0 = e.timeSec.toFixed(3);
     const t1 = (e.timeSec + 0.22).toFixed(3);
     const amp = (cfg.flashBrightness * e.intensity).toFixed(4);
-    return `between(t,${t0},${t1})*${amp}*exp(-14*(t-${t0}))`;
+    return `between(t,${t0},${t1})*${amp}*exp(-13.5*(t-${t0}))`;
   });
-
   const brightnessExpr = flashTerms.length > 0 ? flashTerms.join("+") : "0";
+
+  const contrastPulseTerms: string[] = [];
+  if (cfg.contrastPulse > 0 && flashEvents.length > 0) {
+    for (const e of flashEvents.slice(0, 10)) {
+      const t0 = e.timeSec.toFixed(3);
+      const t1 = (e.timeSec + 0.26).toFixed(3);
+      const amp = (cfg.contrastPulse * e.intensity).toFixed(4);
+      contrastPulseTerms.push(`between(t,${t0},${t1})*${amp}*exp(-12*(t-${t0}))`);
+    }
+  }
+  const contrastBoostExpr =
+    contrastPulseTerms.length > 0 ? contrastPulseTerms.join("+") : undefined;
 
   const chain: string[] = [
     // Normalize vertical 9:16 canvas at constant fps
@@ -419,11 +579,28 @@ export function buildSingleTakeFiltergraph(
     `crop=${width}:${height}`,
     `fps=${fps}`,
     `setsar=1`,
-    // Beat-synced dynamic punch-zoom + damped micro-shake
+    // Beat-synced dynamic punch-zoom + buildup ramp + virtual lens reframing
     `scale=w='trunc(${width}*(1+${zoomExpr})/2)*2':h='trunc(${height}*(1+${zoomExpr})/2)*2':eval=frame:flags=fast_bilinear`,
+    // Optional damped Dutch-tilt camera roll inside the overscanned canvas (zero black corners)
+    ...(rollTerms.length > 0
+      ? [`rotate=a='${rollTerms.join("+")}':ow=iw:oh=ih:c=black:bilinear=1`]
+      : []),
+    // Handheld breathing drift + multi-axis damped kick shake
     `crop=${width}:${height}:x='max(0,min(iw-${width},(iw-${width})/2+(${shakeXExpr})))':y='max(0,min(ih-${height},(ih-${height})/2+(${shakeYExpr})))'`,
-    // Subtle signature brand color grade + drop flash
-    ...buildColorGradeFilters(recipe.colorGrade, cfg.contrast, cfg.saturation, brightnessExpr),
+    // Signature brand color grade + drop flash + bass-reactive contrast pump
+    ...buildColorGradeFilters(
+      recipe.colorGrade,
+      cfg.contrast,
+      cfg.saturation,
+      brightnessExpr,
+      contrastBoostExpr,
+    ),
+    // Subtle dark-edge club vignette to frame the artist cleanly against static apartment walls
+    ...(cfg.vignetteAngle > 0 ? [`vignette=a=${cfg.vignetteAngle.toFixed(2)}`] : []),
+    // Crisp detail pop on Hard preset when raw_hard isn't already sharpening
+    ...(recipe.preset === "hard" && recipe.colorGrade !== "raw_hard"
+      ? [`unsharp=3:3:0.28:3:3:0.0`]
+      : []),
   ];
 
   // Optional burned-in hook text: crisp bold safe-zone pill with intro fade-in & timed fade-out

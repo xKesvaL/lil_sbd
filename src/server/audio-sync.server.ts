@@ -10,6 +10,66 @@ export interface AudioSyncResult {
   confidence: number;
   /** Whether acoustic matching succeeded or fell back to drop-snap heuristic. */
   method: "acoustic_xcorr" | "drop_snap_fallback";
+  /** Estimated raw clip audio RMS loudness in dBFS (helps flag ultra-quiet / muted phone takes). */
+  audioRmsDb?: number;
+}
+
+/**
+ * Strips sub-65Hz room/handling rumble and gain-normalizes quiet phone recordings
+ * so low-volume background music still produces crisp onset envelopes for cross-correlation.
+ */
+function preprocessClipPcmForSync(
+  clipSamples: Float32Array,
+  sampleRate: number,
+): { normalized: Float32Array; rawRms: number; audioRmsDb: number } {
+  if (clipSamples.length === 0) {
+    return { normalized: clipSamples, rawRms: 0, audioRmsDb: -96 };
+  }
+
+  let rawSumSq = 0;
+  for (let i = 0; i < clipSamples.length; i++) {
+    const x = clipSamples[i]!;
+    rawSumSq += x * x;
+  }
+  const rawRms = Math.sqrt(rawSumSq / clipSamples.length);
+  const audioRmsDb = Number((20 * Math.log10(Math.max(rawRms, 1e-5))).toFixed(1));
+  if (rawRms <= 4e-5) {
+    return { normalized: clipSamples, rawRms, audioRmsDb };
+  }
+
+  // 1-pole high-pass at 65 Hz to remove apartment AC hum & tripod rumble
+  const dt = 1 / Math.max(1000, sampleRate);
+  const rc = 1 / (2 * Math.PI * 65);
+  const alpha = rc / (rc + dt);
+  const filtered = new Float32Array(clipSamples.length);
+  let prevY = 0;
+  let prevX = clipSamples[0]!;
+  let filtSumSq = 0;
+  for (let i = 0; i < clipSamples.length; i++) {
+    const x = clipSamples[i]!;
+    const y = alpha * (prevY + x - prevX);
+    filtered[i] = y;
+    filtSumSq += y * y;
+    prevY = y;
+    prevX = x;
+  }
+
+  const filtRms = Math.sqrt(filtSumSq / clipSamples.length);
+  if (filtRms <= 3e-5) {
+    return { normalized: filtered, rawRms, audioRmsDb };
+  }
+
+  // Boost quiet recordings up toward 0.25 RMS (capped at +38 dB / 80x) with soft tanh limiting
+  const gain = Math.min(80, 0.25 / filtRms);
+  if (gain <= 1.15) {
+    return { normalized: filtered, rawRms, audioRmsDb };
+  }
+
+  const normalized = new Float32Array(clipSamples.length);
+  for (let i = 0; i < clipSamples.length; i++) {
+    normalized[i] = Math.tanh(filtered[i]! * gain);
+  }
+  return { normalized, rawRms, audioRmsDb };
 }
 
 /**
@@ -172,15 +232,11 @@ export function syncClipPcmToMasterPcm(
   },
 ): AudioSyncResult {
   const sampleRate = options?.sampleRate ?? 8000;
+  const { normalized, rawRms, audioRmsDb } = preprocessClipPcmForSync(clipSamples, sampleRate);
 
-  // Check if clip audio has actual energy (not muted/silent)
-  let sumSq = 0;
-  for (let i = 0; i < clipSamples.length; i++) sumSq += clipSamples[i]! * clipSamples[i]!;
-  const clipRms = clipSamples.length > 0 ? Math.sqrt(sumSq / clipSamples.length) : 0;
-
-  if (clipRms > 1e-4) {
+  if (rawRms > 4e-5) {
     const masterEnv = computeOnsetAndEnergyEnvelopes(masterSamples, sampleRate);
-    const clipEnv = computeOnsetAndEnergyEnvelopes(clipSamples, sampleRate);
+    const clipEnv = computeOnsetAndEnergyEnvelopes(normalized, sampleRate);
     const aligned = alignOnsetEnvelopes(
       masterEnv.onset,
       clipEnv.onset,
@@ -189,11 +245,12 @@ export function syncClipPcmToMasterPcm(
       clipEnv.rms,
     );
 
-    if (aligned.confidence >= 0.3) {
+    if (aligned.confidence >= 0.28) {
       return {
         offsetSec: aligned.offsetSec,
         confidence: aligned.confidence,
         method: "acoustic_xcorr",
+        audioRmsDb,
       };
     }
   }
@@ -205,6 +262,7 @@ export function syncClipPcmToMasterPcm(
     offsetSec: fallbackOffset,
     confidence: 0.15,
     method: "drop_snap_fallback",
+    audioRmsDb,
   };
 }
 
@@ -217,27 +275,53 @@ export async function syncRawClipFileToMasterFile(params: {
   masterAudioLocalPath: string;
   trackAnalysis?: TrackAudioAnalysis | null;
 }): Promise<AudioSyncResult> {
-  const clipLocal = existsSync(params.rawClipStorageKeyOrPath)
-    ? { localPath: params.rawClipStorageKeyOrPath, isTemporary: false }
-    : await ensureLocalMediaFile(params.rawClipStorageKeyOrPath);
+  const results = await syncRawClipFilesToMasterFile({
+    rawClipStorageKeysOrPaths: [params.rawClipStorageKeyOrPath],
+    masterAudioLocalPath: params.masterAudioLocalPath,
+    trackAnalysis: params.trackAnalysis,
+  });
+  return results[0]!;
+}
 
-  try {
-    const [masterSamples, clipSamples] = await Promise.all([
-      decodeAudioToMonoPcm(params.masterAudioLocalPath, 8000),
-      decodeAudioToMonoPcm(clipLocal.localPath, 8000),
-    ]);
+/**
+ * Batch acoustic auto-sync for 1–6 raw uploaded clips against ONE decoded master audio file.
+ * Decodes master PCM once and handles silent/no-audio clips gracefully without failing.
+ */
+export async function syncRawClipFilesToMasterFile(params: {
+  rawClipStorageKeysOrPaths: string[];
+  masterAudioLocalPath: string;
+  trackAnalysis?: TrackAudioAnalysis | null;
+}): Promise<AudioSyncResult[]> {
+  if (params.rawClipStorageKeysOrPaths.length === 0) return [];
+  const masterSamples = await decodeAudioToMonoPcm(params.masterAudioLocalPath, 8000);
 
-    return syncClipPcmToMasterPcm(masterSamples, clipSamples, {
-      sampleRate: 8000,
-      trackAnalysis: params.trackAnalysis,
-    });
-  } finally {
-    if (clipLocal.isTemporary && existsSync(clipLocal.localPath)) {
+  return Promise.all(
+    params.rawClipStorageKeysOrPaths.map(async (storageKeyOrPath) => {
+      const clipLocal = existsSync(storageKeyOrPath)
+        ? { localPath: storageKeyOrPath, isTemporary: false }
+        : await ensureLocalMediaFile(storageKeyOrPath);
+
       try {
-        unlinkSync(clipLocal.localPath);
-      } catch {
-        // Ignore scratch cleanup errors
+        let clipSamples: Float32Array;
+        try {
+          clipSamples = await decodeAudioToMonoPcm(clipLocal.localPath, 8000);
+        } catch {
+          // Video clip has no audio stream -> clean fallback so UI prompts manual sync
+          clipSamples = new Float32Array(0);
+        }
+        return syncClipPcmToMasterPcm(masterSamples, clipSamples, {
+          sampleRate: 8000,
+          trackAnalysis: params.trackAnalysis,
+        });
+      } finally {
+        if (clipLocal.isTemporary && existsSync(clipLocal.localPath)) {
+          try {
+            unlinkSync(clipLocal.localPath);
+          } catch {
+            // Ignore scratch cleanup errors
+          }
+        }
       }
-    }
-  }
+    }),
+  );
 }

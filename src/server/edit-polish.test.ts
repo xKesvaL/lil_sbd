@@ -4,6 +4,8 @@ import { existsSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { TrackAudioAnalysis } from "#/db/schema";
+import { decodeAudioToMonoPcm } from "./audio-analysis.server";
+import { syncClipPcmToMasterPcm } from "./audio-sync.server";
 import { clampDirectionToActiveDancingWindow } from "./gemini-director.server";
 import { deleteMediaObject, getScratchDir } from "./media-storage.server";
 import {
@@ -169,4 +171,130 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
       if (thumbKey) await deleteMediaObject(thumbKey).catch(() => {});
     }
   }, 25_000);
+
+  it("scales Beat FX cleanly across subtle/punchy/hard and renders the kinetic Hard filtergraph via FFmpeg", async () => {
+    const baseInput = {
+      clipId: "clip-fx",
+      clipDurationSec: 18,
+      detectedOffsetSec: 38,
+      trackAnalysis: SAMPLE_ANALYSIS,
+      audioHeadroomDb: -1.5,
+      overrideMasterStartSec: 38,
+      overrideDurationSec: 14,
+    };
+
+    const subtle = buildSingleTakeFiltergraph(
+      buildSingleTakeEditRecipe({ ...baseInput, preset: "subtle" }),
+      { width: 360, height: 640, fps: 24 },
+    );
+    const punchy = buildSingleTakeFiltergraph(
+      buildSingleTakeEditRecipe({ ...baseInput, preset: "punchy" }),
+      { width: 360, height: 640, fps: 24 },
+    );
+    const hardRecipe = buildSingleTakeEditRecipe({ ...baseInput, preset: "hard" });
+    const hard = buildSingleTakeFiltergraph(hardRecipe, { width: 360, height: 640, fps: 24 });
+
+    // Subtle: clean handheld drift + vignette, no Dutch-tilt rotate
+    expect(subtle.videoFilter).toContain("sin(1.45*t)");
+    expect(subtle.videoFilter).toContain("vignette=a=");
+    expect(subtle.videoFilter).not.toContain("rotate=a=");
+
+    // Punchy: adds damped Dutch-tilt camera roll + buildup zoom
+    expect(punchy.videoFilter).toContain("rotate=a=");
+    expect(punchy.videoFilter).toContain("vignette=a=");
+
+    // Hard: adds stronger rotate, virtual 2-lens punch-ins, contrast pump & detail sharpen
+    expect(hard.videoFilter).toContain("rotate=a=");
+    expect(hard.videoFilter).toContain("unsharp=3:3:0.28");
+    expect(hardRecipe.fxEvents.length).toBeGreaterThan(
+      buildSingleTakeEditRecipe({ ...baseInput, preset: "subtle" }).fxEvents.length,
+    );
+
+    // End-to-end FFmpeg render of Hard preset to prove rotate + crop + eq + vignette + unsharp compile cleanly
+    const trackPath = resolve(process.cwd(), "public", "songs", "induzaag.mp3");
+    if (!existsSync(trackPath)) return;
+
+    const synthClip = join(getScratchDir(), `m4-hard-fx-test-${Date.now()}.mp4`);
+    let videoKey: string | null = null;
+    let thumbKey: string | null = null;
+    try {
+      await runFfmpegHelper([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=360x640:rate=24:duration=8",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        synthClip,
+      ]);
+
+      const shortHard = buildSingleTakeEditRecipe({
+        clipId: "clip-hard",
+        clipDurationSec: 8,
+        detectedOffsetSec: 39,
+        trackAnalysis: SAMPLE_ANALYSIS,
+        preset: "hard",
+        audioHeadroomDb: -1.5,
+        overrideMasterStartSec: 39,
+        overrideDurationSec: 7,
+      });
+
+      const rendered = await renderSingleTakeVideo({
+        rawClipStorageKeyOrPath: synthClip,
+        masterAudioLocalPath: trackPath,
+        recipe: shortHard,
+        outputTitleSlug: "induzaag-hard-fx-check",
+        width: 360,
+        height: 640,
+        fps: 24,
+      });
+      videoKey = rendered.videoStorageKey;
+      thumbKey = rendered.thumbnailStorageKey;
+      expect(rendered.videoSizeBytes).toBeGreaterThan(10_000);
+    } finally {
+      if (existsSync(synthClip)) unlinkSync(synthClip);
+      if (videoKey) await deleteMediaObject(videoKey).catch(() => {});
+      if (thumbKey) await deleteMediaObject(thumbKey).catch(() => {});
+    }
+  }, 25_000);
+
+  it("rescues very low-volume phone audio with room rumble during acoustic auto-sync and flags silent clips for manual sync", async () => {
+    const trackPath = resolve(process.cwd(), "public", "songs", "induzaag.mp3");
+    if (!existsSync(trackPath)) return;
+
+    const sampleRate = 8000;
+    const masterPcm = await decodeAudioToMonoPcm(trackPath, sampleRate);
+    const trueOffsetSec = 42.5;
+    const sliceLen = sampleRate * 12;
+    const startIdx = Math.floor(trueOffsetSec * sampleRate);
+    const quietPhone = new Float32Array(sliceLen);
+
+    // Simulate distant second phone angle: -34 dB music volume (0.02x) + 35 Hz apartment AC hum
+    for (let i = 0; i < sliceLen; i++) {
+      const music = (masterPcm[startIdx + i] ?? 0) * 0.02;
+      const roomHum = 0.015 * Math.sin((2 * Math.PI * 35 * i) / sampleRate);
+      quietPhone[i] = music + roomHum;
+    }
+
+    const rescued = syncClipPcmToMasterPcm(masterPcm, quietPhone, {
+      sampleRate,
+      trackAnalysis: SAMPLE_ANALYSIS,
+    });
+    expect(rescued.method).toBe("acoustic_xcorr");
+    expect(Math.abs(rescued.offsetSec - trueOffsetSec)).toBeLessThan(0.15);
+    expect(rescued.audioRmsDb).toBeLessThan(-25);
+
+    // Truly silent clip returns drop_snap_fallback with very low dB so Pre-Edit Sync Studio triggers
+    const silent = syncClipPcmToMasterPcm(masterPcm, new Float32Array(sampleRate * 8), {
+      sampleRate,
+      trackAnalysis: SAMPLE_ANALYSIS,
+    });
+    expect(silent.method).toBe("drop_snap_fallback");
+    expect(silent.audioRmsDb).toBeLessThanOrEqual(-80);
+  }, 15_000);
 });

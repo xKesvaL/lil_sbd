@@ -258,6 +258,26 @@ export const createContentPackServerFn = createServerFn({ method: "POST" })
     });
   });
 
+export const previewSyncRawClipsServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      catalogItemId: z.string().min(1),
+      clips: z
+        .array(
+          z.object({
+            storageKey: z.string().min(1),
+            durationSec: z.number().nullable().optional(),
+          }),
+        )
+        .min(1)
+        .max(6),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { previewSyncRawClipsImpl } = await import("./socials.server");
+    return previewSyncRawClipsImpl(data);
+  });
+
 export const rerenderPostServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -267,6 +287,7 @@ export const rerenderPostServerFn = createServerFn({ method: "POST" })
         .enum(["clean_natural", "midnight_purple", "club_tungsten", "raw_hard"])
         .optional(),
       overrideOffsetSec: z.number().optional(),
+      overrideClipOffsets: z.record(z.string(), z.number().min(0).max(3600)).optional(),
       overrideMasterStartSec: z.number().optional(),
       overrideDurationSec: z.number().min(3).max(45).optional(),
       audioHeadroomDb: z.number().min(-6).max(0).optional(),

@@ -340,6 +340,12 @@ export function ensureDefaultJobHandlersRegistered(): void {
         typeof job.payload?.overrideOffsetSec === "number"
           ? job.payload.overrideOffsetSec
           : undefined;
+      const overrideClipOffsets =
+        job.payload?.overrideClipOffsets &&
+        typeof job.payload.overrideClipOffsets === "object" &&
+        !Array.isArray(job.payload.overrideClipOffsets)
+          ? (job.payload.overrideClipOffsets as Record<string, number>)
+          : undefined;
 
       const syncedClips: Array<{
         id: string;
@@ -353,9 +359,16 @@ export function ensureDefaultJobHandlersRegistered(): void {
         const clip = rawClips[i]!;
         let detectedOffsetSec = clip.detectedOffsetSec;
         let syncConfidence = clip.syncConfidence;
+        const explicitClipOffset =
+          typeof overrideClipOffsets?.[clip.id] === "number" &&
+          Number.isFinite(overrideClipOffsets[clip.id])
+            ? overrideClipOffsets[clip.id]
+            : i === 0 && overrideOffsetSec !== undefined
+              ? overrideOffsetSec
+              : undefined;
 
-        if (i === 0 && overrideOffsetSec !== undefined) {
-          detectedOffsetSec = overrideOffsetSec;
+        if (explicitClipOffset !== undefined) {
+          detectedOffsetSec = explicitClipOffset;
           syncConfidence = 1;
           await db
             .update(socialRawClips)

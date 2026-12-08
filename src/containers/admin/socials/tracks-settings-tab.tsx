@@ -1477,9 +1477,9 @@ export function TracksSettingsTab({
                       value={defaultEditPreset}
                       onChange={(e) => setDefaultEditPreset(e.target.value as EditPreset)}
                     >
-                      <option value="subtle">Subtle (light punch-zoom)</option>
-                      <option value="punchy">Punchy (recommended)</option>
-                      <option value="hard">Hard (aggressive zaag shakes)</option>
+                      <option value="subtle">Subtle (bar zooms + handheld drift)</option>
+                      <option value="punchy">Punchy (recommended — half-bar zooms + shakes)</option>
+                      <option value="hard">Hard (kinetic zooms, lens cuts &amp; Dutch-tilt kicks)</option>
                     </StudioSelect>
                   </div>
 
