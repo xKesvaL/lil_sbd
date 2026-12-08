@@ -12,6 +12,7 @@ import {
   normalizeStorageKey,
   resolveLocalMediaPath,
 } from "./media-storage.server";
+import { pruneStaleUploadSessions } from "./media-upload.server";
 
 export interface MediaCleanupSummary {
   scratchFilesDeleted: number;
@@ -137,6 +138,10 @@ export function cleanupStaleScratchFiles(now = new Date(), maxAgeMs = 2 * 3600_0
       // Ignore files removed concurrently
     }
   }
+
+  const uploadRes = pruneStaleUploadSessions(now, maxAgeMs);
+  deleted += uploadRes.deleted;
+  bytesFreed += uploadRes.bytesFreed;
 
   return { deleted, bytesFreed };
 }

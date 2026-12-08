@@ -32,6 +32,8 @@ import { Route as ApiSocialsUploadRouteImport } from './routes/api/socials/uploa
 import { Route as ApiSocialsVaultUploadRouteImport } from './routes/api/socials/vault-upload'
 import { Route as ApiSocialsMediaSplatRouteImport } from './routes/api/socials/media.$'
 import { Route as ApiSocialsOauthPlatformRouteImport } from './routes/api/socials/oauth.$platform'
+import { Route as ApiSocialsUploadsUploadIdRouteImport } from './routes/api/socials/uploads.$uploadId'
+import { Route as ApiSocialsUploadsInitRouteImport } from './routes/api/socials/uploads.init'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -148,6 +150,17 @@ const ApiSocialsOauthPlatformRoute = ApiSocialsOauthPlatformRouteImport.update({
   path: '/api/socials/oauth/$platform',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSocialsUploadsUploadIdRoute =
+  ApiSocialsUploadsUploadIdRouteImport.update({
+    id: '/api/socials/uploads/$uploadId',
+    path: '/api/socials/uploads/$uploadId',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiSocialsUploadsInitRoute = ApiSocialsUploadsInitRouteImport.update({
+  id: '/api/socials/uploads/init',
+  path: '/api/socials/uploads/init',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -173,6 +186,8 @@ export interface FileRoutesByFullPath {
   '/admin/socials/': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
+  '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
+  '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -195,6 +210,8 @@ export interface FileRoutesByTo {
   '/admin/socials': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
+  '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
+  '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -221,6 +238,8 @@ export interface FileRoutesById {
   '/admin/socials/': typeof AdminSocialsIndexRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
+  '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
+  '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -248,6 +267,8 @@ export interface FileRouteTypes {
     | '/admin/socials/'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
+    | '/api/socials/uploads/$uploadId'
+    | '/api/socials/uploads/init'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -270,6 +291,8 @@ export interface FileRouteTypes {
     | '/admin/socials'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
+    | '/api/socials/uploads/$uploadId'
+    | '/api/socials/uploads/init'
   id:
     | '__root__'
     | '/'
@@ -295,6 +318,8 @@ export interface FileRouteTypes {
     | '/admin/socials/'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
+    | '/api/socials/uploads/$uploadId'
+    | '/api/socials/uploads/init'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -311,6 +336,8 @@ export interface RootRouteChildren {
   ApiSocialsVaultUploadRoute: typeof ApiSocialsVaultUploadRoute
   ApiSocialsMediaSplatRoute: typeof ApiSocialsMediaSplatRoute
   ApiSocialsOauthPlatformRoute: typeof ApiSocialsOauthPlatformRoute
+  ApiSocialsUploadsUploadIdRoute: typeof ApiSocialsUploadsUploadIdRoute
+  ApiSocialsUploadsInitRoute: typeof ApiSocialsUploadsInitRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -476,6 +503,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSocialsOauthPlatformRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/socials/uploads/$uploadId': {
+      id: '/api/socials/uploads/$uploadId'
+      path: '/api/socials/uploads/$uploadId'
+      fullPath: '/api/socials/uploads/$uploadId'
+      preLoaderRoute: typeof ApiSocialsUploadsUploadIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/uploads/init': {
+      id: '/api/socials/uploads/init'
+      path: '/api/socials/uploads/init'
+      fullPath: '/api/socials/uploads/init'
+      preLoaderRoute: typeof ApiSocialsUploadsInitRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -541,6 +582,8 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSocialsVaultUploadRoute: ApiSocialsVaultUploadRoute,
   ApiSocialsMediaSplatRoute: ApiSocialsMediaSplatRoute,
   ApiSocialsOauthPlatformRoute: ApiSocialsOauthPlatformRoute,
+  ApiSocialsUploadsUploadIdRoute: ApiSocialsUploadsUploadIdRoute,
+  ApiSocialsUploadsInitRoute: ApiSocialsUploadsInitRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

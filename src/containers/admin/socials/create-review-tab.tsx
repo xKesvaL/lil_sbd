@@ -83,45 +83,33 @@ import {
   type RecordedTakePayload,
   type StudioOutputBehavior,
 } from "./in-app-camera-studio";
+import {
+  isUploadAbortError,
+  type UploadController,
+  type UploadProgressEvent,
+  uploadMediaWithOptimization,
+} from "#/lib/chunked-uploader";
+import {
+  formatUploadBytes,
+  MAX_VIDEO_DURATION_SEC,
+  MAX_VIDEO_INGEST_BYTES,
+} from "#/lib/upload-policy";
 
-const MAX_UPLOAD_BYTES = 250 * 1024 * 1024;
+interface RawUploadApiResult {
+  storageKey: string;
+  fileName?: string;
+  sizeBytes?: number;
+  durationSec?: number;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+}
 
-function uploadFormDataWithProgress<T>(
-  url: string,
-  formData: FormData,
-  signal: AbortSignal,
-  onProgress: (pct: number) => void,
-): Promise<{ ok: boolean; json: T }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", url);
-    const onAbort = () => xhr.abort();
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable && ev.total > 0) {
-        onProgress(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
-      }
-    };
-    xhr.onload = () => {
-      signal.removeEventListener("abort", onAbort);
-      try {
-        const json = JSON.parse(xhr.responseText || "{}") as T;
-        resolve({ ok: xhr.status >= 200 && xhr.status < 300, json });
-      } catch {
-        reject(new Error(`Server returned invalid response (${xhr.status})`));
-      }
-    };
-    xhr.onerror = () => {
-      signal.removeEventListener("abort", onAbort);
-      reject(new Error("Network error during upload"));
-    };
-    xhr.onabort = () => {
-      signal.removeEventListener("abort", onAbort);
-      reject(new DOMException("Upload cancelled", "AbortError"));
-    };
-    xhr.send(formData);
-  });
+interface DirectUploadApiResult {
+  storageKey?: string;
+  videoUrl: string;
+  videoFileName?: string;
+  videoSizeBytes?: number;
 }
 
 interface CreateReviewTabProps {
@@ -2292,11 +2280,14 @@ export function CreateReviewTab({
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
   const [uploadCountText, setUploadCountText] = useState("");
+  const [uploadStageSubtext, setUploadStageSubtext] = useState("");
+  const [canSkipDeviceOpt, setCanSkipDeviceOpt] = useState(false);
   const [activeReviewIdx, setActiveReviewIdx] = useState(0);
   const [scrollOnFocus, setScrollOnFocus] = useState(false);
   const [dirtyCardIds, setDirtyCardIds] = useState<string[]>([]);
   const cardActionsMapRef = useRef<Map<string, ActiveReviewCardActions>>(new Map());
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadControllerRef = useRef<UploadController | null>(null);
   const submittedTakeIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prefsHydratedRef = useRef(false);
@@ -2548,35 +2539,45 @@ export function CreateReviewTab({
         exactWindow: boolean;
       }> = [];
 
+      const handleProgressUpdate = (prefix: string) => (ev: UploadProgressEvent) => {
+        setUploadProgressPct(ev.stagePct);
+        setUploadCountText(prefix ? `${prefix}: ${ev.label}` : ev.label);
+        setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
+        if (ev.stage === "optimizing_device") {
+          setUploadStageSubtext("Optimizing video on your device for faster upload...");
+        } else if (ev.stage === "optimizing_server") {
+          setUploadStageSubtext("Optimizing video on server before queuing render...");
+        } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
+          setUploadStageSubtext(
+            `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
+          );
+        } else {
+          setUploadStageSubtext("");
+        }
+      };
+
       for (let i = 0; i < pendingTakes.length; i++) {
         const take = pendingTakes[i]!;
-        setUploadCountText(
+        const prefix =
           pendingTakes.length > 1
-            ? `Uploading recorded take ${i + 1}/${pendingTakes.length}...`
-            : "Uploading recorded take...",
-        );
+            ? `Recorded take ${i + 1}/${pendingTakes.length}`
+            : "Recorded take";
+        setUploadProgressPct(0);
+        setUploadCountText(`${prefix}: preparing...`);
         const file = new File([take.blob], take.fileName, {
           type: take.blob.type || "video/webm",
         });
-        const formData = new FormData();
-        formData.append("video", file);
-        formData.append("durationSec", String(take.durationSec));
-        const res = await fetch("/api/socials/raw-upload", {
-          method: "POST",
-          body: formData,
+        const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+          file,
+          purpose: "raw",
+          clientDurationSec: take.durationSec,
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onProgress: handleProgressUpdate(prefix),
         });
-        const json = (await res.json()) as {
-          storageKey?: string;
-          fileName?: string;
-          sizeBytes?: number;
-          durationSec?: number;
-          width?: number | null;
-          height?: number | null;
-          fps?: number | null;
-          error?: string;
-        };
-        if (!res.ok || !json.storageKey) {
-          throw new Error(json.error || `Failed to upload take ${i + 1}`);
+        if (!json?.storageKey) {
+          throw new Error(`Failed to upload take ${i + 1}`);
         }
         uploaded.push({
           takeId: take.id,
@@ -2715,17 +2716,23 @@ export function CreateReviewTab({
         );
       }
     } finally {
+      uploadControllerRef.current = null;
       if (createdCount > 0) {
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
+      setUploadProgressPct(null);
       setUploadCountText("");
+      setUploadStageSubtext("");
+      setCanSkipDeviceOpt(false);
     }
   };
 
   const handleAttachUploadForPost = async (targetPost: SocialPostRecord, file: File) => {
-    if (file.size > MAX_UPLOAD_BYTES) {
-      toast.error(`"${file.name}" exceeds the 250 MB upload limit.`);
+    if (file.size > MAX_VIDEO_INGEST_BYTES) {
+      toast.error(
+        `"${file.name}" is ${formatUploadBytes(file.size)} (max ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} per clip).`,
+      );
       return;
     }
     const targetTrack =
@@ -2735,44 +2742,44 @@ export function CreateReviewTab({
       toast.error("Link a track with master audio to auto-edit this rollout slot.");
       return;
     }
-    const formData = new FormData();
-    formData.append("video", file);
-    const res = await fetch("/api/socials/raw-upload", { method: "POST", body: formData });
-    const json = (await res.json()) as {
-      storageKey?: string;
-      fileName?: string;
-      sizeBytes?: number;
-      durationSec?: number;
-      width?: number | null;
-      height?: number | null;
-      fps?: number | null;
-      error?: string;
-    };
-    if (!res.ok || !json.storageKey) {
-      toast.error(json.error || `Could not upload ${file.name}`);
-      return;
+    const toastId = toast.loading(`Preparing "${file.name}"...`);
+    try {
+      const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+        file,
+        purpose: "raw",
+        onProgress: (ev) => {
+          toast.loading(`${file.name} — ${ev.label}`, { id: toastId });
+        },
+      });
+      if (!json?.storageKey) {
+        throw new Error(`Could not upload ${file.name}`);
+      }
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          existingPostId: targetPost.id,
+          rawClips: [
+            {
+              storageKey: json.storageKey,
+              fileName: json.fileName || file.name,
+              sizeBytes: json.sizeBytes ?? file.size,
+              durationSec: json.durationSec ?? null,
+              width: json.width ?? null,
+              height: json.height ?? null,
+              fps: json.fps ?? null,
+            },
+          ],
+          preset: selectedPreset,
+          fullAutopilot: false,
+        },
+      });
+      await onRefresh();
+      toast.success(`Attached clip & queued render for "${targetPost.title}".`, { id: toastId });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Could not upload ${file.name}`, {
+        id: toastId,
+      });
     }
-    await createAutoEditPostServerFn({
-      data: {
-        catalogItemId: targetTrack.id,
-        existingPostId: targetPost.id,
-        rawClips: [
-          {
-            storageKey: json.storageKey,
-            fileName: json.fileName || file.name,
-            sizeBytes: json.sizeBytes ?? file.size,
-            durationSec: json.durationSec ?? null,
-            width: json.width ?? null,
-            height: json.height ?? null,
-            fps: json.fps ?? null,
-          },
-        ],
-        preset: selectedPreset,
-        fullAutopilot: false,
-      },
-    });
-    await onRefresh();
-    toast.success(`Attached clip & queued render for "${targetPost.title}".`);
   };
 
   const handleAttachVaultClipForPost = async (
@@ -2860,10 +2867,10 @@ export function CreateReviewTab({
     }
 
     // Client-side file size & batch-limit validation before starting uploads
-    const oversized = videoFiles.find((f) => f.size > MAX_UPLOAD_BYTES);
+    const oversized = videoFiles.find((f) => f.size > MAX_VIDEO_INGEST_BYTES);
     if (oversized) {
       toast.error(
-        `"${oversized.name}" is ${formatBytes(oversized.size)} (max 250 MB per clip). Trim or compress it before uploading.`,
+        `"${oversized.name}" is ${formatUploadBytes(oversized.size)} (max ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} per clip). Trim it under ${MAX_VIDEO_DURATION_SEC / 60} minutes before uploading.`,
       );
       return;
     }
@@ -2882,6 +2889,8 @@ export function CreateReviewTab({
     uploadAbortRef.current = abortController;
     setIsUploading(true);
     setUploadProgressPct(0);
+    setUploadStageSubtext("");
+    setCanSkipDeviceOpt(false);
     let createdCount = 0;
     const isContentPack = useAutoEdit && multiFileBehavior === "pack" && videoFiles.length <= 6;
     const isMultiTakeMashup =
@@ -2889,6 +2898,23 @@ export function CreateReviewTab({
       videoFiles.length >= 2 &&
       videoFiles.length <= 6 &&
       multiFileBehavior === "mashup";
+
+    const bindProgress = (prefix: string) => (ev: UploadProgressEvent) => {
+      setUploadProgressPct(ev.stagePct);
+      setUploadCountText(prefix ? `${prefix} — ${ev.label}` : ev.label);
+      setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
+      if (ev.stage === "optimizing_device") {
+        setUploadStageSubtext("Optimizing video on your device for faster upload...");
+      } else if (ev.stage === "optimizing_server") {
+        setUploadStageSubtext("Optimizing video on server before queuing render...");
+      } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
+        setUploadStageSubtext(
+          `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
+        );
+      } else {
+        setUploadStageSubtext("");
+      }
+    };
 
     try {
       if ((isContentPack || isMultiTakeMashup) && selectedTrack) {
@@ -2904,26 +2930,20 @@ export function CreateReviewTab({
 
         for (let i = 0; i < videoFiles.length; i++) {
           const file = videoFiles[i]!;
+          const prefix = `Take ${i + 1}/${videoFiles.length}${isContentPack ? " (Content Pack)" : " (Mashup)"}: ${file.name}`;
           setUploadProgressPct(0);
-          setUploadCountText(
-            `Uploading take ${i + 1}/${videoFiles.length}${isContentPack ? " for Content Pack" : " for mashup"}: ${file.name}...`,
-          );
-          const formData = new FormData();
-          formData.append("video", file);
-          const { ok, json } = await uploadFormDataWithProgress<{
-            storageKey?: string;
-            fileName?: string;
-            sizeBytes?: number;
-            durationSec?: number;
-            width?: number | null;
-            height?: number | null;
-            fps?: number | null;
-            error?: string;
-          }>("/api/socials/raw-upload", formData, abortController.signal, (pct) =>
-            setUploadProgressPct(pct),
-          );
-          if (!ok || !json.storageKey) {
-            throw new Error(json.error || `Failed to upload take ${file.name}`);
+          setUploadCountText(`${prefix} — Checking video...`);
+          const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+            file,
+            purpose: "raw",
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: bindProgress(prefix),
+          });
+          if (!json?.storageKey) {
+            throw new Error(`Failed to upload take ${file.name}`);
           }
           uploadedTakes.push({
             storageKey: json.storageKey,
@@ -2974,31 +2994,25 @@ export function CreateReviewTab({
 
       for (let i = 0; i < videoFiles.length; i++) {
         const file = videoFiles[i]!;
-        setUploadProgressPct(0);
-        setUploadCountText(
+        const prefix =
           videoFiles.length > 1
-            ? `Uploading ${i + 1}/${videoFiles.length}: ${file.name}...`
-            : `Uploading ${file.name} (${formatBytes(file.size)})...`,
-        );
-
-        const formData = new FormData();
-        formData.append("video", file);
+            ? `${i + 1}/${videoFiles.length} ${file.name}`
+            : file.name;
+        setUploadProgressPct(0);
+        setUploadCountText(`${prefix} — Checking video...`);
 
         if (useAutoEdit && selectedTrack) {
-          const { ok, json } = await uploadFormDataWithProgress<{
-            storageKey?: string;
-            fileName?: string;
-            sizeBytes?: number;
-            durationSec?: number;
-            width?: number | null;
-            height?: number | null;
-            fps?: number | null;
-            error?: string;
-          }>("/api/socials/raw-upload", formData, abortController.signal, (pct) =>
-            setUploadProgressPct(pct),
-          );
-          if (!ok || !json.storageKey) {
-            throw new Error(json.error || `Failed to upload raw clip ${file.name}`);
+          const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+            file,
+            purpose: "raw",
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: bindProgress(prefix),
+          });
+          if (!json?.storageKey) {
+            throw new Error(`Failed to upload raw clip ${file.name}`);
           }
 
           await createAutoEditPostServerFn({
@@ -3021,16 +3035,17 @@ export function CreateReviewTab({
             },
           });
         } else {
-          const { ok, json } = await uploadFormDataWithProgress<{
-            videoUrl?: string;
-            videoFileName?: string;
-            videoSizeBytes?: number;
-            error?: string;
-          }>("/api/socials/upload", formData, abortController.signal, (pct) =>
-            setUploadProgressPct(pct),
-          );
-          if (!ok || !json.videoUrl) {
-            throw new Error(json.error || `Failed to upload ${file.name}`);
+          const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
+            file,
+            purpose: "direct",
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: bindProgress(prefix),
+          });
+          if (!json?.videoUrl) {
+            throw new Error(`Failed to upload ${file.name}`);
           }
 
           await createAutopilotDraftServerFn({
@@ -3055,7 +3070,7 @@ export function CreateReviewTab({
           : `Added ${createdCount} clip(s) to Review Inbox.`,
       );
     } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
+      if (isUploadAbortError(err)) {
         toast.info(
           createdCount > 0
             ? `Upload cancelled (${createdCount} clip${createdCount > 1 ? "s" : ""} already queued).`
@@ -3066,12 +3081,15 @@ export function CreateReviewTab({
       }
     } finally {
       uploadAbortRef.current = null;
+      uploadControllerRef.current = null;
       if (createdCount > 0) {
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
       setUploadProgressPct(null);
       setUploadCountText("");
+      setUploadStageSubtext("");
+      setCanSkipDeviceOpt(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -3490,8 +3508,17 @@ export function CreateReviewTab({
               <>
                 <IconLoader2 className="size-8 animate-spin text-violet-300" />
                 <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
+                {uploadProgressPct !== null ? (
+                  <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
+                    />
+                  </div>
+                ) : null}
                 <p className="text-xs text-muted-foreground">
-                  Uploading pre-synced take(s) &amp; queuing beat-synced FFmpeg render...
+                  {uploadStageSubtext ||
+                    "Uploading pre-synced take(s) & queuing beat-synced FFmpeg render..."}
                 </p>
               </>
             ) : (
@@ -3574,10 +3601,7 @@ export function CreateReviewTab({
               {isUploading ? (
                 <>
                   <IconLoader2 className="size-8 animate-spin text-violet-300" />
-                  <p className="text-sm font-bold text-foreground">
-                    {uploadCountText}
-                    {uploadProgressPct !== null ? ` (${uploadProgressPct}%)` : ""}
-                  </p>
+                  <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
                   {uploadProgressPct !== null ? (
                     <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
                       <div
@@ -3587,21 +3611,38 @@ export function CreateReviewTab({
                     </div>
                   ) : null}
                   <p className="text-xs text-muted-foreground">
-                    {ingestMode === "auto_edit"
-                      ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
-                      : "Uploading video & reserving next Autopilot slot..."}
+                    {uploadStageSubtext ||
+                      (ingestMode === "auto_edit"
+                        ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
+                        : "Uploading video & reserving next Autopilot slot...")}
                   </p>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      uploadAbortRef.current?.abort();
-                    }}
-                  >
-                    Cancel Upload
-                  </Button>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {canSkipDeviceOpt ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          uploadControllerRef.current?.skipDeviceOptimization();
+                        }}
+                      >
+                        Skip &amp; upload raw
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        uploadControllerRef.current?.cancel();
+                        uploadAbortRef.current?.abort();
+                      }}
+                    >
+                      Cancel Upload
+                    </Button>
+                  </div>
                 </>
               ) : (
                 <>
@@ -3616,7 +3657,7 @@ export function CreateReviewTab({
                         : "Drop edited vertical video(s) here or click to browse"}
                   </p>
                   <p className="max-w-lg text-xs text-muted-foreground">
-                    MP4 / MOV up to 250 MB •{" "}
+                    MP4 / MOV / WebM up to {MAX_VIDEO_DURATION_SEC / 60} min (auto-optimized) •{" "}
                     {ingestMode === "auto_edit"
                       ? selectedTrack && trackHasMasterAudio
                         ? multiFileBehavior === "pack"

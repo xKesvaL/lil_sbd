@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -273,10 +274,37 @@ export function getPublicMediaUrl(rawKey: string): string {
   return `/api/socials/media/${key}`;
 }
 
+/**
+ * Moves a file into place without duplicating it on disk. Falls back to
+ * copy + unlink when source and destination live on different devices.
+ */
+export function moveSourceFile(sourcePath: string, destPath: string): void {
+  if (resolve(sourcePath) === resolve(destPath)) return;
+  mkdirSync(dirname(destPath), { recursive: true });
+  try {
+    renameSync(sourcePath, destPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "EXDEV" && code !== "EPERM") throw err;
+    copyFileSync(sourcePath, destPath);
+    try {
+      unlinkSync(sourcePath);
+    } catch {
+      // Staging cleanup will remove the leftover source
+    }
+  }
+}
+
+export interface PutMediaObjectOptions {
+  /** When `input` is a file path, move it into storage instead of copying it. */
+  moveSource?: boolean;
+}
+
 export async function putMediaObject(
   rawKey: string,
   input: Uint8Array | Buffer | string,
   contentType?: string,
+  options?: PutMediaObjectOptions,
 ): Promise<{ key: string; publicUrl: string; sizeBytes: number; storageMode: StorageMode }> {
   const key = normalizeStorageKey(rawKey);
   const resolvedContentType = contentType || guessContentType(key);
@@ -290,6 +318,13 @@ export async function putMediaObject(
       const errText = await res.text().catch(() => "");
       throw new Error(`S3/R2 upload failed (${res.status}): ${errText.slice(0, 200)}`);
     }
+    if (typeof input === "string" && options?.moveSource) {
+      try {
+        unlinkSync(input);
+      } catch {
+        // Ignore staging cleanup errors
+      }
+    }
     return {
       key,
       publicUrl: getPublicMediaUrl(key),
@@ -302,7 +337,9 @@ export async function putMediaObject(
   mkdirSync(dirname(destPath), { recursive: true });
   let sizeBytes: number;
   if (typeof input === "string") {
-    if (resolve(input) !== resolve(destPath)) {
+    if (options?.moveSource) {
+      moveSourceFile(input, destPath);
+    } else if (resolve(input) !== resolve(destPath)) {
       copyFileSync(input, destPath);
     }
     sizeBytes = statSync(destPath).size;

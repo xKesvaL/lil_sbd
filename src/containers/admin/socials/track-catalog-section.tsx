@@ -50,6 +50,7 @@ import type {
   TrackSectionKind,
 } from "#/db/schema";
 import { cn } from "#/lib/utils";
+import { uploadMediaWithOptimization } from "#/lib/chunked-uploader";
 import {
   analyzeAllCatalogTracksServerFn,
   analyzeCatalogTrackServerFn,
@@ -356,6 +357,7 @@ export function UnifiedTrackEditorModal({
 
   const [isDraggingAudio, setIsDraggingAudio] = useState(false);
   const [isUploadingMaster, setIsUploadingMaster] = useState(false);
+  const [masterUploadPct, setMasterUploadPct] = useState<number | null>(null);
   const [isSavingTrack, setIsSavingTrack] = useState(false);
   const [isDirty, setIsDirty] = useState(false);
 
@@ -418,20 +420,20 @@ export function UnifiedTrackEditorModal({
 
   const handleMasterAudioUpload = async (file: File) => {
     setIsUploadingMaster(true);
+    setMasterUploadPct(0);
     try {
-      const formData = new FormData();
-      formData.append("audio", file);
-      const res = await fetch("/api/socials/master-upload", {
-        method: "POST",
-        body: formData,
-      });
-      const json = (await res.json()) as {
-        masterAudioPath?: string;
+      const json = await uploadMediaWithOptimization<{
+        masterAudioPath: string;
         audioPreviewUrl?: string;
-        error?: string;
-      };
-      if (!res.ok || !json.masterAudioPath) {
-        throw new Error(json.error || "Audio upload failed");
+      }>({
+        file,
+        purpose: "master",
+        onProgress: (ev) => {
+          setMasterUploadPct(ev.stagePct);
+        },
+      });
+      if (!json?.masterAudioPath) {
+        throw new Error("Audio upload failed");
       }
       setItemMasterAudioPath(json.masterAudioPath);
       if (json.audioPreviewUrl) setItemAudioPreviewUrl(json.audioPreviewUrl);
@@ -444,6 +446,7 @@ export function UnifiedTrackEditorModal({
       toast.error(err instanceof Error ? err.message : "Could not upload master audio");
     } finally {
       setIsUploadingMaster(false);
+      setMasterUploadPct(null);
     }
   };
 
@@ -724,7 +727,9 @@ export function UnifiedTrackEditorModal({
                   )}
                   <span>
                     {isUploadingMaster
-                      ? "Uploading..."
+                      ? masterUploadPct !== null
+                        ? `Uploading (${masterUploadPct}%)...`
+                        : "Uploading..."
                       : itemMasterAudioPath
                         ? "Replace Audio"
                         : "Upload Master Audio"}

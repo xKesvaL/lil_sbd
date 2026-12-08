@@ -37,6 +37,16 @@ import type {
 } from "#/db/schema";
 import { cn } from "#/lib/utils";
 import {
+  isUploadAbortError,
+  type UploadController,
+  uploadMediaWithOptimization,
+} from "#/lib/chunked-uploader";
+import {
+  formatUploadBytes,
+  MAX_VIDEO_DURATION_SEC,
+  MAX_VIDEO_INGEST_BYTES,
+} from "#/lib/upload-policy";
+import {
   deleteBrollClipServerFn,
   generateVaultFillBatchServerFn,
   recycleEvergreenPostServerFn,
@@ -455,6 +465,11 @@ export function BrollVaultTab({
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState("");
+  const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
+  const [uploadSubtext, setUploadSubtext] = useState("");
+  const [canSkipDeviceOpt, setCanSkipDeviceOpt] = useState(false);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadControllerRef = useRef<UploadController | null>(null);
   const [uploadResults, setUploadResults] = useState<
     Array<{ name: string; ok: boolean; error?: string }>
   >([]);
@@ -611,41 +626,73 @@ export function BrollVaultTab({
       return;
     }
 
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
     setIsUploading(true);
+    setUploadProgressPct(0);
+    setUploadSubtext("");
+    setCanSkipDeviceOpt(false);
     setUploadResults([]);
     let uploaded = 0;
     let failed = 0;
+    let cancelled = false;
     const perFileResults: Array<{ name: string; ok: boolean; error?: string }> = [];
 
     try {
       for (let i = 0; i < videoFiles.length; i++) {
+        if (abortController.signal.aborted) {
+          cancelled = true;
+          break;
+        }
         const file = videoFiles[i]!;
-        setUploadProgressText(
+        const prefix =
           videoFiles.length > 1
-            ? `Uploading ${i + 1}/${videoFiles.length}: ${file.name}...`
-            : `Uploading ${file.name}...`,
-        );
+            ? `${i + 1}/${videoFiles.length} ${file.name}`
+            : file.name;
+        setUploadProgressPct(0);
+        setUploadProgressText(`${prefix} — Checking video...`);
 
         try {
-          if (file.size > 250 * 1024 * 1024) {
-            throw new Error(`Exceeds 250 MB limit (${formatBytes(file.size)})`);
+          if (file.size > MAX_VIDEO_INGEST_BYTES) {
+            throw new Error(
+              `Exceeds ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} limit (${formatUploadBytes(file.size)})`,
+            );
           }
-          const formData = new FormData();
-          formData.append("video", file);
-          formData.append("tags", JSON.stringify(uploadTags));
-          formData.append("energyLevel", uploadEnergy);
-
-          const res = await fetch("/api/socials/vault-upload", {
-            method: "POST",
-            body: formData,
+          await uploadMediaWithOptimization({
+            file,
+            purpose: "vault",
+            vault: {
+              tags: uploadTags,
+              energyLevel: uploadEnergy,
+            },
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: (ev) => {
+              setUploadProgressPct(ev.stagePct);
+              setUploadProgressText(`${prefix} — ${ev.label}`);
+              setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
+              if (ev.stage === "optimizing_device") {
+                setUploadSubtext("Optimizing video on your device for faster upload...");
+              } else if (ev.stage === "optimizing_server") {
+                setUploadSubtext("Optimizing on server & generating preview thumbnail...");
+              } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
+                setUploadSubtext(
+                  `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
+                );
+              } else {
+                setUploadSubtext("Probing resolution & generating preview thumbnail...");
+              }
+            },
           });
-          const json = (await res.json()) as { error?: string };
-          if (!res.ok) {
-            throw new Error(json.error || `Upload failed (${res.status})`);
-          }
           uploaded++;
           perFileResults.push({ name: file.name, ok: true });
         } catch (err) {
+          if (isUploadAbortError(err)) {
+            cancelled = true;
+            break;
+          }
           failed++;
           perFileResults.push({
             name: file.name,
@@ -656,7 +703,13 @@ export function BrollVaultTab({
         setUploadResults([...perFileResults]);
       }
 
-      if (uploaded > 0 && failed === 0) {
+      if (cancelled) {
+        toast.info(
+          uploaded > 0
+            ? `Upload cancelled (${uploaded} clip${uploaded > 1 ? "s" : ""} already added to Vault).`
+            : "Upload cancelled.",
+        );
+      } else if (uploaded > 0 && failed === 0) {
         toast.success(
           `Added ${uploaded} clip${uploaded > 1 ? "s" : ""} to B-Roll Vault (protected from auto-cleanup).`,
         );
@@ -666,11 +719,16 @@ export function BrollVaultTab({
         toast.error(perFileResults[0]?.error || "Vault upload failed");
       }
     } finally {
+      uploadAbortRef.current = null;
+      uploadControllerRef.current = null;
       if (uploaded > 0) {
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
       setUploadProgressText("");
+      setUploadProgressPct(null);
+      setUploadSubtext("");
+      setCanSkipDeviceOpt(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -1247,16 +1305,51 @@ export function BrollVaultTab({
               isDragging
                 ? "border-violet-400 bg-primary/18"
                 : "border-border/80 bg-card/35 hover:border-violet-400/65 hover:bg-card/55",
-              isUploading && "pointer-events-none opacity-80",
+              isUploading && "cursor-wait opacity-90",
             )}
           >
             {isUploading ? (
               <>
                 <IconLoader2 className="size-7 animate-spin text-violet-300" />
                 <p className="text-sm font-bold text-foreground">{uploadProgressText}</p>
+                {uploadProgressPct !== null ? (
+                  <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
+                    />
+                  </div>
+                ) : null}
                 <p className="text-xs text-muted-foreground">
-                  Probing resolution &amp; generating preview thumbnail...
+                  {uploadSubtext || "Probing resolution & generating preview thumbnail..."}
                 </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  {canSkipDeviceOpt ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        uploadControllerRef.current?.skipDeviceOptimization();
+                      }}
+                    >
+                      Skip &amp; upload raw
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      uploadControllerRef.current?.cancel();
+                      uploadAbortRef.current?.abort();
+                    }}
+                  >
+                    Cancel Upload
+                  </Button>
+                </div>
               </>
             ) : (
               <>
@@ -1267,7 +1360,7 @@ export function BrollVaultTab({
                   Drop reusable B-Roll clip(s) here or click to browse
                 </p>
                 <p className="text-xs text-muted-foreground">
-                  MP4 / MOV / WebM up to 250 MB • Tip: you can also click &ldquo;Save to Vault&rdquo; on any
+                  MP4 / MOV / WebM up to {MAX_VIDEO_DURATION_SEC / 60} min (auto-optimized) • Tip: you can also click &ldquo;Save to Vault&rdquo; on any
                   raw take in Create &amp; Review
                 </p>
               </>
