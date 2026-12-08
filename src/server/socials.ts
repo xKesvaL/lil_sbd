@@ -300,6 +300,22 @@ export const runMediaCleanupNowServerFn = createServerFn({ method: "POST" }).han
   return runMediaCleanupNowImpl();
 });
 
+export const listStoredMediaServerFn = createServerFn({ method: "GET" }).handler(async () => {
+  const { listStoredMediaImpl } = await import("./socials.server");
+  return listStoredMediaImpl();
+});
+
+export const deleteStoredMediaServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      storageKeys: z.array(z.string().min(1)).min(1).max(100),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { deleteStoredMediaImpl } = await import("./socials.server");
+    return deleteStoredMediaImpl(data);
+  });
+
 const readinessProbeIdEnum = z.enum([
   "database",
   "ffmpeg",

@@ -31,7 +31,7 @@ export interface S3Config {
   publicUrl?: string;
 }
 
-const ALLOWED_NAMESPACES = new Set<string>([
+export const ALLOWED_STORAGE_NAMESPACES: readonly StorageNamespace[] = [
   "raw",
   "vault",
   "rendered",
@@ -39,7 +39,9 @@ const ALLOWED_NAMESPACES = new Set<string>([
   "thumbs",
   "stories",
   "socials",
-]);
+] as const;
+
+const ALLOWED_NAMESPACES = new Set<string>(ALLOWED_STORAGE_NAMESPACES);
 
 export function getSocialDataDir(): string {
   const custom = process.env.SOCIAL_DATA_DIR?.trim();
@@ -127,6 +129,27 @@ export function normalizeStorageKey(rawKey: string): string {
   throw new Error(`Unsupported storage key path: ${rawKey}`);
 }
 
+export function tryNormalizeStorageKey(rawKeyOrUrl: string | null | undefined): string | null {
+  if (!rawKeyOrUrl) return null;
+  let candidate = rawKeyOrUrl.trim();
+  if (!candidate) return null;
+
+  const s3Public = getS3Config()?.publicUrl;
+  if (s3Public && candidate.startsWith(`${s3Public}/`)) {
+    candidate = candidate.slice(s3Public.length + 1);
+  } else if (/^https?:\/\//i.test(candidate)) {
+    return null;
+  } else if (candidate.startsWith("/") && !candidate.startsWith("/api/socials/media/")) {
+    return null;
+  }
+
+  try {
+    return normalizeStorageKey(candidate);
+  } catch {
+    return null;
+  }
+}
+
 export function buildStorageKey(namespace: StorageNamespace, originalFileName: string): string {
   const ext = extname(originalFileName).toLowerCase().replace(/[^.a-z0-9]/g, "") || ".bin";
   const safeBase = originalFileName
@@ -177,16 +200,15 @@ function hmacSha256(key: Buffer | string, data: string): Buffer {
   return createHmac("sha256", key).update(data).digest();
 }
 
+function encodeRfc3986Component(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
 function encodeRfc3986Path(path: string): string {
-  return path
-    .split("/")
-    .map((segment) =>
-      encodeURIComponent(segment).replace(
-        /[!'()*]/g,
-        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-      ),
-    )
-    .join("/");
+  return path.split("/").map(encodeRfc3986Component).join("/");
 }
 
 async function signedS3Fetch(
@@ -195,12 +217,20 @@ async function signedS3Fetch(
   key: string,
   body?: Uint8Array,
   contentType?: string,
+  queryParams?: Record<string, string>,
 ): Promise<Response> {
-  const normalizedKey = normalizeStorageKey(key);
   const endpointUrl = new URL(config.endpoint);
-  const objectPath = `/${config.bucket}/${normalizedKey}`;
+  const objectPath = key ? `/${config.bucket}/${normalizeStorageKey(key)}` : `/${config.bucket}`;
   const canonicalUri = encodeRfc3986Path(objectPath);
-  const targetUrl = `${endpointUrl.origin}${canonicalUri}`;
+  const canonicalQuery = queryParams
+    ? Object.keys(queryParams)
+        .sort()
+        .map((k) => `${encodeRfc3986Component(k)}=${encodeRfc3986Component(queryParams[k] ?? "")}`)
+        .join("&")
+    : "";
+  const targetUrl = canonicalQuery
+    ? `${endpointUrl.origin}${canonicalUri}?${canonicalQuery}`
+    : `${endpointUrl.origin}${canonicalUri}`;
 
   const now = new Date();
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
@@ -223,7 +253,7 @@ async function signedS3Fetch(
   const canonicalRequest = [
     method,
     canonicalUri,
-    "",
+    canonicalQuery,
     canonicalHeaders,
     signedHeaders,
     payloadHash,
@@ -433,6 +463,168 @@ export async function deleteMediaObject(rawKey: string): Promise<void> {
   }
 }
 
+export interface StoredMediaObject {
+  key: string;
+  namespace: StorageNamespace;
+  fileName: string;
+  sizeBytes: number;
+  lastModifiedAt: string;
+  contentType: string;
+  publicUrl: string;
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'");
+}
+
+function parseS3ListXml(xml: string): {
+  entries: Array<{ key: string; sizeBytes: number; lastModifiedAt: string }>;
+  nextContinuationToken: string | null;
+} {
+  const entries: Array<{ key: string; sizeBytes: number; lastModifiedAt: string }> = [];
+  const contentsRegex = /<Contents>([\s\S]*?)<\/Contents>/g;
+  for (const match of xml.matchAll(contentsRegex)) {
+    const block = match[1] ?? "";
+    const keyMatch = /<Key>([\s\S]*?)<\/Key>/.exec(block);
+    if (!keyMatch?.[1]) continue;
+    const rawKey = decodeXmlEntities(keyMatch[1].trim());
+    const sizeMatch = /<Size>(\d+)<\/Size>/.exec(block);
+    const modMatch = /<LastModified>([\s\S]*?)<\/LastModified>/.exec(block);
+    const sizeBytes = sizeMatch?.[1] ? Number.parseInt(sizeMatch[1], 10) : 0;
+    const lastModifiedAt = modMatch?.[1]?.trim() || new Date().toISOString();
+    entries.push({
+      key: rawKey,
+      sizeBytes: Number.isFinite(sizeBytes) ? sizeBytes : 0,
+      lastModifiedAt,
+    });
+  }
+
+  const isTruncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+  const tokenMatch = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml);
+  const nextContinuationToken =
+    isTruncated && tokenMatch?.[1] ? decodeXmlEntities(tokenMatch[1].trim()) : null;
+
+  return { entries, nextContinuationToken };
+}
+
+async function listS3NamespaceObjects(
+  config: S3Config,
+  namespace: StorageNamespace,
+): Promise<StoredMediaObject[]> {
+  const results: StoredMediaObject[] = [];
+  let continuationToken: string | null = null;
+  let pages = 0;
+
+  while (pages < 20) {
+    pages++;
+    const query: Record<string, string> = {
+      "list-type": "2",
+      prefix: `${namespace}/`,
+      "max-keys": "1000",
+    };
+    if (continuationToken) {
+      query["continuation-token"] = continuationToken;
+    }
+
+    const res = await signedS3Fetch(config, "GET", "", undefined, undefined, query);
+    if (!res.ok) {
+      throw new Error(`S3/R2 list failed (${res.status}) for prefix ${namespace}/`);
+    }
+    const xml = await res.text();
+    const parsed = parseS3ListXml(xml);
+    for (const entry of parsed.entries) {
+      let normalized: string;
+      try {
+        normalized = normalizeStorageKey(entry.key);
+      } catch {
+        continue;
+      }
+      const [ns, fileName] = normalized.split("/") as [StorageNamespace, string];
+      if (!fileName || ns !== namespace) continue;
+      results.push({
+        key: normalized,
+        namespace: ns,
+        fileName,
+        sizeBytes: entry.sizeBytes,
+        lastModifiedAt: entry.lastModifiedAt,
+        contentType: guessContentType(normalized),
+        publicUrl: getPublicMediaUrl(normalized),
+      });
+    }
+
+    if (!parsed.nextContinuationToken) break;
+    continuationToken = parsed.nextContinuationToken;
+  }
+
+  return results;
+}
+
+export function listLocalMediaObjects(options?: {
+  namespace?: StorageNamespace;
+}): StoredMediaObject[] {
+  const uploadsRoot = getUploadsRootDir();
+  const namespaces = options?.namespace ? [options.namespace] : ALLOWED_STORAGE_NAMESPACES;
+  const items: StoredMediaObject[] = [];
+
+  for (const ns of namespaces) {
+    const nsDir = join(uploadsRoot, ns);
+    if (!existsSync(nsDir)) continue;
+    for (const entry of readdirSync(nsDir)) {
+      const fullPath = join(nsDir, entry);
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile()) continue;
+        const key = normalizeStorageKey(`${ns}/${entry}`);
+        items.push({
+          key,
+          namespace: ns,
+          fileName: entry,
+          sizeBytes: st.size,
+          lastModifiedAt: st.mtime.toISOString(),
+          contentType: guessContentType(key),
+          publicUrl: getPublicMediaUrl(key),
+        });
+      } catch {
+        // Ignore transient or invalid files
+      }
+    }
+  }
+
+  items.sort((a, b) => b.lastModifiedAt.localeCompare(a.lastModifiedAt));
+  return items;
+}
+
+export async function listMediaObjects(options?: {
+  namespace?: StorageNamespace;
+}): Promise<StoredMediaObject[]> {
+  const byKey = new Map<string, StoredMediaObject>();
+  for (const localItem of listLocalMediaObjects(options)) {
+    byKey.set(localItem.key, localItem);
+  }
+
+  const s3 = getS3Config();
+  if (s3) {
+    const namespaces = options?.namespace ? [options.namespace] : ALLOWED_STORAGE_NAMESPACES;
+    const remoteLists = await Promise.all(
+      namespaces.map((ns) => listS3NamespaceObjects(s3, ns).catch(() => [])),
+    );
+    for (const list of remoteLists) {
+      for (const remoteItem of list) {
+        byKey.set(remoteItem.key, remoteItem);
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) =>
+    b.lastModifiedAt.localeCompare(a.lastModifiedAt),
+  );
+}
+
 export function getLocalStorageStats(): {
   storageMode: StorageMode;
   dataDir: string;
@@ -443,7 +635,7 @@ export function getLocalStorageStats(): {
   const byNamespace: Record<string, { files: number; bytes: number }> = {};
   let totalBytes = 0;
 
-  for (const ns of ALLOWED_NAMESPACES) {
+  for (const ns of ALLOWED_STORAGE_NAMESPACES) {
     const nsDir = join(uploadsRoot, ns);
     let files = 0;
     let bytes = 0;
@@ -470,4 +662,48 @@ export function getLocalStorageStats(): {
     totalBytes,
     byNamespace,
   };
+}
+
+export function buildStorageStatsFromObjects(objects: StoredMediaObject[]): {
+  storageMode: StorageMode;
+  dataDir: string;
+  totalBytes: number;
+  byNamespace: Record<string, { files: number; bytes: number }>;
+} {
+  const byNamespace: Record<string, { files: number; bytes: number }> = {};
+  for (const ns of ALLOWED_STORAGE_NAMESPACES) {
+    byNamespace[ns] = { files: 0, bytes: 0 };
+  }
+  let totalBytes = 0;
+  for (const item of objects) {
+    const bucket = byNamespace[item.namespace] ?? { files: 0, bytes: 0 };
+    bucket.files += 1;
+    bucket.bytes += item.sizeBytes;
+    byNamespace[item.namespace] = bucket;
+    totalBytes += item.sizeBytes;
+  }
+
+  return {
+    storageMode: getStorageMode(),
+    dataDir: getSocialDataDir(),
+    totalBytes,
+    byNamespace,
+  };
+}
+
+export async function getMediaStorageStats(): Promise<{
+  storageMode: StorageMode;
+  dataDir: string;
+  totalBytes: number;
+  byNamespace: Record<string, { files: number; bytes: number }>;
+}> {
+  if (!getS3Config()) {
+    return getLocalStorageStats();
+  }
+  try {
+    const objects = await listMediaObjects();
+    return buildStorageStatsFromObjects(objects);
+  } catch {
+    return getLocalStorageStats();
+  }
 }

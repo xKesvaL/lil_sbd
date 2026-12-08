@@ -61,6 +61,10 @@ import {
   triggerWorkerTickSoon,
 } from "./jobs.server";
 import {
+  deleteUserStoredMedia,
+  listUserStoredMedia,
+} from "./media-browser.server";
+import {
   getSystemReadinessDiagnostics,
   runMediaLifecycleCleanup,
 } from "./media-cleanup.server";
@@ -72,7 +76,7 @@ import {
 import {
   deleteMediaObject,
   ensureLocalMediaFile,
-  getLocalStorageStats,
+  getMediaStorageStats,
   mediaObjectExists,
 } from "./media-storage.server";
 import {
@@ -301,7 +305,7 @@ export async function getStudioDashboardImpl() {
     connections,
     oauthEnvConfigured,
     databaseMode: getDatabaseMode(),
-    storageStats: getLocalStorageStats(),
+    storageStats: await getMediaStorageStats(),
     recentJobs,
     rawClips,
     brollClips,
@@ -1343,6 +1347,16 @@ export async function runMediaCleanupNowImpl() {
   const session = await requireSessionImpl();
   const summary = await runMediaLifecycleCleanup({ userId: session.user.id });
   return { ok: true, summary };
+}
+
+export async function listStoredMediaImpl() {
+  const session = await requireSessionImpl();
+  return listUserStoredMedia(session.user.id);
+}
+
+export async function deleteStoredMediaImpl(data: { storageKeys: string[] }) {
+  const session = await requireSessionImpl();
+  return deleteUserStoredMedia(session.user.id, data.storageKeys);
 }
 
 export async function runReadinessProbesImpl(data?: { probeIds?: ReadinessProbeId[] }) {

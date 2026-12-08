@@ -6,7 +6,6 @@ import {
   IconChevronDown,
   IconChevronUp,
   IconCopy,
-  IconDatabase,
   IconDisc,
   IconEdit,
   IconEye,
@@ -59,7 +58,6 @@ import {
   createHashtagPresetServerFn,
   deleteHashtagPresetServerFn,
   disconnectSocialAccountServerFn,
-  runMediaCleanupNowServerFn,
   runReadinessProbesServerFn,
   sendWeeklyDigestNowServerFn,
   testDiscordWebhookServerFn,
@@ -84,6 +82,7 @@ import {
   type StorageStatsSummary,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
+import { MediaStoragePanel } from "./media-storage-panel";
 import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
 import { TrackCatalogSection } from "./track-catalog-section";
 
@@ -164,12 +163,6 @@ const HASHTAG_PLATFORM_LABELS: Record<"all" | "instagram" | "tiktok" | "youtube_
   tiktok: "TikTok",
   youtube_shorts: "YouTube Shorts",
 };
-
-function formatMb(bytes: number): string {
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 function computeNextCadenceSlotPreview(
   cadenceDays: number[],
@@ -397,10 +390,6 @@ export function TracksSettingsTab({
   const [presetToDelete, setPresetToDelete] = useState<HashtagPresetRecord | null>(null);
   const [isDeletingPreset, setIsDeletingPreset] = useState(false);
 
-  // Cleanup confirmation dialog (REC-55)
-  const [confirmCleanupOpen, setConfirmCleanupOpen] = useState(false);
-  const [isRunningCleanup, setIsRunningCleanup] = useState(false);
-
   const openConfigurePlatform = useCallback(
     (platform: PublishablePlatform, withSetupNotice = false) => {
       const existing = connections.find((c) => c.platform === platform);
@@ -463,26 +452,6 @@ export function TracksSettingsTab({
     } finally {
       setIsProbingAll(false);
       setProbingSingleId(null);
-    }
-  };
-
-  const handleRunCleanupNow = async () => {
-    setIsRunningCleanup(true);
-    try {
-      const res = await runMediaCleanupNowServerFn();
-      setConfirmCleanupOpen(false);
-      await onRefresh();
-      const s = res.summary;
-      const totalDeleted = s.scratchFilesDeleted + s.rawClipsDeleted + s.renderedVideosDeleted;
-      toast.success(
-        totalDeleted > 0
-          ? `Cleaned ${totalDeleted} file(s) — freed ${formatMb(s.bytesFreed)}.`
-          : "Storage is already clean — nothing expired yet.",
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Cleanup failed");
-    } finally {
-      setIsRunningCleanup(false);
     }
   };
 
@@ -2035,96 +2004,18 @@ export function TracksSettingsTab({
           className="grid gap-6 lg:grid-cols-2"
         >
           {storageStats ? (
-            <Card className="border border-border/75 bg-card/50">
-              <CardHeader className="pb-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <CardTitle className="flex items-center gap-2 text-base">
-                      <IconDatabase className="size-4.5 text-violet-300" />
-                      <span>Media Storage &amp; Cleanup</span>
-                    </CardTitle>
-                    <CardDescription className="text-xs">
-                      Adapter:{" "}
-                      <strong className="text-foreground">
-                        {storageStats.storageMode === "s3_r2"
-                          ? "Cloudflare R2 / S3"
-                          : "Local NVMe"}
-                      </strong>{" "}
-                      • Auto-cleans every 12h
-                    </CardDescription>
-                  </div>
-                  <Button
-                    size="xs"
-                    variant="outline"
-                    disabled={isRunningCleanup}
-                    onClick={() => setConfirmCleanupOpen(true)}
-                  >
-                    {isRunningCleanup ? (
-                      <IconLoader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <IconTrash className="size-3.5" />
-                    )}
-                    <span>{isRunningCleanup ? "Cleaning..." : "Run Cleanup Now"}</span>
-                  </Button>
-                </div>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-foreground">
-                      {formatMb(storageStats.totalBytes)} used
-                    </span>
-                    <span className="text-muted-foreground">
-                      Cap: {savedCapGb} GB ({storagePct}%)
-                    </span>
-                  </div>
-                  <div className="h-2 w-full overflow-hidden bg-muted">
-                    <div
-                      className={cn(
-                        "h-full transition-all",
-                        storagePct >= 85
-                          ? "bg-rose-400"
-                          : storagePct >= 60
-                            ? "bg-amber-400"
-                            : "bg-primary",
-                      )}
-                      style={{ width: `${Math.max(2, storagePct)}%` }}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-3">
-                  {(
-                    [
-                      ["raw", "Raw Takes"],
-                      ["vault", "B-Roll Vault"],
-                      ["rendered", "Final Renders"],
-                      ["masters", "Demo Masters"],
-                      ["thumbs", "Thumbnails"],
-                      ["stories", "Promo Stories"],
-                    ] as const
-                  ).map(([ns, label]) => {
-                    const info = storageStats.byNamespace[ns] ?? { files: 0, bytes: 0 };
-                    return (
-                      <div
-                        key={ns}
-                        className="border border-border/65 bg-background/65 p-2.5 text-center"
-                      >
-                        <p className="text-xs text-muted-foreground">{label}</p>
-                        <p className="mt-0.5 font-bold text-foreground">{formatMb(info.bytes)}</p>
-                        <p className="text-xs text-muted-foreground">
-                          {info.files} file{info.files === 1 ? "" : "s"}
-                        </p>
-                      </div>
-                    );
-                  })}
-                </div>
-              </CardContent>
-            </Card>
+            <MediaStoragePanel
+              storageStats={storageStats}
+              savedCapGb={savedCapGb}
+              rawRetentionDays={profile.rawRetentionDays ?? 7}
+              renderedRetentionDays={profile.renderedRetentionDays ?? 90}
+              timeZone={profile.timezone}
+              onRefreshDashboard={onRefresh}
+            />
           ) : null}
 
           {diagnostics ? (
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="border border-border/75 bg-card/50 lg:col-span-2">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
@@ -2638,17 +2529,6 @@ export function TracksSettingsTab({
         variant="destructive"
         isPending={isDeletingPreset}
         onConfirm={confirmDeletePreset}
-      />
-
-      <ConfirmActionDialog
-        open={confirmCleanupOpen}
-        onOpenChange={setConfirmCleanupOpen}
-        title="Run media storage cleanup now?"
-        description={`Deletes expired raw takes older than ${profile.rawRetentionDays ?? 7} day(s) and expired final renders older than ${profile.renderedRetentionDays ?? 90} day(s). B-Roll Vault clips and Demo Masters are exempt and will never be removed.`}
-        confirmLabel="Run Cleanup"
-        variant="destructive"
-        isPending={isRunningCleanup}
-        onConfirm={handleRunCleanupNow}
       />
 
       <ConfirmActionDialog

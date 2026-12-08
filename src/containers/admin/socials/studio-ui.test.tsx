@@ -10,6 +10,8 @@ import type {
 const mockRunReadinessProbes = vi.fn();
 const mockGeneratePromoStory = vi.fn();
 const mockGenerateRollout = vi.fn();
+const mockListStoredMedia = vi.fn();
+const mockDeleteStoredMedia = vi.fn();
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({
@@ -34,9 +36,11 @@ vi.mock("#/server/socials", () => ({
   deleteCampaignServerFn: vi.fn(),
   deleteCatalogItemServerFn: vi.fn(),
   deleteHashtagPresetServerFn: vi.fn(),
+  deleteStoredMediaServerFn: (...args: unknown[]) => mockDeleteStoredMedia(...args),
   disconnectSocialAccountServerFn: vi.fn(),
   generatePromoStoryCardServerFn: (...args: unknown[]) => mockGeneratePromoStory(...args),
   generateReleaseCampaignServerFn: (...args: unknown[]) => mockGenerateRollout(...args),
+  listStoredMediaServerFn: (...args: unknown[]) => mockListStoredMedia(...args),
   publishPromoStoryToInstagramServerFn: vi.fn(),
   runMediaCleanupNowServerFn: vi.fn(),
   runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
@@ -378,6 +382,139 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
       expect(screen.getByText("Failed")).toBeTruthy();
       expect(screen.getByText(/Fix: Verify GEMINI_API_KEY/)).toBeTruthy();
     });
+  });
+
+  it("lets users inspect stored media files, filter by category or unused status, and delete files individually", async () => {
+    mockListStoredMedia.mockResolvedValue({
+      items: [
+        {
+          key: "raw/1765123456789-ab12cd-wrong-video.mp4",
+          namespace: "raw",
+          fileName: "1765123456789-ab12cd-wrong-video.mp4",
+          displayName: "wrong-video.mp4",
+          sizeBytes: 12 * 1024 * 1024,
+          lastModifiedAt: NOW.toISOString(),
+          contentType: "video/mp4",
+          mediaKind: "video",
+          publicUrl: "/api/socials/media/raw/1765123456789-ab12cd-wrong-video.mp4",
+          thumbnailUrl: null,
+          references: [],
+          isOrphaned: true,
+        },
+        {
+          key: "rendered/1765123456790-ef34gh-phonky-drop.mp4",
+          namespace: "rendered",
+          fileName: "1765123456790-ef34gh-phonky-drop.mp4",
+          displayName: "phonky-drop.mp4",
+          sizeBytes: 8 * 1024 * 1024,
+          lastModifiedAt: new Date(NOW.getTime() - 3600_000).toISOString(),
+          contentType: "video/mp4",
+          mediaKind: "video",
+          publicUrl: "/api/socials/media/rendered/1765123456790-ef34gh-phonky-drop.mp4",
+          thumbnailUrl: "/api/socials/media/thumbs/phonky-drop.jpg",
+          references: [
+            {
+              kind: "post_video",
+              entityId: "post-1",
+              label: "PHONKYZAAG Drop",
+              detail: "Post Video · Ready / Scheduled",
+            },
+          ],
+          isOrphaned: false,
+        },
+      ],
+      stats: {
+        storageMode: "local_nvme",
+        dataDir: ".data",
+        totalBytes: 20 * 1024 * 1024,
+        byNamespace: {
+          raw: { files: 1, bytes: 12 * 1024 * 1024 },
+          vault: { files: 0, bytes: 0 },
+          rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+          masters: { files: 0, bytes: 0 },
+          thumbs: { files: 0, bytes: 0 },
+          stories: { files: 0, bytes: 0 },
+          socials: { files: 0, bytes: 0 },
+        },
+      },
+      orphanedCount: 1,
+      orphanedBytes: 12 * 1024 * 1024,
+    });
+
+    mockDeleteStoredMedia.mockResolvedValue({
+      ok: true,
+      deletedKeys: ["raw/1765123456789-ab12cd-wrong-video.mp4"],
+      bytesFreed: 12 * 1024 * 1024,
+      unlinkedCount: 0,
+      stats: {
+        storageMode: "local_nvme",
+        dataDir: ".data",
+        totalBytes: 8 * 1024 * 1024,
+        byNamespace: {
+          raw: { files: 0, bytes: 0 },
+          vault: { files: 0, bytes: 0 },
+          rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+          masters: { files: 0, bytes: 0 },
+          thumbs: { files: 0, bytes: 0 },
+          stories: { files: 0, bytes: 0 },
+          socials: { files: 0, bytes: 0 },
+        },
+      },
+    });
+
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        hashtagPresets={[]}
+        connections={[]}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        storageStats={{
+          storageMode: "local_nvme",
+          dataDir: ".data",
+          totalBytes: 20 * 1024 * 1024,
+          byNamespace: {
+            raw: { files: 1, bytes: 12 * 1024 * 1024 },
+            vault: { files: 0, bytes: 0 },
+            rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+            masters: { files: 0, bytes: 0 },
+            thumbs: { files: 0, bytes: 0 },
+            stories: { files: 0, bytes: 0 },
+          },
+        }}
+        activeSection="system"
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // Wait for stored files inventory to appear
+    await waitFor(() => {
+      expect(screen.getByText("wrong-video.mp4")).toBeTruthy();
+      expect(screen.getByText("phonky-drop.mp4")).toBeTruthy();
+    });
+    expect(screen.getByText("Unused")).toBeTruthy();
+    expect(screen.getByText(/Post Video · Ready \/ Scheduled: PHONKYZAAG Drop/)).toBeTruthy();
+
+    // Filter to Unused files only -> hides linked render
+    fireEvent.click(screen.getByRole("button", { name: "Unused (1)" }));
+    expect(screen.getByText("wrong-video.mp4")).toBeTruthy();
+    expect(screen.queryByText("phonky-drop.mp4")).toBeNull();
+
+    // Delete the wrong video individually even though it was uploaded today
+    fireEvent.click(screen.getByRole("button", { name: "Delete wrong-video.mp4" }));
+    await waitFor(() => {
+      expect(screen.getByText('Delete "wrong-video.mp4"?')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
+
+    await waitFor(() => {
+      expect(mockDeleteStoredMedia).toHaveBeenCalledWith({
+        data: { storageKeys: ["raw/1765123456789-ab12cd-wrong-video.mp4"] },
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText("wrong-video.mp4")).toBeNull();
   });
 
   it("renders SafeZoneOverlay platform guides and WaveformTrimScrubber drop markers", () => {
