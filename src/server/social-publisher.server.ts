@@ -1236,28 +1236,44 @@ export async function testSocialConnection(
     }
 
     if (connection.platform === "tiktok") {
-      const token = await ensureFreshTikTokToken(connection);
-      const res = await fetch(
-        "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username",
+      // Only request fields covered by `user.info.basic` (`open_id`, `display_name`).
+      // Requesting `username` requires the separate `user.info.profile` scope and causes
+      // TikTok to reject the request with `scope_not_authorized`.
+      let token = await ensureFreshTikTokToken(connection);
+      let res = await fetch(
+        "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name",
         {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
+      if (res.status === 401 && connection.refreshToken?.trim()) {
+        token = await ensureFreshTikTokToken(connection, { forceRefresh: true });
+        res = await fetch(
+          "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name",
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+      }
       const json = (await res.json()) as {
-        data?: { user?: { username?: string; display_name?: string } };
+        data?: { user?: { display_name?: string } };
         error?: { code?: string; message?: string };
       };
       if (!res.ok || (json.error?.code && json.error.code !== "ok")) {
+        const msg = json.error?.message || `TikTok API returned ${res.status}`;
+        if (res.status === 401 || json.error?.code === "access_token_invalid") {
+          await persistConnectionAuthError(connection, msg);
+        }
         return {
           ok: false,
           accountLabel: connection.accountName,
-          message: json.error?.message || `TikTok API returned ${res.status}`,
+          message: msg,
         };
       }
-      const name =
-        json.data?.user?.username ||
-        json.data?.user?.display_name ||
-        connection.accountName;
+      if (connection.metadata?.lastAuthError) {
+        await persistConnectionAuthError(connection, null);
+      }
+      const name = json.data?.user?.display_name || connection.accountName;
       return {
         ok: true,
         accountLabel: name,

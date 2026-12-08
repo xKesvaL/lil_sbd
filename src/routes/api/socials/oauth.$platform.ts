@@ -274,18 +274,18 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
 
             let accountName = "TikTok Creator";
             try {
+              // Request only fields covered by `user.info.basic` (`username` requires `user.info.profile`)
               const infoRes = await fetch(
-                "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,username",
+                "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name",
                 {
                   headers: { Authorization: `Bearer ${tokenJson.access_token}` },
                 },
               );
               const infoJson = (await infoRes.json()) as {
-                data?: { user?: { username?: string; display_name?: string } };
+                data?: { user?: { display_name?: string } };
               };
               const u = infoJson.data?.user;
-              if (u?.username) accountName = `@${u.username}`;
-              else if (u?.display_name) accountName = u.display_name;
+              if (u?.display_name) accountName = u.display_name;
             } catch {
               // Keep default label
             }

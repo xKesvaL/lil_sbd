@@ -11,7 +11,11 @@ import {
 import { enqueueDueAutopilotPosts } from "./autopilot-scheduler.server";
 import { buildStorageKey, deleteMediaObject, putMediaObject } from "./media-storage.server";
 import { renderPromoStoryCard } from "./promo-story.server";
-import { evaluateTokenHealth, publishSocialPostToPlatforms } from "./social-publisher.server";
+import {
+  evaluateTokenHealth,
+  publishSocialPostToPlatforms,
+  testSocialConnection,
+} from "./social-publisher.server";
 
 describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story Pipeline", () => {
   const originalPublicUrl = process.env.PUBLIC_APP_URL;
@@ -577,5 +581,52 @@ describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story 
       if (prevGoogleSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
       else process.env.GOOGLE_CLIENT_SECRET = prevGoogleSecret;
     }
+  });
+
+  it("tests TikTok connection using only user.info.basic fields (open_id, display_name) without requiring user.info.profile", async () => {
+    let requestedUrl = "";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        requestedUrl = String(input);
+        if (requestedUrl.includes("username")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                code: "scope_not_authorized",
+                message: "The user did not authorize the scope required for completing this request.",
+              },
+            }),
+            { status: 401 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: { user: { open_id: "tt-123", display_name: "LIL SBD" } },
+            error: { code: "ok" },
+          }),
+          { status: 200 },
+        );
+      }),
+    );
+
+    const res = await testSocialConnection({
+      id: "conn-tt-scope-test",
+      userId: "u-test",
+      platform: "tiktok",
+      accountName: "TikTok Creator",
+      externalAccountId: "tt-123",
+      accessToken: "valid-tt-token",
+      refreshToken: "valid-tt-refresh",
+      tokenExpiresAt: new Date(Date.now() + 3600_000),
+      scopes: "user.info.basic,video.upload,video.publish",
+      metadata: { tiktokPostMode: "inbox" },
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.accountLabel).toBe("LIL SBD");
+    expect(requestedUrl).toBe("https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name");
   });
 });
