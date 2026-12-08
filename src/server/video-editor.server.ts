@@ -1475,10 +1475,130 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
   };
 }
 
+export interface PlannedSegmentFrameTiming {
+  segmentIndex: number;
+  clipId: string;
+  /** Exact 0-based output frame index where this segment begins */
+  startFrame: number;
+  /** Exact exclusive output frame index where this segment ends */
+  endFrame: number;
+  /** Exact number of frames FFmpeg must emit for this segment (>= 1) */
+  frameCount: number;
+  /** Exact output timestamp (seconds) where this cut lands (startFrame / fps) */
+  outputStartSec: number;
+  /** Exact rendered segment duration (frameCount / fps) */
+  exactDurationSec: number;
+  /** Source seek timestamp adjusted to the quantized output frame boundary */
+  sourceSeekSec: number;
+  /** Padded input demux duration (-t) so FFmpeg never stops short before trim=end_frame */
+  inputReadDurationSec: number;
+}
+
+/**
+ * Quantizes cumulative cut boundaries onto the exact constant-fps output frame grid so
+ * per-cut rounding/demuxer differences NEVER accumulate across angle switches.
+ * Every cut lands within <= 0.5 frame (±16.7ms at 30fps) of its exact musical masterStartSec,
+ * regardless of how many cuts occur or whether source clips are 24/29.97/60fps or VFR.
+ */
+export function planMultiTakeFrameTimings(
+  recipe: PostEditRecipe,
+  fps: number,
+): {
+  totalFrames: number;
+  totalDurationSec: number;
+  segments: PlannedSegmentFrameTiming[];
+} {
+  const safeFps = Math.max(1, fps);
+  const rawSegments = recipe.segments;
+  if (rawSegments.length === 0) {
+    return { totalFrames: 0, totalDurationSec: 0, segments: [] };
+  }
+
+  const recipeDurationSec = Math.max(
+    0.5,
+    Number((recipe.masterEndSec - recipe.masterStartSec).toFixed(3)),
+  );
+
+  // Prefer the recipe's authoritative master timeline whenever segments carry strictly
+  // increasing masterStartSec coordinates inside [masterStartSec, masterEndSec).
+  const hasMonotonicMasterTimeline =
+    rawSegments.every((seg, idx) => {
+      if (!Number.isFinite(seg.masterStartSec)) return false;
+      if (idx === 0) return true;
+      return seg.masterStartSec > rawSegments[idx - 1]!.masterStartSec + 1e-4;
+    }) && rawSegments[rawSegments.length - 1]!.masterStartSec < recipe.masterEndSec - 1e-4;
+
+  const relStartsSec: number[] = [];
+  let effectiveDurationSec = recipeDurationSec;
+
+  if (hasMonotonicMasterTimeline) {
+    for (let i = 0; i < rawSegments.length; i++) {
+      const rel = i === 0 ? 0 : Math.max(0, rawSegments[i]!.masterStartSec - recipe.masterStartSec);
+      relStartsSec.push(rel);
+    }
+  } else {
+    let cumSec = 0;
+    for (let i = 0; i < rawSegments.length; i++) {
+      relStartsSec.push(cumSec);
+      const seg = rawSegments[i]!;
+      cumSec += Math.max(0.05, seg.sourceEndSec - seg.sourceStartSec);
+    }
+    effectiveDurationSec = Math.max(0.5, Number(cumSec.toFixed(3)));
+  }
+
+  const totalFrames = Math.max(rawSegments.length, Math.round(effectiveDurationSec * safeFps));
+
+  // Snap cumulative cut boundaries (not individual segment lengths!) onto integer frame indices
+  const boundaryFrames: number[] = [0];
+  for (let i = 1; i < rawSegments.length; i++) {
+    const rawFrame = Math.round(relStartsSec[i]! * safeFps);
+    const minAllowed = boundaryFrames[i - 1]! + 1;
+    const maxAllowed = totalFrames - (rawSegments.length - i);
+    boundaryFrames.push(Math.max(minAllowed, Math.min(maxAllowed, rawFrame)));
+  }
+  boundaryFrames.push(totalFrames);
+
+  const planned: PlannedSegmentFrameTiming[] = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i]!;
+    const startFrame = boundaryFrames[i]!;
+    const endFrame = boundaryFrames[i + 1]!;
+    const frameCount = Math.max(1, endFrame - startFrame);
+    const outputStartSec = startFrame / safeFps;
+    const exactDurationSec = frameCount / safeFps;
+
+    // Micro-adjust source seek by the sub-frame quantization delta (<= ±0.5 frame) so video
+    // action/lip-sync stays locked to the exact quantized output frame timestamp
+    const seekDeltaSec = hasMonotonicMasterTimeline ? outputStartSec - relStartsSec[i]! : 0;
+    const sourceSeekSec = Math.max(0, Number((seg.sourceStartSec + seekDeltaSec).toFixed(4)));
+    // Pad demuxer -t by +0.5s so B-frames/VFR/24fps never starve trim=end_frame=frameCount
+    const inputReadDurationSec = Number((exactDurationSec + 0.5).toFixed(3));
+
+    planned.push({
+      segmentIndex: i,
+      clipId: seg.clipId,
+      startFrame,
+      endFrame,
+      frameCount,
+      outputStartSec: Number(outputStartSec.toFixed(4)),
+      exactDurationSec: Number(exactDurationSec.toFixed(4)),
+      sourceSeekSec,
+      inputReadDurationSec,
+    });
+  }
+
+  return {
+    totalFrames,
+    totalDurationSec: Number((totalFrames / safeFps).toFixed(4)),
+    segments: planned,
+  };
+}
+
 /**
  * Renders a multi-take beat-cut mashup via native FFmpeg:
  * - Seeks directly into each take segment (fast, low RAM)
- * - Normalizes & frame-accurately concatenates segments on beat/bar boundaries
+ * - Normalizes & frame-accurately trims every segment to exact cumulative frame boundaries
+ *   so angle switches NEVER accumulate timing drift across cuts
  * - Applies unified beat-synced punch-zooms, damped kick shakes, drop flash & grade
  * - Swaps continuous master audio directly at full uptempo loudness (-1.5dB trim)
  */
@@ -1539,7 +1659,11 @@ export async function renderMultiTakeVideo(params: {
       fps,
     });
 
-    // Build FFmpeg args: one fast-seek input per cut segment + final input for master audio
+    // Quantize cumulative cut boundaries onto the exact constant-fps frame grid so each
+    // segment emits an exact integer frameCount and cuts never drift behind the master audio.
+    const framePlan = planMultiTakeFrameTimings(params.recipe, fps);
+
+    // Build FFmpeg args: one video-only fast-seek input per cut segment + final input for master audio
     const ffmpegArgs: string[] = ["-y", "-v", "error"];
     const filterParts: string[] = [];
     const concatInputs: string[] = [];
@@ -1550,19 +1674,33 @@ export async function renderMultiTakeVideo(params: {
       ? videoFilter.slice(normalizePrefix.length)
       : videoFilter;
 
-    for (let i = 0; i < params.recipe.segments.length; i++) {
-      const seg = params.recipe.segments[i]!;
-      const segDur = Math.max(0.25, Number((seg.sourceEndSec - seg.sourceStartSec).toFixed(3)));
-      const localPath = resolvedLocalClips.get(seg.clipId)!.localPath;
+    for (let i = 0; i < framePlan.segments.length; i++) {
+      const item = framePlan.segments[i]!;
+      const localPath = resolvedLocalClips.get(item.clipId)!.localPath;
 
-      ffmpegArgs.push("-ss", seg.sourceStartSec.toFixed(3), "-t", segDur.toFixed(3), "-i", localPath);
+      // -an skips redundant audio decoding for video-only cuts; padded -t guarantees enough
+      // decoded frames for exact filter-level trim=end_frame, while tpad guards EOF edge cases.
+      ffmpegArgs.push(
+        "-an",
+        "-ss",
+        item.sourceSeekSec.toFixed(4),
+        "-t",
+        item.inputReadDurationSec.toFixed(3),
+        "-i",
+        localPath,
+      );
       filterParts.push(
-        `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},fps=${fps},setsar=1,setpts=PTS-STARTPTS[s${i}]`,
+        `[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=increase,` +
+          `crop=${width}:${height},` +
+          `fps=${fps}:start_time=0:round=near,` +
+          `tpad=stop_mode=clone:stop=${item.frameCount},` +
+          `trim=start_frame=0:end_frame=${item.frameCount},` +
+          `setsar=1,setpts=PTS-STARTPTS[s${i}]`,
       );
       concatInputs.push(`[s${i}]`);
     }
 
-    const audioInputIdx = params.recipe.segments.length;
+    const audioInputIdx = framePlan.segments.length;
     ffmpegArgs.push(
       "-ss",
       params.recipe.masterStartSec.toFixed(3),
@@ -1572,8 +1710,10 @@ export async function renderMultiTakeVideo(params: {
       params.masterAudioLocalPath,
     );
 
+    // Re-stamp concatenated frames directly onto exact 1/fps timestamps (N/(fps*TB)) so
+    // downstream beat-synced FX and master audio remain locked to the exact frame grid.
     filterParts.push(
-      `${concatInputs.join("")}concat=n=${params.recipe.segments.length}:v=1:a=0,setpts=PTS-STARTPTS[vcat]`,
+      `${concatInputs.join("")}concat=n=${framePlan.segments.length}:v=1:a=0,setpts=N/(${fps}*TB)[vcat]`,
     );
     filterParts.push(`[vcat]${postConcatFx}[vout]`);
     filterParts.push(`[${audioInputIdx}:a]${audioFilter}[aout]`);

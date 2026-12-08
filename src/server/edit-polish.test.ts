@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -7,11 +7,12 @@ import type { TrackAudioAnalysis } from "#/db/schema";
 import { decodeAudioToMonoPcm, analyzeAudioFile } from "./audio-analysis.server";
 import { syncClipPcmToMasterPcm } from "./audio-sync.server";
 import { clampDirectionToActiveDancingWindow } from "./gemini-director.server";
-import { deleteMediaObject, getScratchDir } from "./media-storage.server";
+import { deleteMediaObject, ensureLocalMediaFile, getScratchDir } from "./media-storage.server";
 import {
   buildMultiTakeEditRecipe,
   buildSingleTakeEditRecipe,
   buildSingleTakeFiltergraph,
+  planMultiTakeFrameTimings,
   renderMultiTakeVideo,
   renderSingleTakeVideo,
 } from "./video-editor.server";
@@ -383,4 +384,199 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
     expect(inDur).toBeLessThanOrEqual(24);
     expect(inSingle.masterEndSec).toBeLessThanOrEqual(inDrop1.endSec + 1.0);
   }, 20_000);
+
+  it("eliminates cumulative multi-take cut drift across 16+ angle switches on mixed 29.97fps and VFR clips", async () => {
+    const trackPath = resolve(process.cwd(), "public", "songs", "induzaag.mp3");
+    if (!existsSync(trackPath)) return;
+
+    // 190 BPM non-frame-aligned beat grid (1 beat = 0.3158s, 2 beats = 0.6316s, 1 bar = 1.2632s)
+    const beatSec = 60 / 190;
+    const analysis190: TrackAudioAnalysis = {
+      version: 2,
+      durationSec: 60,
+      sampleRate: 8000,
+      bpm: 190,
+      beatConfidence: 0.95,
+      firstBeatSec: 0,
+      beatsSec: Array.from({ length: 160 }, (_, i) => Number((2 + i * beatSec).toFixed(3))),
+      barsSec: Array.from({ length: 40 }, (_, i) => Number((2 + i * beatSec * 4).toFixed(3))),
+      drops: [
+        {
+          id: "drop-190",
+          label: "Drop 1",
+          kind: "drop",
+          startSec: 2,
+          dropImpactSec: 4.526,
+          endSec: 20,
+          peakEnergy: 0.96,
+          confidence: 0.95,
+          bpm: 190,
+        },
+      ],
+      energyEnvelope: [],
+      envelopeStepSec: 0.1,
+    };
+
+    const recipe = buildMultiTakeEditRecipe({
+      takes: [
+        { clipId: "angle-bright", durationSec: 24, detectedOffsetSec: 2 },
+        { clipId: "angle-dark", durationSec: 24, detectedOffsetSec: 2 },
+      ],
+      trackAnalysis: analysis190,
+      preset: "hard",
+      audioHeadroomDb: -1.5,
+      overrideMasterStartSec: 4.526,
+      overrideDurationSec: 16,
+    });
+
+    expect(recipe.segments.length).toBeGreaterThanOrEqual(16);
+
+    // 1. Verify frame-grid math directly: exact telescoping sum & <= 0.5 frame error at every cut
+    const fps = 30;
+    const plan = planMultiTakeFrameTimings(recipe, fps);
+    const sumFrames = plan.segments.reduce((acc, s) => acc + s.frameCount, 0);
+    expect(sumFrames).toBe(plan.totalFrames);
+    for (let i = 1; i < plan.segments.length; i++) {
+      const expectedRelSec = recipe.segments[i]!.masterStartSec - recipe.masterStartSec;
+      const errMs = Math.abs(plan.segments[i]!.outputStartSec - expectedRelSec) * 1000;
+      expect(errMs).toBeLessThanOrEqual(1000 / (2 * fps) + 0.5);
+    }
+
+    // 2. Render live FFmpeg mashup with two realistic mismatched phone clips (29.97fps B-frames vs VFR)
+    const scratch = getScratchDir();
+    const stamp = Date.now();
+    const brightClip = join(scratch, `drift-bright-${stamp}.mp4`);
+    const darkClip = join(scratch, `drift-dark-${stamp}.mp4`);
+    let videoKey: string | null = null;
+    let thumbKey: string | null = null;
+    let renderedLocal: { localPath: string; isTemporary: boolean } | null = null;
+
+    try {
+      await runFfmpegHelper([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=180x320:r=30000/1001:d=22,geq=lum=220:cb=128:cr=128",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:r=48000:d=22",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-profile:v",
+        "high",
+        "-bf",
+        "3",
+        "-g",
+        "120",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        brightClip,
+      ]);
+
+      await runFfmpegHelper([
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=180x320:r=24:d=22,setpts=PTS*(1+0.04*sin(N/8)),geq=lum=35:cb=128:cr=128",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=f=440:r=48000:d=22",
+        "-fps_mode",
+        "vfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-profile:v",
+        "high",
+        "-bf",
+        "3",
+        "-g",
+        "120",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        darkClip,
+      ]);
+
+      // Use subtle preset for clean luminance separation when probing angle switch frames
+      const rendered = await renderMultiTakeVideo({
+        clipsById: new Map([
+          ["angle-bright", brightClip],
+          ["angle-dark", darkClip],
+        ]),
+        masterAudioLocalPath: trackPath,
+        recipe: { ...recipe, preset: "subtle" },
+        outputTitleSlug: "multi-take-zero-drift-check",
+        width: 180,
+        height: 320,
+        fps,
+      });
+      videoKey = rendered.videoStorageKey;
+      thumbKey = rendered.thumbnailStorageKey;
+
+      renderedLocal = await ensureLocalMediaFile(rendered.videoStorageKey);
+      const probe = spawnSync(
+        "ffmpeg",
+        [
+          "-i",
+          renderedLocal.localPath,
+          "-vf",
+          "signalstats,metadata=mode=print:file=-",
+          "-f",
+          "null",
+          "-",
+        ],
+        { encoding: "utf8", windowsHide: true },
+      );
+      expect(probe.status).toBe(0);
+
+      const frames: Array<{ pts: number; isBright: boolean }> = [];
+      let curPts = 0;
+      for (const line of probe.stdout.split(/\r?\n/)) {
+        const mPts = /pts_time:([0-9.]+)/.exec(line);
+        if (mPts) curPts = Number(mPts[1]);
+        const mY = /lavfi\.signalstats\.YAVG=([0-9.]+)/.exec(line);
+        if (mY) frames.push({ pts: curPts, isBright: Number(mY[1]) > 120 });
+      }
+
+      const cutTimestamps: number[] = [];
+      for (let i = 1; i < frames.length; i++) {
+        if (frames[i]!.isBright !== frames[i - 1]!.isBright) {
+          cutTimestamps.push(frames[i]!.pts);
+        }
+      }
+
+      const expectedCuts = recipe.segments.slice(1).map((s) => s.masterStartSec - recipe.masterStartSec);
+      expect(cutTimestamps.length).toBe(expectedCuts.length);
+
+      // Every single cut — including the final cut after 16+ angle switches — must stay within <= 20ms (~0.5 frame)
+      for (let i = 0; i < expectedCuts.length; i++) {
+        const driftMs = Math.abs(cutTimestamps[i]! - expectedCuts[i]!) * 1000;
+        expect(driftMs).toBeLessThanOrEqual(20);
+      }
+    } finally {
+      for (const p of [brightClip, darkClip]) {
+        if (existsSync(p)) unlinkSync(p);
+      }
+      if (renderedLocal?.isTemporary && existsSync(renderedLocal.localPath)) {
+        unlinkSync(renderedLocal.localPath);
+      }
+      if (videoKey) await deleteMediaObject(videoKey).catch(() => {});
+      if (thumbKey) await deleteMediaObject(thumbKey).catch(() => {});
+    }
+  }, 30_000);
 });

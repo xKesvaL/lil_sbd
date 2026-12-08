@@ -13,9 +13,9 @@ RUN bun run build
 FROM oven/bun:1.3-slim AS runner
 WORKDIR /app
 
-# Native FFmpeg/ffprobe + fonts for video rendering and audio DSP
+# Native FFmpeg/ffprobe + fonts for video rendering and audio DSP, plus curl for Coolify healthchecks
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core ca-certificates \
+  && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*
 
 ENV NODE_ENV=production
