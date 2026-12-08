@@ -566,24 +566,71 @@ export async function publishImageToInstagramStory(
 // 2. TikTok Publisher (Content Posting API v2 — Inbox Draft or Direct Post)
 // ============================================================================
 
-async function ensureFreshTikTokToken(connection: SocialConnectionRecord): Promise<string> {
+async function persistConnectionAuthError(
+  connection: SocialConnectionRecord,
+  errorMessage: string | null,
+): Promise<void> {
+  const nextMeta = { ...(connection.metadata ?? {}) };
+  if (errorMessage) {
+    nextMeta.lastAuthError = errorMessage;
+  } else {
+    delete nextMeta.lastAuthError;
+  }
+  connection.metadata = nextMeta;
+  try {
+    await db
+      .update(socialConnections)
+      .set({
+        metadata: nextMeta,
+        updatedAt: new Date(),
+      })
+      .where(eq(socialConnections.id, connection.id));
+  } catch {
+    // Don't mask the primary publish error if DB metadata write fails
+  }
+}
+
+async function ensureFreshTikTokToken(
+  connection: SocialConnectionRecord,
+  options?: { forceRefresh?: boolean },
+): Promise<string> {
+  const accessToken = connection.accessToken.trim();
+  const refreshToken = connection.refreshToken?.trim() || null;
   const expiresAt = connection.tokenExpiresAt ? new Date(connection.tokenExpiresAt).getTime() : null;
   const now = Date.now();
-  if (!expiresAt || expiresAt - now > 5 * 60_000 || !connection.refreshToken) {
-    return connection.accessToken;
+  const isExpiredOrExpiring = Boolean(expiresAt && expiresAt - now <= 5 * 60_000);
+
+  if (!options?.forceRefresh && !isExpiredOrExpiring) {
+    return accessToken;
+  }
+
+  if (!refreshToken) {
+    if (isExpiredOrExpiring || options?.forceRefresh) {
+      const msg =
+        "TikTok access token expired and no refresh token is saved. Reconnect TikTok in Settings → Channels.";
+      await persistConnectionAuthError(connection, msg);
+      throw new Error(msg);
+    }
+    return accessToken;
   }
 
   const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim();
   const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim();
   if (!clientKey || !clientSecret) {
-    return connection.accessToken;
+    if (isExpiredOrExpiring || options?.forceRefresh) {
+      const msg =
+        "TikTok access token expired and TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET are not configured on the server to refresh it.";
+      await persistConnectionAuthError(connection, msg);
+      throw new Error(msg);
+    }
+    return accessToken;
   }
 
   const body = new URLSearchParams({
     client_key: clientKey,
     client_secret: clientSecret,
     grant_type: "refresh_token",
-    refresh_token: connection.refreshToken,
+    refresh_token: refreshToken,
   });
 
   const res = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
@@ -596,24 +643,41 @@ async function ensureFreshTikTokToken(connection: SocialConnectionRecord): Promi
     access_token?: string;
     refresh_token?: string;
     expires_in?: number;
+    error?: string;
+    error_description?: string;
   };
 
   if (res.ok && json.access_token) {
+    const freshAccess = json.access_token.trim();
+    const freshRefresh = json.refresh_token?.trim() || refreshToken;
+    const freshExpiresAt = json.expires_in
+      ? new Date(Date.now() + json.expires_in * 1000)
+      : connection.tokenExpiresAt;
+    const cleanMeta = { ...(connection.metadata ?? {}) };
+    delete cleanMeta.lastAuthError;
+
+    connection.accessToken = freshAccess;
+    connection.refreshToken = freshRefresh;
+    connection.tokenExpiresAt = freshExpiresAt;
+    connection.metadata = cleanMeta;
+
     await db
       .update(socialConnections)
       .set({
-        accessToken: json.access_token,
-        refreshToken: json.refresh_token ?? connection.refreshToken,
-        tokenExpiresAt: json.expires_in
-          ? new Date(Date.now() + json.expires_in * 1000)
-          : connection.tokenExpiresAt,
+        accessToken: freshAccess,
+        refreshToken: freshRefresh,
+        tokenExpiresAt: freshExpiresAt,
+        metadata: cleanMeta,
         updatedAt: new Date(),
       })
       .where(eq(socialConnections.id, connection.id));
-    return json.access_token;
+    return freshAccess;
   }
 
-  return connection.accessToken;
+  const detail = json.error_description || json.error || `HTTP ${res.status}`;
+  const msg = `TikTok token refresh failed (${detail}). Reconnect TikTok in Settings → Channels.`;
+  await persistConnectionAuthError(connection, msg);
+  throw new Error(msg);
 }
 
 async function publishToTikTok(
@@ -738,30 +802,48 @@ async function publishToTikTok(
 // 3. YouTube Shorts Publisher (YouTube Data API v3 Resumable Upload)
 // ============================================================================
 
-async function ensureFreshYouTubeToken(connection: SocialConnectionRecord): Promise<string> {
+async function ensureFreshYouTubeToken(
+  connection: SocialConnectionRecord,
+  options?: { forceRefresh?: boolean },
+): Promise<string> {
+  const accessToken = connection.accessToken.trim();
+  const refreshToken = connection.refreshToken?.trim() || null;
   const expiresAt = connection.tokenExpiresAt ? new Date(connection.tokenExpiresAt).getTime() : null;
   const now = Date.now();
-  if (!expiresAt || expiresAt - now > 5 * 60_000) {
-    if (!connection.refreshToken) {
-      return connection.accessToken;
-    }
+  const isExpiredOrExpiring = Boolean(expiresAt && expiresAt - now <= 5 * 60_000);
+
+  // If the stored access token is still comfortably valid (> 5 min left) and not forced, reuse it
+  if (!options?.forceRefresh && expiresAt && !isExpiredOrExpiring) {
+    return accessToken;
   }
 
-  if (!connection.refreshToken) {
-    return connection.accessToken;
+  if (!refreshToken) {
+    if (isExpiredOrExpiring || options?.forceRefresh) {
+      const msg =
+        "YouTube access token expired and no refresh token is saved. Reconnect YouTube Shorts in Settings → Channels.";
+      await persistConnectionAuthError(connection, msg);
+      throw new Error(msg);
+    }
+    return accessToken;
   }
 
   const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.YOUTUBE_CLIENT_ID?.trim();
   const clientSecret =
     process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.YOUTUBE_CLIENT_SECRET?.trim();
   if (!clientId || !clientSecret) {
-    return connection.accessToken;
+    if (isExpiredOrExpiring || options?.forceRefresh) {
+      const msg =
+        "YouTube access token expired and GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured on the server to auto-refresh it.";
+      await persistConnectionAuthError(connection, msg);
+      throw new Error(msg);
+    }
+    return accessToken;
   }
 
   const body = new URLSearchParams({
     client_id: clientId,
     client_secret: clientSecret,
-    refresh_token: connection.refreshToken,
+    refresh_token: refreshToken,
     grant_type: "refresh_token",
   });
 
@@ -774,23 +856,40 @@ async function ensureFreshYouTubeToken(connection: SocialConnectionRecord): Prom
   const json = (await res.json()) as {
     access_token?: string;
     expires_in?: number;
+    error?: string;
+    error_description?: string;
   };
 
   if (res.ok && json.access_token) {
+    const freshAccess = json.access_token.trim();
+    const freshExpiresAt = json.expires_in
+      ? new Date(Date.now() + json.expires_in * 1000)
+      : connection.tokenExpiresAt;
+    const cleanMeta = { ...(connection.metadata ?? {}) };
+    delete cleanMeta.lastAuthError;
+
+    connection.accessToken = freshAccess;
+    connection.tokenExpiresAt = freshExpiresAt;
+    connection.metadata = cleanMeta;
+
     await db
       .update(socialConnections)
       .set({
-        accessToken: json.access_token,
-        tokenExpiresAt: json.expires_in
-          ? new Date(Date.now() + json.expires_in * 1000)
-          : connection.tokenExpiresAt,
+        accessToken: freshAccess,
+        tokenExpiresAt: freshExpiresAt,
+        metadata: cleanMeta,
         updatedAt: new Date(),
       })
       .where(eq(socialConnections.id, connection.id));
-    return json.access_token;
+    return freshAccess;
   }
 
-  return connection.accessToken;
+  const msg =
+    json.error === "invalid_grant"
+      ? "YouTube refresh token expired or was revoked (invalid_grant). Reconnect YouTube Shorts in Settings → Channels. Tip: publish your Google Cloud OAuth app to Production so refresh tokens don't expire after 7 days."
+      : `YouTube token refresh failed (${res.status}): ${json.error_description || json.error || "Unknown OAuth error"}. Reconnect YouTube Shorts in Settings → Channels.`;
+  await persistConnectionAuthError(connection, msg);
+  throw new Error(msg);
 }
 
 async function publishToYouTubeShorts(
@@ -801,7 +900,7 @@ async function publishToYouTubeShorts(
     throw new Error("Attach a video (.mp4) before publishing to YouTube Shorts.");
   }
 
-  const accessToken = await ensureFreshYouTubeToken(connection);
+  let accessToken = await ensureFreshYouTubeToken(connection);
   const videoBytes = await loadVideoBuffer(post.videoUrl);
   const videoSize = videoBytes.byteLength;
 
@@ -822,22 +921,38 @@ async function publishToYouTubeShorts(
     },
   };
 
-  const initRes = await fetch(
-    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Length": String(videoSize),
-        "X-Upload-Content-Type": "video/mp4",
+  const requestUploadInit = (token: string) =>
+    fetch(
+      "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Length": String(videoSize),
+          "X-Upload-Content-Type": "video/mp4",
+        },
+        body: JSON.stringify(metadataBody),
       },
-      body: JSON.stringify(metadataBody),
-    },
-  );
+    );
+
+  let initRes = await requestUploadInit(accessToken);
+
+  // If Google rejected the cached access token with 401 (e.g. clock skew or mid-hour expiry),
+  // force one token refresh and retry cleanly before failing.
+  if (initRes.status === 401 && connection.refreshToken?.trim()) {
+    accessToken = await ensureFreshYouTubeToken(connection, { forceRefresh: true });
+    initRes = await requestUploadInit(accessToken);
+  }
 
   if (!initRes.ok) {
     const errText = await initRes.text();
+    if (initRes.status === 401) {
+      const authMsg =
+        "YouTube authentication expired (401). Reconnect YouTube Shorts in Settings → Channels.";
+      await persistConnectionAuthError(connection, authMsg);
+      throw new Error(authMsg);
+    }
     throw new Error(`YouTube upload init failed (${initRes.status}): ${errText.slice(0, 220)}`);
   }
 
@@ -1063,10 +1178,14 @@ export type TokenHealthStatus = "healthy" | "expiring_soon" | "expired" | "no_ex
 export function evaluateTokenHealth(conn: {
   tokenExpiresAt: Date | string | null;
   refreshToken?: string | null;
+  metadata?: { lastAuthError?: string | null } | null;
 }): {
   tokenHealth: TokenHealthStatus;
   daysUntilExpiry: number | null;
 } {
+  if (conn.metadata?.lastAuthError) {
+    return { tokenHealth: "expired", daysUntilExpiry: 0 };
+  }
   if (!conn.tokenExpiresAt) {
     return { tokenHealth: "no_expiry", daysUntilExpiry: null };
   }
@@ -1147,23 +1266,39 @@ export async function testSocialConnection(
     }
 
     if (connection.platform === "youtube_shorts") {
-      const token = await ensureFreshYouTubeToken(connection);
-      const res = await fetch(
+      let token = await ensureFreshYouTubeToken(connection);
+      let res = await fetch(
         "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
         {
           headers: { Authorization: `Bearer ${token}` },
         },
       );
+      if (res.status === 401 && connection.refreshToken?.trim()) {
+        token = await ensureFreshYouTubeToken(connection, { forceRefresh: true });
+        res = await fetch(
+          "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+      }
       const json = (await res.json()) as {
         items?: Array<{ id?: string; snippet?: { title?: string } }>;
         error?: { message?: string };
       };
       if (!res.ok) {
+        const msg = json.error?.message || `YouTube API returned ${res.status}`;
+        if (res.status === 401) {
+          await persistConnectionAuthError(connection, msg);
+        }
         return {
           ok: false,
           accountLabel: connection.accountName,
-          message: json.error?.message || `YouTube API returned ${res.status}`,
+          message: msg,
         };
+      }
+      if (connection.metadata?.lastAuthError) {
+        await persistConnectionAuthError(connection, null);
       }
       const title = json.items?.[0]?.snippet?.title || connection.accountName;
       return {

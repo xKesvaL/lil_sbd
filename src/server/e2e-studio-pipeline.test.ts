@@ -11,7 +11,7 @@ import {
 import { enqueueDueAutopilotPosts } from "./autopilot-scheduler.server";
 import { buildStorageKey, deleteMediaObject, putMediaObject } from "./media-storage.server";
 import { renderPromoStoryCard } from "./promo-story.server";
-import { publishSocialPostToPlatforms } from "./social-publisher.server";
+import { evaluateTokenHealth, publishSocialPostToPlatforms } from "./social-publisher.server";
 
 describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story Pipeline", () => {
   const originalPublicUrl = process.env.PUBLIC_APP_URL;
@@ -413,5 +413,169 @@ describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story 
     expect(afterComplete?.status).toBe("posted");
     expect(afterComplete?.reviewStatus).toBe("published");
     expect(afterComplete?.scheduledFor?.getTime()).toBeLessThan(Date.now() + 10_000);
+  });
+
+  it("retries YouTube 401 via forced OAuth refresh and surfaces invalid_grant + expired badge when refresh token is revoked", async () => {
+    await ensureSchemaInitialized();
+    const prevGoogleId = process.env.GOOGLE_CLIENT_ID;
+    const prevGoogleSecret = process.env.GOOGLE_CLIENT_SECRET;
+    process.env.GOOGLE_CLIENT_ID = "google-client-id";
+    process.env.GOOGLE_CLIENT_SECRET = "google-client-secret";
+
+    try {
+      const userId = `u-ytauth-${Date.now()}`;
+      const postId = `post-ytauth-${Date.now()}`;
+      const connId = `conn-${userId}-yt`;
+
+      await db.insert(user).values({
+        id: userId,
+        name: "LIL SBD",
+        email: `${userId}@example.com`,
+        emailVerified: true,
+      });
+      await db.insert(artistProfiles).values({
+        id: `prof-${userId}`,
+        userId,
+        stageName: "LIL SBD",
+        autoFirstComment: false,
+      });
+      await db.insert(socialConnections).values({
+        id: connId,
+        userId,
+        platform: "youtube_shorts",
+        accountName: "LIL SBD",
+        externalAccountId: "UC999",
+        accessToken: "stale-access-token",
+        refreshToken: "valid-refresh-token",
+        // Looks unexpired locally, simulating clock skew / mid-hour revocation
+        tokenExpiresAt: new Date(Date.now() + 30 * 60_000),
+        metadata: { youtubePrivacy: "public" },
+      });
+
+      const storedVideo = await putMediaObject(
+        buildStorageKey("rendered", "yt-auth-test.mp4"),
+        new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 109, 112, 52, 50]),
+        "video/mp4",
+      );
+      createdMediaKeys.push(storedVideo.key);
+
+      await db.insert(socialPosts).values({
+        id: postId,
+        userId,
+        title: "YT Auth Retry Drop",
+        status: "ready",
+        reviewStatus: "needs_review",
+        autoPublish: false,
+        scheduledFor: new Date(),
+        platforms: ["youtube_shorts"],
+        videoUrl: storedVideo.publicUrl,
+        captionEn: "Test",
+        hashtags: [],
+        autoFirstComment: false,
+        platformDeliveries: {},
+      });
+
+      // Scenario A: stale token gets 401 -> forced refresh succeeds -> retry uploads cleanly
+      let refreshCount = 0;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url === "https://oauth2.googleapis.com/token") {
+            refreshCount++;
+            return new Response(
+              JSON.stringify({ access_token: "fresh-access-token", expires_in: 3600 }),
+              { status: 200 },
+            );
+          }
+          if (url.includes("upload/youtube/v3/videos?uploadType=resumable")) {
+            const authHeader = (init?.headers as Record<string, string>)?.Authorization || "";
+            if (authHeader === "Bearer stale-access-token") {
+              return new Response(JSON.stringify({ error: { code: 401, message: "Invalid credentials" } }), {
+                status: 401,
+              });
+            }
+            return new Response("", {
+              status: 200,
+              headers: { location: "https://upload.googleapis.com/yt/retry-ok" },
+            });
+          }
+          if (url === "https://upload.googleapis.com/yt/retry-ok") {
+            return new Response(JSON.stringify({ id: "yt-ok-1" }), { status: 200 });
+          }
+          return new Response("Not Found", { status: 404 });
+        }),
+      );
+
+      const retryRes = await publishSocialPostToPlatforms(postId, userId, ["youtube_shorts"], {
+        isImmediatePublish: true,
+      });
+      expect(retryRes.allSucceeded).toBe(true);
+      expect(refreshCount).toBe(1);
+
+      // Scenario B: refresh token revoked (Google Testing 7-day expiry -> invalid_grant)
+      const postId2 = `post-ytauth2-${Date.now()}`;
+      await db
+        .update(socialConnections)
+        .set({
+          accessToken: "dead-access-token",
+          tokenExpiresAt: new Date(Date.now() - 3600_000),
+          metadata: { youtubePrivacy: "public" },
+        })
+        .where(eq(socialConnections.id, connId));
+
+      await db.insert(socialPosts).values({
+        id: postId2,
+        userId,
+        title: "YT Revoked Refresh Drop",
+        status: "ready",
+        reviewStatus: "needs_review",
+        autoPublish: false,
+        scheduledFor: new Date(),
+        platforms: ["youtube_shorts"],
+        videoUrl: storedVideo.publicUrl,
+        captionEn: "Test",
+        hashtags: [],
+        autoFirstComment: false,
+        platformDeliveries: {},
+      });
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url === "https://oauth2.googleapis.com/token") {
+            return new Response(
+              JSON.stringify({
+                error: "invalid_grant",
+                error_description: "Token has been expired or revoked.",
+              }),
+              { status: 400 },
+            );
+          }
+          return new Response("Unexpected call", { status: 500 });
+        }),
+      );
+
+      const failRes = await publishSocialPostToPlatforms(postId2, userId, ["youtube_shorts"], {
+        isImmediatePublish: true,
+      });
+      expect(failRes.allSucceeded).toBe(false);
+      expect(failRes.deliveries.youtube_shorts?.error).toContain("invalid_grant");
+      expect(failRes.deliveries.youtube_shorts?.error).toContain("Production");
+
+      const [updatedConn] = await db
+        .select()
+        .from(socialConnections)
+        .where(eq(socialConnections.id, connId))
+        .limit(1);
+      expect(updatedConn?.metadata?.lastAuthError).toContain("invalid_grant");
+      expect(evaluateTokenHealth(updatedConn!).tokenHealth).toBe("expired");
+    } finally {
+      if (prevGoogleId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+      else process.env.GOOGLE_CLIENT_ID = prevGoogleId;
+      if (prevGoogleSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+      else process.env.GOOGLE_CLIENT_SECRET = prevGoogleSecret;
+    }
   });
 });

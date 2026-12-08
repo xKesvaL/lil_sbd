@@ -290,6 +290,14 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
               // Keep default label
             }
 
+            const existingTt = await db
+              .select({ refreshToken: socialConnections.refreshToken })
+              .from(socialConnections)
+              .where(
+                and(eq(socialConnections.userId, userId), eq(socialConnections.platform, "tiktok")),
+              )
+              .limit(1);
+
             await db
               .delete(socialConnections)
               .where(
@@ -302,8 +310,9 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
               platform: "tiktok",
               accountName,
               externalAccountId: tokenJson.open_id,
-              accessToken: tokenJson.access_token,
-              refreshToken: tokenJson.refresh_token ?? null,
+              accessToken: tokenJson.access_token.trim(),
+              refreshToken:
+                tokenJson.refresh_token?.trim() ?? existingTt[0]?.refreshToken?.trim() ?? null,
               tokenExpiresAt: tokenJson.expires_in
                 ? new Date(Date.now() + tokenJson.expires_in * 1000)
                 : null,
@@ -366,6 +375,17 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
               channel?.snippet?.customUrl || channel?.snippet?.title || "YouTube Channel";
             const externalId = channel?.id || "mine";
 
+            const existingYt = await db
+              .select({ refreshToken: socialConnections.refreshToken })
+              .from(socialConnections)
+              .where(
+                and(
+                  eq(socialConnections.userId, userId),
+                  eq(socialConnections.platform, "youtube_shorts"),
+                ),
+              )
+              .limit(1);
+
             await db
               .delete(socialConnections)
               .where(
@@ -381,8 +401,9 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
               platform: "youtube_shorts",
               accountName,
               externalAccountId: externalId,
-              accessToken: tokenJson.access_token,
-              refreshToken: tokenJson.refresh_token ?? null,
+              accessToken: tokenJson.access_token.trim(),
+              refreshToken:
+                tokenJson.refresh_token?.trim() ?? existingYt[0]?.refreshToken?.trim() ?? null,
               tokenExpiresAt: tokenJson.expires_in
                 ? new Date(Date.now() + tokenJson.expires_in * 1000)
                 : null,

@@ -205,6 +205,8 @@ export interface SocialConnectionMetadata {
   tiktokPrivacyLevel?: "PUBLIC_TO_EVERYONE" | "MUTUAL_FOLLOW_FRIENDS" | "SELF_ONLY";
   youtubePrivacy?: "public" | "unlisted" | "private";
   igPageId?: string;
+  /** Set when OAuth refresh or a live API call fails with 401/invalid_grant; cleared on reconnect/refresh */
+  lastAuthError?: string | null;
 }
 
 export type EditMode = "single_take" | "multi_take" | "manual";
