@@ -12,6 +12,7 @@ import {
   buildMultiTakeEditRecipe,
   buildSingleTakeEditRecipe,
   buildSingleTakeFiltergraph,
+  renderMultiTakeVideo,
   renderSingleTakeVideo,
 } from "./video-editor.server";
 
@@ -256,6 +257,35 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
       videoKey = rendered.videoStorageKey;
       thumbKey = rendered.thumbnailStorageKey;
       expect(rendered.videoSizeBytes).toBeGreaterThan(10_000);
+
+      // Also verify multi-take filter_complex concat + rotate + dynamic scale renders cleanly with Hard preset
+      const multiHard = buildMultiTakeEditRecipe({
+        takes: [
+          { clipId: "angle-1", durationSec: 8, detectedOffsetSec: 39 },
+          { clipId: "angle-2", durationSec: 8, detectedOffsetSec: 39 },
+        ],
+        trackAnalysis: SAMPLE_ANALYSIS,
+        preset: "hard",
+        audioHeadroomDb: -1.5,
+        overrideMasterStartSec: 39,
+        overrideDurationSec: 7,
+      });
+      expect(multiHard.segments.length).toBeGreaterThanOrEqual(2);
+      const renderedMulti = await renderMultiTakeVideo({
+        clipsById: new Map([
+          ["angle-1", synthClip],
+          ["angle-2", synthClip],
+        ]),
+        masterAudioLocalPath: trackPath,
+        recipe: multiHard,
+        outputTitleSlug: "induzaag-multi-hard-fx-check",
+        width: 360,
+        height: 640,
+        fps: 24,
+      });
+      expect(renderedMulti.videoSizeBytes).toBeGreaterThan(10_000);
+      await deleteMediaObject(renderedMulti.videoStorageKey).catch(() => {});
+      await deleteMediaObject(renderedMulti.thumbnailStorageKey).catch(() => {});
     } finally {
       if (existsSync(synthClip)) unlinkSync(synthClip);
       if (videoKey) await deleteMediaObject(videoKey).catch(() => {});

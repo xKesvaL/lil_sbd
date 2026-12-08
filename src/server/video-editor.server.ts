@@ -80,7 +80,7 @@ const PRESET_FX_CONFIG: Record<
     saturation: 1.11,
     beatStrideInDrop: 2, // every half-bar on drops
     maxBeatFx: 24,
-    baseOverscan: 0.065,
+    baseOverscan: 0.08,
     driftPx: 10,
     buildupZoom: 0.06,
     rollRad: 0.024, // ~1.4 deg damped tilt kick on drops & highlights
@@ -98,7 +98,7 @@ const PRESET_FX_CONFIG: Record<
     saturation: 1.14,
     beatStrideInDrop: 2, // every half-bar in drops + bar-synced light pump & lens cuts
     maxBeatFx: 30,
-    baseOverscan: 0.105,
+    baseOverscan: 0.125,
     driftPx: 15,
     buildupZoom: 0.09,
     rollRad: 0.046, // ~2.6 deg alternating damped Dutch-tilt kick
@@ -784,12 +784,13 @@ export function buildSingleTakeFiltergraph(
     `crop=${width}:${height}`,
     `fps=${fps}`,
     `setsar=1`,
-    // Beat-synced dynamic punch-zoom + buildup ramp + virtual lens reframing
-    `scale=w='trunc(${width}*(1+${zoomExpr})/2)*2':h='trunc(${height}*(1+${zoomExpr})/2)*2':eval=frame:flags=fast_bilinear`,
-    // Optional damped Dutch-tilt camera roll inside the overscanned canvas (zero black corners)
+    // Optional damped Dutch-tilt camera roll on CONSTANT WxH frame BEFORE dynamic scale
+    // (prevents FFmpeg "Frame size or format changed without filter graph reinitialization" in filter_complex)
     ...(rollTerms.length > 0
-      ? [`rotate=a='${rollTerms.join("+")}':ow=iw:oh=ih:c=black:bilinear=1`]
+      ? [`rotate=a='${rollTerms.join("+")}':ow=${width}:oh=${height}:c=black:bilinear=1`]
       : []),
+    // Beat-synced dynamic punch-zoom + buildup ramp + virtual lens reframing (overscan cleanly crops away rotate corners)
+    `scale=w='trunc(${width}*(1+${zoomExpr})/2)*2':h='trunc(${height}*(1+${zoomExpr})/2)*2':eval=frame:flags=fast_bilinear`,
     // Handheld breathing drift + multi-axis damped kick shake
     `crop=${width}:${height}:x='max(0,min(iw-${width},(iw-${width})/2+(${shakeXExpr})))':y='max(0,min(ih-${height},(ih-${height})/2+(${shakeYExpr})))'`,
     // Signature brand color grade + drop flash + bass-reactive contrast pump
