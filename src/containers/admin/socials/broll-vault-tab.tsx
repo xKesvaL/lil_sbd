@@ -315,7 +315,7 @@ function VaultClipCard({
               >
                 {clip.label || clip.fileName}
               </p>
-              <p className="truncate text-xs text-muted-foreground">
+              <p className="truncate text-xs text-muted-foreground" suppressHydrationWarning>
                 {formatBytes(clip.sizeBytes)}
                 {clip.lastUsedAt ? ` • Used ${formatRelativeTime(clip.lastUsedAt)}` : " • Unused"}
               </p>

@@ -275,7 +275,7 @@ function SocialAutopilotStudioLayout() {
       to: "/admin/socials/releases",
       label: "Music & Releases",
       shortLabel: "Music",
-      subtitle: "Track catalog & Audio Brain v2, release rollouts, promo Story cards, and smart links.",
+      subtitle: "Track catalog & Audio Brain v3, release rollouts, promo Story cards, and smart links.",
       badge: !hasTrackWithAudio ? "!" : undefined,
       badgeSrText: !hasTrackWithAudio ? "attention needed: add or sync track audio" : undefined,
       badgeTone: !hasTrackWithAudio ? "warning" : "default",

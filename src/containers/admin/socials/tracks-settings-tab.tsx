@@ -931,9 +931,15 @@ export function TracksSettingsTab({
     }
   };
 
+  const [clientOrigin, setClientOrigin] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      setClientOrigin(window.location.origin);
+    }
+  }, []);
+
   const redirectBaseUrl =
-    diagnostics?.publicBaseUrl?.replace(/\/$/, "") ||
-    (typeof window !== "undefined" ? window.location.origin : "http://localhost:3000");
+    diagnostics?.publicBaseUrl?.replace(/\/$/, "") || clientOrigin || "https://lilsbd.com";
 
   const isDiscordWebhookUnsaved = discordWebhookUrl.trim() !== (profile.discordWebhookUrl ?? "");
 
@@ -1208,7 +1214,9 @@ export function TracksSettingsTab({
                                 </p>
                               ) : null}
                               {conn.updatedAt ? (
-                                <p>Last verified: {formatRelativeTime(conn.updatedAt)}</p>
+                                <p suppressHydrationWarning>
+                                  Last verified: {formatRelativeTime(conn.updatedAt)}
+                                </p>
                               ) : null}
                             </div>
                           </div>

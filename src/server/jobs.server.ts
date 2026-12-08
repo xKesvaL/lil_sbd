@@ -1212,3 +1212,11 @@ export function ensureBackgroundWorkerRunning(): void {
   }
   globalForWorker.__lilSbdWorkerTimerV2 = timer;
 }
+
+export function stopBackgroundWorker(): void {
+  if (globalForWorker.__lilSbdWorkerTimerV2) {
+    clearInterval(globalForWorker.__lilSbdWorkerTimerV2);
+    globalForWorker.__lilSbdWorkerTimerV2 = undefined;
+  }
+  globalForWorker.__lilSbdWorkerStarted = false;
+}

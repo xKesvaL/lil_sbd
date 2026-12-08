@@ -66,6 +66,10 @@ import {
 import {
   COLOR_GRADE_LIST,
   COLOR_GRADE_META,
+  formatStudioDateTime,
+  formatStudioInputDateTime,
+  getStudioTimeZone,
+  parseStudioDateTimeLocalToIso,
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
   type ReleasesSection,
@@ -147,17 +151,10 @@ const PRESET_LABELS: Record<EditPreset, { label: string; hint: string }> = {
   },
 };
 
-function formatSlot(dateLike?: Date | string | null): string {
+function formatSlot(dateLike?: Date | string | null, timeZone?: string | null): string {
   if (!dateLike) return "Auto-slot pending";
-  const d = new Date(dateLike);
-  if (Number.isNaN(d.getTime())) return "Auto-slot pending";
-  return d.toLocaleString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
+  const formatted = formatStudioDateTime(dateLike, timeZone);
+  return formatted === "Unscheduled" ? "Auto-slot pending" : formatted;
 }
 
 function formatSec(sec?: number | null): string {
@@ -166,13 +163,6 @@ function formatSec(sec?: number | null): string {
   const m = Math.floor(s / 60);
   const rem = s % 60;
   return `${m}:${String(rem).padStart(2, "0")}`;
-}
-
-function toDateTimeLocal(dateLike?: Date | string | null): string {
-  const d = dateLike ? new Date(dateLike) : new Date(Date.now() + 3600_000);
-  if (Number.isNaN(d.getTime())) return "";
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 function formatBytes(bytes?: number | null): string {
@@ -200,6 +190,7 @@ function parseHashtagDraft(raw: string): string[] {
 
 function ReviewInboxCard({
   post,
+  studioTz,
   postRawClips,
   brollClips,
   vaultStorageKeys,
@@ -220,6 +211,7 @@ function ReviewInboxCard({
   onRefresh,
 }: {
   post: SocialPostRecord;
+  studioTz: string;
   postRawClips: SocialRawClipRecord[];
   brollClips: SocialBrollClipRecord[];
   vaultStorageKeys: Set<string>;
@@ -273,7 +265,7 @@ function ReviewInboxCard({
   const [platforms, setPlatforms] = useState<PublishablePlatform[]>(initialPlatforms);
   const [catalogItemId, setCatalogItemId] = useState(post.catalogItemId ?? "");
   const [scheduledForLocal, setScheduledForLocal] = useState(() =>
-    toDateTimeLocal(post.scheduledFor),
+    formatStudioInputDateTime(post.scheduledFor, studioTz),
   );
 
   // Track last server snapshot so background polling NEVER wipes unsaved user typing
@@ -363,7 +355,7 @@ function ReviewInboxCard({
     firstCommentText !== (post.firstCommentText ?? "") ||
     JSON.stringify([...platforms].sort()) !== JSON.stringify([...initialPlatforms].sort()) ||
     catalogItemId !== (post.catalogItemId ?? "") ||
-    scheduledForLocal !== toDateTimeLocal(post.scheduledFor);
+    scheduledForLocal !== formatStudioInputDateTime(post.scheduledFor, studioTz);
 
   const hasPendingRenderTweaks = Boolean(
     primaryClip &&
@@ -487,7 +479,9 @@ function ReviewInboxCard({
           firstCommentText,
           platforms,
           catalogItemId: catalogItemId || null,
-          scheduledFor: scheduledForLocal ? new Date(scheduledForLocal).toISOString() : null,
+          scheduledFor: scheduledForLocal
+            ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+            : null,
         },
       });
       if (!silent) {
@@ -569,11 +563,13 @@ function ReviewInboxCard({
       const res = await approveReviewPostServerFn({
         data: {
           postId: post.id,
-          scheduledFor: scheduledForLocal ? new Date(scheduledForLocal).toISOString() : null,
+          scheduledFor: scheduledForLocal
+            ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+            : null,
         },
       });
       await onRefresh();
-      toast.success(`Approved! Auto-scheduled for ${formatSlot(res.scheduledFor)}`);
+      toast.success(`Approved! Auto-scheduled for ${formatSlot(res.scheduledFor, studioTz)}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not approve post");
     } finally {
@@ -1067,7 +1063,13 @@ function ReviewInboxCard({
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge className="border-amber-500/40 bg-amber-500/15 text-xs text-amber-200">
                   <IconCalendarClock className="mr-1 size-3" />
-                  Slot: {formatSlot(scheduledForLocal || post.scheduledFor)}
+                  Slot:{" "}
+                  {formatSlot(
+                    scheduledForLocal
+                      ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+                      : post.scheduledFor,
+                    studioTz,
+                  )}
                 </Badge>
                 {track ? (
                   <Badge variant="outline" className="text-xs">
@@ -2382,6 +2384,7 @@ export function CreateReviewTab({
   onRefresh,
   onNavigateTab,
 }: CreateReviewTabProps) {
+  const studioTz = getStudioTimeZone(profile.timezone);
   const vaultStorageKeys = new Set(brollClips.map((c) => c.storageKey));
   const dropZoneId = useId();
   const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
@@ -3327,7 +3330,9 @@ export function CreateReviewTab({
               <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
                 <IconCalendarClock className="size-3.5 text-violet-300" />
                 <span>Next slot:</span>
-                <strong className="text-foreground">{formatSlot(nextAvailableSlot)}</strong>
+                <strong className="text-foreground">
+                  {formatSlot(nextAvailableSlot, studioTz)}
+                </strong>
               </span>
               {geminiStatus ? (
                 <>
@@ -4028,6 +4033,7 @@ export function CreateReviewTab({
                 <ReviewInboxCard
                   key={post.id}
                   post={post}
+                  studioTz={studioTz}
                   postRawClips={postClips}
                   brollClips={brollClips}
                   vaultStorageKeys={vaultStorageKeys}

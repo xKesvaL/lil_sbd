@@ -86,7 +86,11 @@ export function AutopilotQueueTab({
   onNavigateTab,
 }: AutopilotQueueTabProps) {
   const studioTz = getStudioTimeZone(profile.timezone);
-  const showTzMismatchBadge = isBrowserTimezoneDifferent(studioTz);
+  const [showTzMismatchBadge, setShowTzMismatchBadge] = useState(false);
+
+  useEffect(() => {
+    setShowTzMismatchBadge(isBrowserTimezoneDifferent(studioTz));
+  }, [studioTz]);
 
   const [isRebalancing, setIsRebalancing] = useState(false);
   const [isRefreshingJobs, setIsRefreshingJobs] = useState(false);
@@ -108,9 +112,9 @@ export function AutopilotQueueTab({
 
   const [calendarMonth, setCalendarMonth] = useState(() => {
     const todayParts = getStudioDateKey(new Date(), studioTz).split("-");
-    const y = Number(todayParts[0]) || new Date().getFullYear();
-    const m = (Number(todayParts[1]) || new Date().getMonth() + 1) - 1;
-    return new Date(y, m, 1);
+    const y = Number(todayParts[0]) || new Date().getUTCFullYear();
+    const m = (Number(todayParts[1]) || new Date().getUTCMonth() + 1) - 1;
+    return new Date(Date.UTC(y, m, 1, 12, 0, 0));
   });
 
   const queuedPosts = [...posts]
@@ -323,26 +327,27 @@ export function AutopilotQueueTab({
     }
   };
 
-  // Calendar grid computation (aligned strictly to studioTz)
-  const year = calendarMonth.getFullYear();
-  const month = calendarMonth.getMonth();
-  const firstDayOfWeek = (new Date(year, month, 1).getDay() + 6) % 7; // Mon = 0
-  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  // Calendar grid computation (aligned strictly to studioTz, UTC-anchored for SSR determinism)
+  const year = calendarMonth.getUTCFullYear();
+  const month = calendarMonth.getUTCMonth();
+  const firstDayOfWeek = (new Date(Date.UTC(year, month, 1, 12, 0, 0)).getUTCDay() + 6) % 7; // Mon = 0
+  const daysInMonth = new Date(Date.UTC(year, month + 1, 0, 12, 0, 0)).getUTCDate();
   const calendarCells: Array<{ dateStr: string; dayNumber: number; weekday: number } | null> = [];
   for (let i = 0; i < firstDayOfWeek; i++) calendarCells.push(null);
   for (let d = 1; d <= daysInMonth; d++) {
     const pad = (n: number) => String(n).padStart(2, "0");
-    const dt = new Date(year, month, d);
+    const dt = new Date(Date.UTC(year, month, d, 12, 0, 0));
     calendarCells.push({
       dateStr: `${year}-${pad(month + 1)}-${pad(d)}`,
       dayNumber: d,
-      weekday: dt.getDay(),
+      weekday: dt.getUTCDay(),
     });
   }
 
   const todayStr = getStudioDateKey(new Date(), studioTz);
   const [todayY, todayM] = todayStr.split("-").map(Number);
-  const isCurrentMonth = year === todayY && month === (todayM ? todayM - 1 : new Date().getMonth());
+  const isCurrentMonth =
+    year === todayY && month === (todayM ? todayM - 1 : new Date().getUTCMonth());
 
   const getPostsForDate = (dateStr: string) =>
     posts.filter((p) => {
@@ -775,7 +780,11 @@ export function AutopilotQueueTab({
             <IconCalendar className="size-4.5 text-violet-300" />
             <div>
               <h3 className="text-sm font-bold text-foreground sm:text-base">
-                {calendarMonth.toLocaleString(undefined, { month: "long", year: "numeric" })}
+                {new Intl.DateTimeFormat("en-US", {
+                  timeZone: "UTC",
+                  month: "long",
+                  year: "numeric",
+                }).format(calendarMonth)}
               </h3>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                 <span className="inline-flex items-center gap-1">
@@ -802,7 +811,7 @@ export function AutopilotQueueTab({
               aria-label="Previous month"
               onClick={() => {
                 setSelectedDateStr(null);
-                setCalendarMonth(new Date(year, month - 1, 1));
+                setCalendarMonth(new Date(Date.UTC(year, month - 1, 1, 12, 0, 0)));
               }}
             >
               <IconChevronLeft className="size-4" />
@@ -814,7 +823,7 @@ export function AutopilotQueueTab({
               onClick={() => {
                 setSelectedDateStr(null);
                 setCalendarMonth(
-                  new Date(todayY || new Date().getFullYear(), (todayM || 1) - 1, 1),
+                  new Date(Date.UTC(todayY || new Date().getUTCFullYear(), (todayM || 1) - 1, 1, 12, 0, 0)),
                 );
               }}
             >
@@ -826,7 +835,7 @@ export function AutopilotQueueTab({
               aria-label="Next month"
               onClick={() => {
                 setSelectedDateStr(null);
-                setCalendarMonth(new Date(year, month + 1, 1));
+                setCalendarMonth(new Date(Date.UTC(year, month + 1, 1, 12, 0, 0)));
               }}
             >
               <IconChevronRight className="size-4" />
@@ -850,10 +859,12 @@ export function AutopilotQueueTab({
             const isToday = cell.dateStr === todayStr;
             const isCadenceDay = cadenceDays.includes(cell.weekday);
             const isSelected = selectedDateStr === cell.dateStr;
-            const formattedDayLabel = new Date(`${cell.dateStr}T12:00:00Z`).toLocaleDateString(
-              undefined,
-              { timeZone: "UTC", weekday: "long", month: "long", day: "numeric" },
-            );
+            const formattedDayLabel = new Intl.DateTimeFormat("en-US", {
+              timeZone: "UTC",
+              weekday: "long",
+              month: "long",
+              day: "numeric",
+            }).format(new Date(`${cell.dateStr}T12:00:00Z`));
             const dayAriaLabel = `${formattedDayLabel} — ${
               dayPosts.length > 0
                 ? `${dayPosts.length} post${dayPosts.length > 1 ? "s" : ""}`
@@ -962,12 +973,12 @@ export function AutopilotQueueTab({
           <div className="space-y-2.5 border border-violet-400/35 bg-background/80 p-3.5">
             <div className="flex items-center justify-between gap-2">
               <p className="text-xs font-bold text-foreground">
-                {new Date(`${selectedDateStr}T12:00:00Z`).toLocaleDateString(undefined, {
+                {new Intl.DateTimeFormat("en-US", {
                   timeZone: "UTC",
                   weekday: "long",
                   month: "long",
                   day: "numeric",
-                })}{" "}
+                }).format(new Date(`${selectedDateStr}T12:00:00Z`))}{" "}
                 ({selectedDayPosts.length})
               </p>
               <Button
@@ -1244,7 +1255,7 @@ export function AutopilotQueueTab({
                           <span>{job.stageLabel}</span>
                         </p>
                         <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                          {timeAgo ? <span>{timeAgo}</span> : null}
+                          {timeAgo ? <span suppressHydrationWarning>{timeAgo}</span> : null}
                           {job.error ? (
                             <button
                               type="button"

@@ -724,7 +724,10 @@ export function MediaStoragePanel({
                               {formatBytes(item.sizeBytes)}
                             </span>
                             <span>•</span>
-                            <span title={formatStudioDateTime(item.lastModifiedAt, timeZone)}>
+                            <span
+                              title={formatStudioDateTime(item.lastModifiedAt, timeZone)}
+                              suppressHydrationWarning
+                            >
                               {formatRelativeTime(item.lastModifiedAt) || "Recently"}
                             </span>
                             <span>•</span>

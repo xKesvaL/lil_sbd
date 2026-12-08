@@ -36,7 +36,7 @@ export const Route = createFileRoute("/listen/$slug")({
     const title = `${track.title} — ${artistLine} | LIL SBD`;
     const isUpcoming = new Date(track.releaseDateIso).getTime() > Date.now();
     const description = isUpcoming
-      ? `${track.title} by ${artistLine} drops ${new Date(track.releaseDateIso).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}.`
+      ? `${track.title} by ${artistLine} drops ${new Date(track.releaseDateIso).toLocaleDateString("en-US", { timeZone: "UTC", month: "short", day: "numeric", year: "numeric" })}.`
       : track.isFreeDownload
         ? `Listen & download ${track.title} by ${artistLine} for free (WAV / MP3).`
         : `Stream ${track.title} by ${artistLine} on Spotify, SoundCloud, YouTube Music, and Apple Music.`;
@@ -133,6 +133,7 @@ function SmartLinkPage() {
 
   const countdown = formatCountdown(releaseMs - nowMs);
   const formattedReleaseDate = new Date(track.releaseDateIso).toLocaleDateString("en-US", {
+    timeZone: "UTC",
     year: "numeric",
     month: "short",
     day: "numeric",
@@ -254,7 +255,10 @@ function SmartLinkPage() {
                     { label: "Sec", value: countdown.secs },
                   ].map((unit) => (
                     <div key={unit.label} className="space-y-0.5">
-                      <p className="font-mono text-xl font-bold text-foreground sm:text-2xl">
+                      <p
+                        className="font-mono text-xl font-bold text-foreground sm:text-2xl"
+                        suppressHydrationWarning
+                      >
                         {unit.value}
                       </p>
                       <p className="text-[0.62rem] uppercase tracking-widest text-muted-foreground">

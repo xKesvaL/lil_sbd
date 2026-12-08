@@ -331,7 +331,7 @@ export function formatStudioDateTime(
   const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
   if (Number.isNaN(d.getTime())) return "Unscheduled";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone: tz,
     weekday: "short",
     month: "short",
@@ -352,7 +352,7 @@ export function formatStudioDateShort(
       : new Date(dateLike);
   if (Number.isNaN(d.getTime())) return "TBD";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone: tz,
     month: "short",
     day: "numeric",
@@ -368,7 +368,7 @@ export function formatStudioTime(
   const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
   if (Number.isNaN(d.getTime())) return "";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone: tz,
     hour: "2-digit",
     minute: "2-digit",
@@ -454,7 +454,11 @@ export function formatRelativeTime(dateLike?: Date | string | null): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDays = Math.round(diffHr / 24);
   if (diffDays < 7) return `${diffDays}d ago`;
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+  }).format(d);
 }
 
 export const COLOR_GRADE_META: Record<

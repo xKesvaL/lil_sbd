@@ -196,7 +196,7 @@ function resolveChecklistDateLabel(
   if (!key) return "";
   const [y = 2026, m = 1, d = 1] = key.split("-").map(Number);
   const target = new Date(Date.UTC(y, m - 1, d + dayOffset, 12, 0, 0));
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat("en-US", {
     timeZone: getStudioTimeZone(timeZone),
     month: "short",
     day: "numeric",
@@ -290,9 +290,10 @@ export function ReleasesTab({
   const [latestStoryMeta, setLatestStoryMeta] = useState<StoryPreviewMeta | null>(null);
   const [confirmPublishStoryOpen, setConfirmPublishStoryOpen] = useState(false);
   const [publishingStory, setPublishingStory] = useState(false);
-  const [storyScheduleInput, setStoryScheduleInput] = useState<string>(() =>
-    formatStudioInputDateTime(new Date(Date.now() + 24 * 3600_000), studioTz),
-  );
+  const [storyScheduleInput, setStoryScheduleInput] = useState<string>(() => {
+    const roundedHourMs = Math.floor(Date.now() / 3600_000) * 3600_000 + 24 * 3600_000;
+    return formatStudioInputDateTime(new Date(roundedHourMs), studioTz);
+  });
   const [schedulingStory, setSchedulingStory] = useState(false);
 
   // Smart Links search & filters (REC-47)
