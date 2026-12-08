@@ -660,33 +660,40 @@ export function planContentPackWindows(input: {
     }
   }
 
-  // Decide final target count
+  // Decide final target count — NEVER pad extra fallback edits into verses / pre-drops!
   let targetCount: number;
-  if (requestedCount === "auto") {
-    if (deduped.length >= 2) {
-      targetCount = Math.max(2, Math.min(8, deduped.length));
+  if (deduped.length > 0) {
+    if (requestedCount === "auto") {
+      targetCount = Math.min(8, deduped.length);
     } else {
-      targetCount = Math.max(2, Math.min(6, Math.round(availableSpan / 22) + 1));
+      targetCount = Math.max(1, Math.min(8, Math.round(requestedCount), deduped.length));
     }
   } else {
-    targetCount = Math.max(2, Math.min(8, Math.round(requestedCount)));
-  }
-
-  // If we need more windows than detected markers provided, fill evenly across high-energy spans
-  if (deduped.length < targetCount) {
-    const needed = targetCount - deduped.length;
-    const usableSpan = Math.max(1, availableSpan - 12);
-    for (let i = 0; i < needed; i++) {
-      const frac = needed === 1 ? 0.5 : i / Math.max(1, needed - 1);
-      const baseStart = windowMin + frac * usableSpan;
-      const win = clampWindow(baseStart, i % 2 === 0 ? 15 : 13);
-      deduped.push({
-        label: `Cut ${deduped.length + 1} (${Math.round(win.start)}s)`,
-        masterStartSec: win.start,
-        durationSec: win.dur,
-        score: 60 - i,
-      });
+    // Recording spans zero real Drops/Highlights -> fall back to a single highest-energy moment
+    // so single-clip editing still works without fabricating multi-edit packs out of verses.
+    let bestSec = windowMin + Math.max(0, (availableSpan - 15) * 0.5);
+    const env = trackAnalysis.energyEnvelope ?? [];
+    const step = trackAnalysis.envelopeStepSec || 0;
+    if (env.length > 0 && step > 0) {
+      let bestEnergy = -1;
+      for (let i = 0; i < env.length; i++) {
+        const t = i * step;
+        if (t < windowMin + 1 || t > windowMax - 4) continue;
+        const e = env[i] ?? 0;
+        if (e > bestEnergy) {
+          bestEnergy = e;
+          bestSec = t - 3.5;
+        }
+      }
     }
+    const win = clampWindow(bestSec, 15);
+    deduped.push({
+      label: `Peak Energy (${Math.round(win.start)}s)`,
+      masterStartSec: win.start,
+      durationSec: win.dur,
+      score: 60,
+    });
+    targetCount = 1;
   }
 
   // Pick top `targetCount` candidates, then sort chronologically for clean numbering

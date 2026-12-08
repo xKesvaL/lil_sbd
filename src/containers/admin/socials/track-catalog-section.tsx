@@ -61,7 +61,8 @@ import {
 } from "#/server/socials";
 import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
 
-export type TrackCatalogFilter = "all" | "needs_v2" | "missing_audio" | "bpm_locked";
+export type TrackCatalogFilter = "all" | "needs_v3" | "missing_audio" | "bpm_locked";
+type ManualMarkerKind = Exclude<TrackSectionKind, "pre_drop">;
 
 const MARKER_KIND_META: Record<
   TrackSectionKind,
@@ -94,6 +95,13 @@ const MARKER_KIND_META: Record<
     dotClass: "bg-fuchsia-400",
     pillIdle: "border-fuchsia-500/45 bg-fuchsia-500/12 text-fuchsia-200 hover:bg-fuchsia-500/25",
     pillActive: "border-fuchsia-400 bg-fuchsia-500/35 text-white",
+  },
+  pre_drop: {
+    label: "Pre-drop / Verse",
+    shortLabel: "Pre-drop",
+    dotClass: "bg-slate-400/75",
+    pillIdle: "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/55 hover:text-foreground",
+    pillActive: "border-slate-300/70 bg-slate-500/30 text-white",
   },
 };
 
@@ -265,17 +273,35 @@ function TrackWaveformScrubber({
             barTime >= d.dropImpactSec &&
             barTime <= d.endSec,
         );
+        const inPreDrop = (analysis.preDrops ?? []).some(
+          (p) => barTime >= p.dropImpactSec && barTime <= p.endSec,
+        );
         const barColor = matchedMarker
           ? MARKER_KIND_META[matchedMarker.kind ?? "drop"].dotClass
           : inDrop
             ? "bg-violet-400/75"
-            : "bg-muted-foreground/35";
+            : inPreDrop
+              ? "bg-slate-400/45"
+              : "bg-muted-foreground/35";
         return (
           <span
             key={idx}
             aria-hidden="true"
             style={{ height: `${Math.max(14, Math.round(amp * 100))}%` }}
             className={cn("pointer-events-none flex-1 rounded-[1px]", barColor)}
+          />
+        );
+      })}
+
+      {/* Pre-drop / Verse subtle ticks */}
+      {(analysis.preDrops ?? []).map((p, i) => {
+        const pct = Math.max(0, Math.min(100, (p.dropImpactSec / duration) * 100));
+        return (
+          <span
+            key={p.id || `pre-${i}`}
+            aria-hidden="true"
+            style={{ left: `${pct}%` }}
+            className="pointer-events-none absolute top-0 h-1.5 w-1 -translate-x-1/2 bg-slate-400/60"
           />
         );
       })}
@@ -1011,7 +1037,7 @@ export function TrackCatalogSection({
   const [auditionCurrentSec, setAuditionCurrentSec] = useState(0);
 
   const [addingMarkerTrackId, setAddingMarkerTrackId] = useState<string | null>(null);
-  const [newMarkerKind, setNewMarkerKind] = useState<TrackSectionKind>("highlight");
+  const [newMarkerKind, setNewMarkerKind] = useState<ManualMarkerKind>("highlight");
   const [newMarkerTimeInput, setNewMarkerTimeInput] = useState("");
   const [newMarkerLabelInput, setNewMarkerLabelInput] = useState("");
 
@@ -1165,8 +1191,9 @@ export function TrackCatalogSection({
           : `${res.analysis.bpm} BPM`;
         const dropsCount = res.analysis.drops.filter((d) => (d.kind ?? "drop") === "drop").length;
         const otherCount = res.analysis.drops.length - dropsCount;
+        const preDropsCount = res.analysis.preDrops?.length ?? 0;
         toast.success(
-          `Analyzed "${title}": ${bpmText} • ${dropsCount} drop(s), ${otherCount} marker(s)`,
+          `Analyzed "${title}": ${bpmText} • ${dropsCount} drop(s), ${otherCount} highlight(s)${preDropsCount > 0 ? `, ${preDropsCount} pre-drop(s) filtered` : ""}`,
         );
       } else {
         toast.success(`Queued audio analysis for "${title}"`);
@@ -1243,7 +1270,7 @@ export function TrackCatalogSection({
               data: {
                 catalogItemId: item.id,
                 addMarker: {
-                  kind: marker.kind ?? "drop",
+                  kind: (marker.kind && marker.kind !== "pre_drop" ? marker.kind : "drop") as ManualMarkerKind,
                   dropImpactSec: marker.dropImpactSec,
                   label: marker.label,
                 },
@@ -1292,6 +1319,50 @@ export function TrackCatalogSection({
     }
   };
 
+  const handlePromotePreDrop = async (
+    item: ArtistCatalogItemRecord,
+    preDrop: TrackDropSection,
+    preDropIdx: number,
+  ) => {
+    setSavingMetaTrackId(item.id);
+    try {
+      await updateTrackAudioMetadataServerFn({
+        data: {
+          catalogItemId: item.id,
+          ...(preDrop.id ? { promotePreDropId: preDrop.id } : { promotePreDropIndex: preDropIdx }),
+        },
+      });
+      await onRefresh();
+      toast.success(`Promoted ${formatSec(preDrop.dropImpactSec)} to Drop`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not promote pre-drop");
+    } finally {
+      setSavingMetaTrackId(null);
+    }
+  };
+
+  const handleRemovePreDrop = async (
+    item: ArtistCatalogItemRecord,
+    preDrop: TrackDropSection,
+    preDropIdx: number,
+  ) => {
+    setSavingMetaTrackId(item.id);
+    try {
+      await updateTrackAudioMetadataServerFn({
+        data: {
+          catalogItemId: item.id,
+          ...(preDrop.id ? { removePreDropId: preDrop.id } : { removePreDropIndex: preDropIdx }),
+        },
+      });
+      await onRefresh();
+      toast.success(`Dismissed ${preDrop.label || "Pre-drop"}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not dismiss pre-drop");
+    } finally {
+      setSavingMetaTrackId(null);
+    }
+  };
+
   const handleAnalyzeAllTracks = async (forceReanalyze = false) => {
     setIsAnalyzingAll(true);
     try {
@@ -1301,7 +1372,7 @@ export function TrackCatalogSection({
       await onRefresh();
       toast.success(
         res.queuedCount > 0
-          ? `Queued Audio Brain v2 analysis for ${res.queuedCount} track(s)`
+          ? `Queued Audio Brain v3 analysis for ${res.queuedCount} track(s)`
           : "All tracks with audio are already up to date.",
       );
     } catch {
@@ -1344,24 +1415,24 @@ export function TrackCatalogSection({
   };
 
   const counts = useMemo(() => {
-    let needsV2 = 0;
+    let needsV3 = 0;
     let missingAudio = 0;
     let bpmLocked = 0;
     for (const item of catalog) {
       const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
       if (!hasAudio) missingAudio += 1;
-      else if (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 2) needsV2 += 1;
+      else if (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3) needsV3 += 1;
       if (item.audioAnalysis?.bpmLocked) bpmLocked += 1;
     }
-    return { all: catalog.length, needsV2, missingAudio, bpmLocked };
+    return { all: catalog.length, needsV3, missingAudio, bpmLocked };
   }, [catalog]);
 
   const filteredCatalog = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return catalog.filter((item) => {
       const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
-      if (activeFilter === "needs_v2") {
-        if (!hasAudio || (item.audioAnalysis && (item.audioAnalysis.version ?? 1) >= 2)) {
+      if (activeFilter === "needs_v3") {
+        if (!hasAudio || (item.audioAnalysis && (item.audioAnalysis.version ?? 1) >= 3)) {
           return false;
         }
       } else if (activeFilter === "missing_audio") {
@@ -1399,13 +1470,13 @@ export function TrackCatalogSection({
           <div className="flex flex-wrap items-center gap-2">
             <Button
               size="xs"
-              variant={counts.needsV2 > 0 ? "default" : "outline"}
+              variant={counts.needsV3 > 0 ? "default" : "outline"}
               disabled={isAnalyzingAll || catalog.length === 0 || activeAnalyzeJobs.length > 0}
-              onClick={() => void handleAnalyzeAllTracks(counts.needsV2 === 0)}
+              onClick={() => void handleAnalyzeAllTracks(counts.needsV3 === 0)}
               title={
-                counts.needsV2 > 0
-                  ? "Upgrade tracks to Audio Brain v2 (precise BPM, multi-BPM, drops & kick switches)"
-                  : "Re-analyze every track in catalog with Audio Brain v2"
+                counts.needsV3 > 0
+                  ? "Upgrade tracks to Audio Brain v3 (LUFS drop vs. pre-drop/verse separation)"
+                  : "Re-analyze every track in catalog with Audio Brain v3"
               }
             >
               {activeAnalyzeJobs.length > 0 ? (
@@ -1418,8 +1489,8 @@ export function TrackCatalogSection({
                   ? `Analyzing (${activeAnalyzeJobs.length} left)...`
                   : isAnalyzingAll
                     ? "Queuing..."
-                    : counts.needsV2 > 0
-                      ? `Analyze Pending (${counts.needsV2})`
+                    : counts.needsV3 > 0
+                      ? `Analyze Pending (${counts.needsV3})`
                       : "Re-Analyze All"}
               </span>
             </Button>
@@ -1466,7 +1537,7 @@ export function TrackCatalogSection({
               {(
                 [
                   ["all", "All", counts.all],
-                  ["needs_v2", "Needs v2 Analysis", counts.needsV2],
+                  ["needs_v3", "Needs v3 Analysis", counts.needsV3],
                   ["missing_audio", "Missing Audio", counts.missingAudio],
                   ["bpm_locked", "BPM Locked", counts.bpmLocked],
                 ] as const
@@ -1632,12 +1703,12 @@ export function TrackCatalogSection({
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="truncate text-sm font-bold text-foreground">{item.title}</p>
-                          {analysis && (analysis.version ?? 1) < 2 ? (
+                          {analysis && (analysis.version ?? 1) < 3 ? (
                             <Badge
                               variant="outline"
                               className="border-amber-500/40 bg-amber-500/10 text-[0.65rem] text-amber-300"
                             >
-                              v1
+                              v{analysis.version ?? 1}
                             </Badge>
                           ) : null}
                           {isQueued ? (
@@ -1794,7 +1865,7 @@ export function TrackCatalogSection({
                             <IconWaveSine
                               className={cn(
                                 "size-4",
-                                analysis && (analysis.version ?? 1) >= 2
+                                analysis && (analysis.version ?? 1) >= 3
                                   ? "text-emerald-400"
                                   : analysis
                                     ? "text-amber-400"
@@ -1930,12 +2001,84 @@ export function TrackCatalogSection({
                         </button>
                       </div>
 
+                      {analysis.preDrops && analysis.preDrops.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                          <span className="text-[0.7rem] font-medium text-muted-foreground/85">
+                            Pre-drop / Verse (ignored by auto-edit):
+                          </span>
+                          {analysis.preDrops.map((p, pIdx) => {
+                            const preKey = p.id || `predrop-${pIdx}-${p.dropImpactSec}`;
+                            const isPlayingThis =
+                              auditioning?.trackId === item.id &&
+                              auditioning.markerKey === preKey;
+                            const labelText = p.label?.trim() || `Pre-drop ${pIdx + 1}`;
+                            const lufsHint =
+                              p.lufs !== undefined ? ` • ${p.lufs.toFixed(1)} LUFS` : "";
+                            return (
+                              <span
+                                key={preKey}
+                                className={cn(
+                                  "inline-flex items-center border transition-colors",
+                                  isPlayingThis
+                                    ? MARKER_KIND_META.pre_drop.pillActive
+                                    : MARKER_KIND_META.pre_drop.pillIdle,
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleAuditionTimestamp(
+                                      item,
+                                      p.dropImpactSec,
+                                      preKey,
+                                      labelText,
+                                    )
+                                  }
+                                  title={`Audition ${labelText} (${formatSec(p.dropImpactSec)}–${formatSec(p.endSec)}${lufsHint})`}
+                                  className="inline-flex min-h-7 cursor-pointer items-center gap-1.5 px-2 py-0.5 text-[0.72rem]"
+                                >
+                                  {isPlayingThis ? (
+                                    <IconPlayerStop className="size-3 shrink-0" />
+                                  ) : (
+                                    <IconPlayerPlay className="size-3 shrink-0 opacity-75" />
+                                  )}
+                                  <span>
+                                    {labelText}: {formatSec(p.dropImpactSec)}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingMeta}
+                                  onClick={() => void handlePromotePreDrop(item, p, pIdx)}
+                                  aria-label={`Promote ${labelText} to Drop`}
+                                  title="Promote to Drop (included in auto-edit)"
+                                  className="inline-flex min-h-7 cursor-pointer items-center gap-0.5 border-l border-current/20 px-2 text-[0.68rem] font-semibold text-violet-300/90 transition-colors hover:bg-primary/25 hover:text-violet-100"
+                                >
+                                  <IconChevronUp className="size-3" />
+                                  <span>Drop</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSavingMeta}
+                                  onClick={() => void handleRemovePreDrop(item, p, pIdx)}
+                                  aria-label={`Dismiss ${labelText}`}
+                                  title="Dismiss pre-drop"
+                                  className="inline-flex min-h-7 min-w-6 cursor-pointer items-center justify-center border-l border-current/20 px-1.5 opacity-60 transition-colors hover:bg-rose-500/25 hover:text-rose-200 hover:opacity-100"
+                                >
+                                  ×
+                                </button>
+                              </span>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
                       {addingMarkerTrackId === item.id ? (
                         <div className="flex flex-wrap items-center gap-2 border border-violet-400/35 bg-card/65 p-2.5 text-xs">
                           <StudioSelect
                             aria-label="Marker type"
                             value={newMarkerKind}
-                            onChange={(e) => setNewMarkerKind(e.target.value as TrackSectionKind)}
+                            onChange={(e) => setNewMarkerKind(e.target.value as ManualMarkerKind)}
                             wrapperClassName="w-34"
                             className="h-8 text-xs"
                           >

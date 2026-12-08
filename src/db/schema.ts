@@ -247,7 +247,7 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 export type JsonRecord = { [key: string]: JsonValue };
 
-export type TrackSectionKind = "drop" | "highlight" | "kick_switch" | "kickroll";
+export type TrackSectionKind = "drop" | "highlight" | "kick_switch" | "kickroll" | "pre_drop";
 
 export interface TrackDropSection {
   id?: string;
@@ -257,6 +257,7 @@ export interface TrackDropSection {
   endSec: number;
   dropImpactSec: number;
   peakEnergy: number;
+  lufs?: number;
   bpm?: number;
   isManual?: boolean;
 }
@@ -273,6 +274,7 @@ export interface TrackAudioAnalysis {
   beatsSec: number[];
   barsSec: number[];
   drops: TrackDropSection[];
+  preDrops?: TrackDropSection[];
   energyEnvelope: number[];
   envelopeStepSec: number;
   analyzedAt: string;

@@ -673,10 +673,10 @@ export function ReleasesTab({
 
   const activeCampaignsCount = campaigns.filter((c) => c.status !== "completed").length;
   const totalSavedStories = campaigns.reduce((acc, c) => acc + (c.storyAssets?.length ?? 0), 0);
-  const tracksNeedingV2 = catalog.filter(
+  const tracksNeedingV3 = catalog.filter(
     (item) =>
       Boolean(item.masterAudioPath || item.audioPreviewUrl) &&
-      (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 2),
+      (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3),
   ).length;
 
   const filteredSmartLinks = useMemo(() => {
@@ -717,8 +717,8 @@ export function ReleasesTab({
       id: "tracks",
       label: "Tracks & Audio Brain",
       Icon: IconDisc,
-      meta: tracksNeedingV2 > 0 ? `${tracksNeedingV2}!` : String(catalog.length),
-      warning: tracksNeedingV2 > 0,
+      meta: tracksNeedingV3 > 0 ? `${tracksNeedingV3}!` : String(catalog.length),
+      warning: tracksNeedingV3 > 0,
     },
     {
       id: "rollouts",

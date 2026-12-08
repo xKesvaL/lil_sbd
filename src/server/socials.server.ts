@@ -1867,13 +1867,13 @@ export async function analyzeAllCatalogTracksImpl(data?: { forceReanalyze?: bool
   for (const item of items) {
     const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
     const needsAnalysis =
-      data?.forceReanalyze || !item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 2;
+      data?.forceReanalyze || !item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3;
     if (hasAudio && needsAnalysis && !activeTrackIds.has(item.id)) {
       await enqueueJob({
         userId,
         catalogItemId: item.id,
         jobType: "analyze_track",
-        stageLabel: `Queued Audio Brain v2 analysis for ${item.title}`,
+        stageLabel: `Queued Audio Brain v3 analysis for ${item.title}`,
         payload: { catalogItemId: item.id },
       });
       queuedCount++;
@@ -1898,6 +1898,10 @@ export async function updateTrackAudioMetadataImpl(data: {
   };
   removeMarkerIndex?: number;
   removeMarkerId?: string;
+  promotePreDropId?: string;
+  promotePreDropIndex?: number;
+  removePreDropId?: string;
+  removePreDropIndex?: number;
 }) {
   const session = await requireSessionImpl();
   const userId = session.user.id;
@@ -1935,6 +1939,7 @@ export async function updateTrackAudioMetadataImpl(data: {
     }
 
     let nextDrops: TrackDropSection[] = [...(nextAnalysis.drops ?? [])];
+    let nextPreDrops: TrackDropSection[] = [...(nextAnalysis.preDrops ?? [])];
 
     if (data.removeMarkerId) {
       nextDrops = nextDrops.filter((d) => d.id !== data.removeMarkerId);
@@ -1944,6 +1949,51 @@ export async function updateTrackAudioMetadataImpl(data: {
       data.removeMarkerIndex < nextDrops.length
     ) {
       nextDrops.splice(data.removeMarkerIndex, 1);
+    }
+
+    if (data.removePreDropId) {
+      nextPreDrops = nextPreDrops.filter((p) => p.id !== data.removePreDropId);
+    } else if (
+      data.removePreDropIndex !== undefined &&
+      data.removePreDropIndex >= 0 &&
+      data.removePreDropIndex < nextPreDrops.length
+    ) {
+      nextPreDrops.splice(data.removePreDropIndex, 1);
+    }
+
+    if (
+      data.promotePreDropId ||
+      (data.promotePreDropIndex !== undefined &&
+        data.promotePreDropIndex >= 0 &&
+        data.promotePreDropIndex < nextPreDrops.length)
+    ) {
+      const idx = data.promotePreDropId
+        ? nextPreDrops.findIndex((p) => p.id === data.promotePreDropId)
+        : (data.promotePreDropIndex ?? -1);
+      if (idx >= 0 && idx < nextPreDrops.length) {
+        const promoted = nextPreDrops[idx]!;
+        nextPreDrops.splice(idx, 1);
+        const dropNumber = nextDrops.filter((d) => (d.kind ?? "drop") === "drop").length + 1;
+        const impact = Number(promoted.dropImpactSec.toFixed(2));
+        nextDrops.push({
+          id: `manual-drop-${Date.now()}-${Math.round(impact * 10)}`,
+          kind: "drop",
+          label: `Drop ${dropNumber}`,
+          startSec: Number(Math.max(0, impact - 4).toFixed(2)),
+          endSec: Number(
+            Math.max(
+              impact + 6,
+              Math.min(nextAnalysis.durationSec || promoted.endSec, promoted.endSec),
+            ).toFixed(2),
+          ),
+          dropImpactSec: impact,
+          peakEnergy: promoted.peakEnergy,
+          ...(promoted.lufs !== undefined ? { lufs: promoted.lufs } : {}),
+          bpm: promoted.bpm ?? nextBpm,
+          isManual: true,
+        });
+        nextDrops.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+      }
     }
 
     if (data.addMarker) {
@@ -1975,9 +2025,13 @@ export async function updateTrackAudioMetadataImpl(data: {
         isManual: true,
       });
       nextDrops.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+      if (kind === "drop") {
+        nextPreDrops = nextPreDrops.filter((p) => Math.abs(p.dropImpactSec - impact) >= 2.0);
+      }
     }
 
     nextAnalysis.drops = nextDrops;
+    nextAnalysis.preDrops = nextPreDrops;
   }
 
   await db

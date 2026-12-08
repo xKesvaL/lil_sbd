@@ -138,10 +138,10 @@ export function ensureDefaultJobHandlersRegistered(): void {
       throw new Error(`Catalog track not found: ${catalogItemId}`);
     }
 
-    await setProgress(45, "Detecting BPM, beat grid, drops & kick switches...");
+    await setProgress(45, "Detecting BPM, LUFS drops, pre-drops & kick switches...");
     const analysis = await analyzeCatalogItemAudio(item);
 
-    // Preserve any user-created manual markers when re-analyzing
+    // Preserve any user-created/promoted manual markers when re-analyzing
     const manualMarkers = (item.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
     if (manualMarkers.length > 0) {
       const merged = [...analysis.drops];
@@ -152,6 +152,14 @@ export function ensureDefaultJobHandlersRegistered(): void {
       }
       merged.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
       analysis.drops = merged;
+
+      // Remove any auto-classified pre-drop that overlaps a manually promoted Drop marker
+      if (analysis.preDrops && analysis.preDrops.length > 0) {
+        const manualDrops = manualMarkers.filter((m) => (m.kind ?? "drop") === "drop");
+        analysis.preDrops = analysis.preDrops.filter(
+          (p) => !manualDrops.some((m) => Math.abs(m.dropImpactSec - p.dropImpactSec) < 2.5),
+        );
+      }
     }
 
     await setProgress(85, "Saving cached audio analysis...");

@@ -476,6 +476,10 @@ export const updateTrackAudioMetadataServerFn = createServerFn({ method: "POST" 
         .optional(),
       removeMarkerIndex: z.number().int().min(0).optional(),
       removeMarkerId: z.string().optional(),
+      promotePreDropId: z.string().optional(),
+      promotePreDropIndex: z.number().int().min(0).optional(),
+      removePreDropId: z.string().optional(),
+      removePreDropIndex: z.number().int().min(0).optional(),
     }),
   )
   .handler(async ({ data }) => {

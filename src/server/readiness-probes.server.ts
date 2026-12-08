@@ -724,14 +724,14 @@ export function buildStudioSetupReminders(input: {
     const unanalyzedWithAudio = input.catalog.filter(
       (t) =>
         (t.masterAudioPath || t.audioPreviewUrl) &&
-        (!t.audioAnalysis || (t.audioAnalysis.version ?? 1) < 2),
+        (!t.audioAnalysis || (t.audioAnalysis.version ?? 1) < 3),
     );
     if (unanalyzedWithAudio.length > 0) {
       reminders.push({
         id: "rem-analyze-tracks",
         severity: "action",
-        title: `${unanalyzedWithAudio.length} track${unanalyzedWithAudio.length === 1 ? "" : "s"} need Audio Brain v2`,
-        detail: "Run Audio Brain v2 so beat-sync, waveform trim markers, and Fill Next 2 Weeks know every drop & kick switch.",
+        title: `${unanalyzedWithAudio.length} track${unanalyzedWithAudio.length === 1 ? "" : "s"} need Audio Brain v3`,
+        detail: "Run Audio Brain v3 so LUFS drop separation, pre-drop filtering, and auto-edits only target real drops.",
         targetTab: "releases",
         targetSection: "tracks",
         ctaLabel: "Analyze Catalog",

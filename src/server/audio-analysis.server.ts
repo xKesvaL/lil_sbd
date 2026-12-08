@@ -4,7 +4,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { TrackAudioAnalysis, TrackDropSection } from "#/db/schema";
 import { ensureLocalMediaFile } from "./media-storage.server";
 
-const ANALYSIS_SAMPLE_RATE = 11025;
+const ANALYSIS_SAMPLE_RATE = 22050;
 const ANALYSIS_FRAME_RATE = 100; // 10ms hop for crisp sub-10ms beat & kickroll resolution
 
 export interface MediaProbeResult {
@@ -104,6 +104,47 @@ export async function probeMediaFile(filePath: string): Promise<MediaProbeResult
     hasAudio: Boolean(audioStream),
     hasVideo: Boolean(videoStream),
   };
+}
+
+/**
+ * Decodes an audio/video file to stereo 32-bit float PCM (plus downmixed mono) via FFmpeg.
+ * Stereo channels enable true ITU-R BS.1770 K-weighted stereo LUFS & Mid/Side width analysis.
+ */
+export async function decodeAudioToStereoPcm(
+  filePath: string,
+  sampleRate = ANALYSIS_SAMPLE_RATE,
+): Promise<{ left: Float32Array; right: Float32Array; mono: Float32Array }> {
+  const { stdout } = await runProcessCapture(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-i",
+      filePath,
+      "-vn",
+      "-ac",
+      "2",
+      "-ar",
+      String(sampleRate),
+      "-f",
+      "f32le",
+      "pipe:1",
+    ],
+    256 * 1024 * 1024,
+  );
+
+  const frameCount = Math.floor(stdout.byteLength / 8);
+  const left = new Float32Array(frameCount);
+  const right = new Float32Array(frameCount);
+  const mono = new Float32Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    const l = stdout.readFloatLE(i * 8);
+    const r = stdout.readFloatLE(i * 8 + 4);
+    left[i] = l;
+    right[i] = r;
+    mono[i] = 0.5 * (l + r);
+  }
+  return { left, right, mono };
 }
 
 /**
@@ -300,114 +341,534 @@ interface ActiveRegion {
   endFrame: number;
   impactFrame: number;
   peakEnergy: number;
+  lufs: number;
+  dropIndex: number;
+  fakeoutSlamFrames: number[];
+}
+
+function movingAverageFloat32(arr: Float32Array, win: number): Float32Array {
+  const out = new Float32Array(arr.length);
+  if (arr.length === 0) return out;
+  const clampedWin = Math.max(1, win);
+  const half = Math.floor(clampedWin / 2);
+  let sum = 0;
+  const initEnd = Math.min(arr.length, half + 1);
+  for (let i = 0; i < initEnd; i++) sum += arr[i]!;
+  let count = initEnd;
+  for (let i = 0; i < arr.length; i++) {
+    if (i > 0) {
+      const addIdx = i + half;
+      const remIdx = i - half - 1;
+      if (addIdx < arr.length) {
+        sum += arr[addIdx]!;
+        count++;
+      }
+      if (remIdx >= 0) {
+        sum -= arr[remIdx]!;
+        count--;
+      }
+    }
+    out[i] = sum / Math.max(1, count);
+  }
+  return out;
+}
+
+function sortedPercentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor(sorted.length * p)));
+  return sorted[idx]!;
 }
 
 /**
- * Finds ALL sustained high-energy regions (drops) across the entire track with NO artificial cap.
- * Separates real breakdowns (>= 2.0s valley) while bridging brief fakeout pauses (< 1.8s).
+ * Exact ITU-R BS.1770-4 two-stage K-weighting biquad cascade for arbitrary sample rates:
+ * - Stage 1: +4 dB high-shelf above ~1682 Hz (weights upper-mid/high zaag density perceptually)
+ * - Stage 2: 2nd-order RLB high-pass at ~38.1 Hz (removes sub-sonic DC/rumble)
  */
-function findActiveDropRegions(
-  rms: Float32Array,
-  onset: Float32Array,
-  frameRate: number,
-): ActiveRegion[] {
-  if (rms.length < Math.round(frameRate * 3)) return [];
+function applyKWeightingFilter(samples: Float32Array, sampleRate: number): Float32Array {
+  const out = new Float32Array(samples.length);
+  if (samples.length === 0) return out;
 
-  // Smooth RMS with a 0.8s moving window
-  const win = Math.max(3, Math.round(frameRate * 0.8));
-  const half = Math.floor(win / 2);
-  const smooth = new Float32Array(rms.length);
-  let maxS = 1e-6;
+  // Stage 1: High-shelf (+4 dB, fc = 1681.97 Hz clamped safely below Nyquist)
+  const db = 3.999843853973347;
+  const f0_1 = Math.min(1681.974450955533, sampleRate * 0.42);
+  const q1 = 0.7071752369554196;
+  const k1 = Math.tan((Math.PI * f0_1) / sampleRate);
+  const vh = 10 ** (db / 20);
+  const vb = vh ** 0.4996667741545416;
+  const a0_1 = 1 + k1 / q1 + k1 * k1;
+  const b0_1 = (vh + (vb * k1) / q1 + k1 * k1) / a0_1;
+  const b1_1 = (2 * (k1 * k1 - vh)) / a0_1;
+  const b2_1 = (vh - (vb * k1) / q1 + k1 * k1) / a0_1;
+  const a1_1 = (2 * (k1 * k1 - 1)) / a0_1;
+  const a2_1 = (1 - k1 / q1 + k1 * k1) / a0_1;
 
-  let running = 0;
-  for (let i = 0; i < Math.min(win, rms.length); i++) running += rms[i]!;
-  for (let i = 0; i < rms.length; i++) {
-    if (i > half && i + half < rms.length) {
-      running += rms[i + half]! - rms[i - half - 1]!;
-    }
-    smooth[i] = running / win;
-    if (smooth[i]! > maxS) maxS = smooth[i]!;
+  // Stage 2: RLB High-pass (fc = 38.135 Hz)
+  const f0_2 = Math.min(38.13547087602444, sampleRate * 0.1);
+  const q2 = 0.5003270373238773;
+  const k2 = Math.tan((Math.PI * f0_2) / sampleRate);
+  const a0_2 = 1 + k2 / q2 + k2 * k2;
+  const b0_2 = 1 / a0_2;
+  const b1_2 = -2 / a0_2;
+  const b2_2 = 1 / a0_2;
+  const a1_2 = (2 * (k2 * k2 - 1)) / a0_2;
+  const a2_2 = (1 - k2 / q2 + k2 * k2) / a0_2;
+
+  let x1_1 = 0;
+  let x2_1 = 0;
+  let y1_1 = 0;
+  let y2_1 = 0;
+  let x1_2 = 0;
+  let x2_2 = 0;
+  let y1_2 = 0;
+  let y2_2 = 0;
+
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i]!;
+    const y1 = b0_1 * x + b1_1 * x1_1 + b2_1 * x2_1 - a1_1 * y1_1 - a2_1 * y2_1;
+    x2_1 = x1_1;
+    x1_1 = x;
+    y2_1 = y1_1;
+    y1_1 = y1;
+
+    const y2 = b0_2 * y1 + b1_2 * x1_2 + b2_2 * x2_2 - a1_2 * y1_2 - a2_2 * y2_2;
+    x2_2 = x1_2;
+    x1_2 = y1;
+    y2_2 = y1_2;
+    y1_2 = y2;
+    out[i] = y2;
   }
-  for (let i = 0; i < smooth.length; i++) smooth[i] = smooth[i]! / maxS;
+  return out;
+}
 
-  // Threshold from active non-silent frames (ignore pure silence < 0.05)
-  const activeVals = Array.from(smooth).filter((v) => v > 0.05).sort((a, b) => a - b);
-  if (activeVals.length < 10) return [];
-  const p62 = activeVals[Math.floor(activeVals.length * 0.62)] ?? 0.62;
-  const enterThresh = Math.max(0.56, Math.min(0.82, p62));
-  const exitThresh = enterThresh * 0.82;
+function refineImpactFrame(
+  rawStartFrame: number,
+  env: MultiBandEnvelopes,
+  isContinuousSplit: boolean,
+): number {
+  const { rms, onset, bandHigh, frameRate } = env;
+  const searchLo = Math.max(1, rawStartFrame - Math.round(frameRate * 0.6));
+  const searchHi = Math.min(rms.length - 2, rawStartFrame + Math.round(frameRate * 0.9));
+  let bestFrame = Math.max(0, Math.min(rms.length - 1, rawStartFrame));
+  let bestJump = -1;
 
-  const raw: Array<{ startFrame: number; endFrame: number; peakEnergy: number }> = [];
+  const shortWin = Math.max(2, Math.round(frameRate * 0.25));
+  for (let f = searchLo; f <= searchHi; f++) {
+    let beforeRms = 0;
+    let afterRms = 0;
+    let beforeHi = 0;
+    let afterHi = 0;
+    for (let k = 1; k <= shortWin; k++) {
+      const idxB = Math.max(0, f - k);
+      const idxA = Math.min(rms.length - 1, f + k);
+      beforeRms += rms[idxB]!;
+      afterRms += rms[idxA]!;
+      beforeHi += bandHigh[idxB]!;
+      afterHi += bandHigh[idxA]!;
+    }
+    const rmsJump = Math.max(0, (afterRms - beforeRms) / shortWin);
+    const hiJump = Math.max(0, (afterHi - beforeHi) / shortWin);
+    const score = isContinuousSplit
+      ? rmsJump * 1.4 + hiJump * 2.2 + (onset[f] ?? 0) * 0.55
+      : rmsJump * 1.8 + hiJump * 0.6 + (onset[f] ?? 0) * 0.45;
+    if (score > bestJump) {
+      bestJump = score;
+      bestFrame = f;
+    }
+  }
+  return bestFrame;
+}
+
+/**
+ * Audio Brain v3 — Perceptual LUFS + Timbre + Stereo Width Drop vs. Pre-drop/Verse Classifier:
+ * - Uses ITU-R BS.1770 K-weighted momentary LUFS (400ms window), upper-band crunch (>1.6 kHz),
+ *   and stereo side energy (L-R) to separate gabber-kick verses/pre-drops/intros from real drops.
+ * - Splits continuous verse -> drop transitions even when no silence breakdown separates them.
+ * - Errs strict on auto-drops so verses never leak into auto-edits; demoted regions are preserved
+ *   separately as preDrops so users can audition or 1-click promote a lighter drop if desired.
+ */
+function findAndClassifyActiveRegionsV3(
+  mono: Float32Array,
+  left: Float32Array | null,
+  right: Float32Array | null,
+  sampleRate: number,
+  env: MultiBandEnvelopes,
+): { dropRegions: ActiveRegion[]; preDropRegions: ActiveRegion[] } {
+  const durationSec = mono.length / Math.max(1, sampleRate);
+  if (durationSec < 3 || env.rms.length < Math.round(env.frameRate * 3)) {
+    return { dropRegions: [], preDropRegions: [] };
+  }
+
+  const hasStereoInput = Boolean(left && right && left.length === mono.length && right.length === mono.length);
+  const chL = hasStereoInput ? left! : mono;
+  const chR = hasStereoInput ? right! : mono;
+
+  const kwL = applyKWeightingFilter(chL, sampleRate);
+  const kwR = hasStereoInput ? applyKWeightingFilter(chR, sampleRate) : kwL;
+
+  // High-pass > 1600 Hz (clamped below Nyquist) to measure zaag / harmonic distortion crunch
+  const hiCutoff = Math.min(1600, sampleRate * 0.36);
+  const dt = 1 / sampleRate;
+  const aHi = dt / (1 / (2 * Math.PI * hiCutoff) + dt);
+
+  let lpHiL = 0;
+  let lpHiR = 0;
+  const hiSqArr = new Float32Array(mono.length);
+  const kwSqArr = new Float32Array(mono.length);
+  const sideSqArr = new Float32Array(mono.length);
+  const midSqArr = new Float32Array(mono.length);
+
+  for (let i = 0; i < mono.length; i++) {
+    const l = chL[i]!;
+    const r = chR[i]!;
+    const m = 0.5 * (l + r);
+    const s = 0.5 * (l - r);
+    lpHiL += aHi * (l - lpHiL);
+    lpHiR += aHi * (r - lpHiR);
+    const hL = l - lpHiL;
+    const hR = r - lpHiR;
+    hiSqArr[i] = 0.5 * (hL * hL + hR * hR);
+    // ITU-R BS.1770 channel-summed K-weighted power (stereo L^2 + R^2; mono 1*M^2)
+    kwSqArr[i] = hasStereoInput ? kwL[i]! * kwL[i]! + kwR[i]! * kwR[i]! : kwL[i]! * kwL[i]!;
+    sideSqArr[i] = s * s;
+    midSqArr[i] = m * m;
+  }
+
+  // 10 Hz (100ms hop) with 400ms momentary EBU R128 window
+  const pRate = 10;
+  const hop = Math.max(1, Math.round(sampleRate / pRate));
+  const win400 = Math.max(hop, Math.round(sampleRate * 0.4));
+  const nF = Math.max(0, Math.floor((mono.length - win400) / hop) + 1);
+  if (nF < pRate * 3) {
+    return { dropRegions: [], preDropRegions: [] };
+  }
+
+  const lufs = new Float32Array(nF);
+  const hiDb = new Float32Array(nF);
+  const sideDb = new Float32Array(nF);
+  const rmsLin = new Float32Array(nF);
+  const sideRatio = new Float32Array(nF);
+
+  for (let f = 0; f < nF; f++) {
+    const st = f * hop;
+    let kwS = 0;
+    let hiS = 0;
+    let siS = 0;
+    let miS = 0;
+    for (let j = 0; j < win400; j++) {
+      const idx = st + j;
+      kwS += kwSqArr[idx]!;
+      hiS += hiSqArr[idx]!;
+      siS += sideSqArr[idx]!;
+      miS += midSqArr[idx]!;
+    }
+    lufs[f] = -0.691 + 10 * Math.log10(Math.max(kwS / win400, 1e-12));
+    hiDb[f] = 10 * Math.log10(Math.max(hiS / win400, 1e-12));
+    sideDb[f] = 10 * Math.log10(Math.max(siS / win400, 1e-12));
+    rmsLin[f] = Math.sqrt((miS + siS) / win400);
+    sideRatio[f] = Math.sqrt(siS / Math.max(miS, 1e-12));
+  }
+
+  const smRms = movingAverageFloat32(rmsLin, Math.round(pRate * 0.8));
+  let maxSm = 1e-6;
+  for (let i = 0; i < nF; i++) if (smRms[i]! > maxSm) maxSm = smRms[i]!;
+  for (let i = 0; i < nF; i++) smRms[i] = smRms[i]! / maxSm;
+
+  const smLufs = movingAverageFloat32(lufs, Math.round(pRate * 0.8));
+  const smHi = movingAverageFloat32(hiDb, Math.round(pRate * 0.8));
+  const smSide = movingAverageFloat32(sideDb, Math.round(pRate * 0.8));
+
+  // Find ALL sustained kick/high-energy candidate regions (both verses and drops)
+  const activeSmRms: number[] = [];
+  for (let i = 0; i < nF; i++) {
+    if (smRms[i]! > 0.08 && smLufs[i]! > -42) {
+      activeSmRms.push(smRms[i]!);
+    }
+  }
+  if (activeSmRms.length < 10) {
+    return { dropRegions: [], preDropRegions: [] };
+  }
+  activeSmRms.sort((a, b) => a - b);
+  const p55Rms = sortedPercentile(activeSmRms, 0.55);
+  const enterRms = Math.max(0.50, Math.min(0.78, p55Rms));
+  const exitRms = enterRms * 0.82;
+
+  const raw: Array<{ startF: number; endF: number; peakEnergy: number }> = [];
   let inReg = false;
   let regStart = 0;
   let regPeak = 0;
 
-  for (let i = 0; i < smooth.length; i++) {
-    const v = smooth[i]!;
-    if (!inReg && v >= enterThresh) {
+  for (let i = 0; i < nF; i++) {
+    const v = smRms[i]!;
+    if (!inReg && v >= enterRms) {
       inReg = true;
       regStart = i;
       regPeak = v;
     } else if (inReg) {
       if (v > regPeak) regPeak = v;
-      if (v < exitThresh || i === smooth.length - 1) {
+      if (v < exitRms || i === nF - 1) {
         inReg = false;
-        raw.push({ startFrame: regStart, endFrame: i, peakEnergy: regPeak });
+        raw.push({ startF: regStart, endF: i, peakEnergy: regPeak });
       }
     }
   }
 
-  // Merge regions separated only by short fakeout pauses (< 1.8s)
-  const merged: typeof raw = [];
-  const fakeoutBridgeFrames = Math.round(frameRate * 1.8);
+  // Merge micro-gaps (<= 1.5s) before classification so verses & drops separated by a 2s vocal pause stay distinct
+  const mergedRaw: typeof raw = [];
+  const microBridgeFrames = Math.round(pRate * 1.5);
   for (const r of raw) {
-    const prev = merged[merged.length - 1];
-    if (prev && r.startFrame - prev.endFrame <= fakeoutBridgeFrames) {
-      prev.endFrame = r.endFrame;
+    const prev = mergedRaw[mergedRaw.length - 1];
+    if (prev && r.startF - prev.endF <= microBridgeFrames) {
+      prev.endF = r.endF;
       prev.peakEnergy = Math.max(prev.peakEnergy, r.peakEnergy);
     } else {
-      merged.push({ ...r });
+      mergedRaw.push({ ...r });
     }
   }
 
-  // Filter out tiny blips (< 4.0s) and refine each drop's exact impact frame to the strongest onset
-  const minDropFrames = Math.round(frameRate * 4.0);
-  const refined: ActiveRegion[] = [];
+  const minCandFrames = Math.round(pRate * 4.0);
+  const candidates = mergedRaw.filter((r) => r.endF - r.startF >= minCandFrames);
+  if (candidates.length === 0) {
+    return { dropRegions: [], preDropRegions: [] };
+  }
 
-  for (const r of merged) {
-    if (r.endFrame - r.startFrame < minDropFrames) continue;
+  // Establish per-track Drop Benchmark from p75 of active candidate frames
+  // (self-normalizing across master loudness & immune to a single 5s clipped climax)
+  const activeLufs: number[] = [];
+  const activeHi: number[] = [];
+  const activeSide: number[] = [];
+  const activeSideRatio: number[] = [];
+  for (const r of candidates) {
+    for (let i = r.startF; i < r.endF; i++) {
+      activeLufs.push(lufs[i]!);
+      activeHi.push(hiDb[i]!);
+      activeSide.push(sideDb[i]!);
+      activeSideRatio.push(sideRatio[i]!);
+    }
+  }
+  activeLufs.sort((a, b) => a - b);
+  activeHi.sort((a, b) => a - b);
+  activeSide.sort((a, b) => a - b);
+  activeSideRatio.sort((a, b) => a - b);
 
-    // Look in a small window around region entry [-0.6s, +0.9s] for the sharpest onset/RMS jump
-    const searchLo = Math.max(1, r.startFrame - Math.round(frameRate * 0.6));
-    const searchHi = Math.min(rms.length - 2, r.startFrame + Math.round(frameRate * 0.9));
-    let bestFrame = r.startFrame;
-    let bestJump = -1;
+  const refLufs = sortedPercentile(activeLufs, 0.75);
+  const refHi = sortedPercentile(activeHi, 0.75);
+  const refSide = sortedPercentile(activeSide, 0.75);
+  const trackHasStereo = hasStereoInput && sortedPercentile(activeSideRatio, 0.8) >= 0.16;
 
-    const shortWin = Math.max(2, Math.round(frameRate * 0.25));
-    for (let f = searchLo; f <= searchHi; f++) {
-      let before = 0;
-      let after = 0;
-      for (let k = 1; k <= shortWin; k++) {
-        before += rms[Math.max(0, f - k)]!;
-        after += rms[Math.min(rms.length - 1, f + k)]!;
+  // Frame-level composite Drop Intensity deficit relative to track reference
+  const frameDropScore = new Float32Array(nF);
+  for (let i = 0; i < nF; i++) {
+    const dL = Math.min(0.4, smLufs[i]! - refLufs);
+    const dH = Math.min(0.6, smHi[i]! - refHi);
+    const dS = Math.min(0.6, smSide[i]! - refSide);
+    frameDropScore[i] = dL * 0.65 + dH * 0.3 + (trackHasStereo ? dS * 0.14 : 0);
+  }
+
+  // Split continuous verse -> drop transitions (no silence gap, large sustained LUFS/timbre jump)
+  const splitCandidates: Array<{
+    startF: number;
+    endF: number;
+    peakEnergy: number;
+    fromContinuousSplit: boolean;
+  }> = [];
+  const winCheck = Math.round(pRate * 4.0);
+
+  for (const r of candidates) {
+    const len = r.endF - r.startF;
+    if (len < Math.round(pRate * 14)) {
+      splitCandidates.push({ ...r, fromContinuousSplit: false });
+      continue;
+    }
+
+    let bestSplit = -1;
+    let bestJump = 0;
+    const minPrefix = Math.round(pRate * 4.0);
+    const minSuffix = Math.round(pRate * 6.0);
+    for (let i = r.startF + minPrefix; i <= r.endF - minSuffix; i++) {
+      const b0 = Math.max(r.startF, i - winCheck);
+      const a1 = Math.min(r.endF, i + winCheck);
+      const bn = Math.max(1, i - b0);
+      const an = Math.max(1, a1 - i);
+      let bef = 0;
+      let aft = 0;
+      let befH = 0;
+      let aftH = 0;
+      let befL = 0;
+      let aftL = 0;
+      for (let k = b0; k < i; k++) {
+        bef += frameDropScore[k]!;
+        befH += hiDb[k]!;
+        befL += lufs[k]!;
       }
-      const rmsJump = Math.max(0, (after - before) / shortWin);
-      const score = rmsJump * 1.8 + (onset[f] ?? 0) * 0.45;
-      if (score > bestJump) {
-        bestJump = score;
-        bestFrame = f;
+      for (let k = i; k < a1; k++) {
+        aft += frameDropScore[k]!;
+        aftH += hiDb[k]!;
+        aftL += lufs[k]!;
+      }
+      bef /= bn;
+      aft /= an;
+      befH /= bn;
+      aftH /= an;
+      befL /= bn;
+      aftL /= an;
+
+      const jump = aft - bef;
+      if (
+        bef < -1.35 &&
+        aft > -0.55 &&
+        jump >= 1.35 &&
+        (aftL - befL >= 1.1 || aftH - befH >= 2.8)
+      ) {
+        if (jump > bestJump) {
+          bestJump = jump;
+          bestSplit = i;
+        }
       }
     }
 
-    refined.push({
-      startFrame: r.startFrame,
-      endFrame: r.endFrame,
-      impactFrame: bestFrame,
-      peakEnergy: Number(r.peakEnergy.toFixed(3)),
-    });
+    if (bestSplit > 0) {
+      let peakA = 0;
+      let peakB = 0;
+      for (let k = r.startF; k < bestSplit; k++) if (smRms[k]! > peakA) peakA = smRms[k]!;
+      for (let k = bestSplit; k < r.endF; k++) if (smRms[k]! > peakB) peakB = smRms[k]!;
+      splitCandidates.push({
+        startF: r.startF,
+        endF: bestSplit,
+        peakEnergy: peakA,
+        fromContinuousSplit: false,
+      });
+      splitCandidates.push({
+        startF: bestSplit,
+        endF: r.endF,
+        peakEnergy: peakB,
+        fromContinuousSplit: true,
+      });
+    } else {
+      splitCandidates.push({ ...r, fromContinuousSplit: false });
+    }
   }
 
-  return refined;
+  // Score every candidate apples-to-apples (core p65 vs track p75), skipping internal bridged micro-pauses
+  const scored = splitCandidates.map((r) => {
+    const trim = Math.min(Math.round(pRate * 0.4), Math.floor((r.endF - r.startF) * 0.15));
+    const c0 = r.startF + trim;
+    const c1 = Math.max(c0 + 1, r.endF - trim);
+    const regLufs: number[] = [];
+    const regHi: number[] = [];
+    const regSide: number[] = [];
+    for (let i = c0; i < c1; i++) {
+      if (smRms[i]! < exitRms) continue;
+      regLufs.push(lufs[i]!);
+      regHi.push(hiDb[i]!);
+      regSide.push(sideDb[i]!);
+    }
+    if (regLufs.length === 0) {
+      for (let i = c0; i < c1; i++) {
+        regLufs.push(lufs[i]!);
+        regHi.push(hiDb[i]!);
+        regSide.push(sideDb[i]!);
+      }
+    }
+    regLufs.sort((a, b) => a - b);
+    regHi.sort((a, b) => a - b);
+    regSide.sort((a, b) => a - b);
+
+    const coreLufs = sortedPercentile(regLufs, 0.65);
+    const coreHi = sortedPercentile(regHi, 0.65);
+    const coreSide = sortedPercentile(regSide, 0.65);
+    const floorLufs = sortedPercentile(regLufs, 0.25);
+
+    const dLufs = coreLufs - refLufs;
+    const dHi = coreHi - refHi;
+    const dSide = coreSide - refSide;
+
+    const startSec = r.startF / pRate;
+    const endSec = r.endF / pRate;
+    const durSec = endSec - startSec;
+
+    let penalty = 0;
+    const isVeryEarlyIntro = durationSec >= 70 && startSec < 14 && endSec < 36;
+    const isShortOutro = durationSec >= 70 && endSec >= durationSec - 5 && durSec < 10;
+    if (isVeryEarlyIntro && (dLufs < -0.35 || dHi < -1.5)) penalty += 0.65;
+    if (isShortOutro && (dLufs < -0.45 || dHi < -1.2)) penalty += 0.55;
+    const sustainDip = refLufs - floorLufs;
+    if (sustainDip > 2.6 && dLufs < -0.55) penalty += 0.25;
+
+    const dropIndex =
+      Math.min(0.25, dLufs) * 0.65 +
+      Math.min(0.4, dHi) * 0.3 +
+      (trackHasStereo ? Math.min(0.4, dSide) * 0.14 : 0) -
+      penalty;
+
+    return {
+      ...r,
+      startSec,
+      endSec,
+      coreLufs,
+      dropIndex,
+      isDrop: false,
+    };
+  });
+
+  // Pre-drop context penalty: a noticeably weaker kick region followed immediately (<= 14s) by a much harder drop
+  for (let i = 0; i < scored.length - 1; i++) {
+    const cur = scored[i]!;
+    const next = scored[i + 1]!;
+    const gapSec = next.startSec - cur.endSec;
+    if (gapSec <= 14 && next.dropIndex - cur.dropIndex >= 0.85 && cur.dropIndex < -0.5) {
+      cur.dropIndex -= 0.4;
+    }
+  }
+
+  // Strict drop gate: prefer zero false-positive verses in auto-edits (borderline drops go to preDrops for 1-click promote)
+  const STRICT_DROP_THRESHOLD = -1.05;
+  for (const s of scored) {
+    s.isDrop = s.dropIndex >= STRICT_DROP_THRESHOLD;
+  }
+  if (scored.length > 0 && !scored.some((s) => s.isDrop)) {
+    const best = [...scored].sort((a, b) => b.dropIndex - a.dropIndex)[0]!;
+    best.isDrop = true;
+  }
+
+  const dropRegions: ActiveRegion[] = [];
+  const rawPreDrops: ActiveRegion[] = [];
+
+  for (const s of scored) {
+    const startFrame = Math.max(0, Math.min(env.rms.length - 1, Math.round(s.startSec * env.frameRate)));
+    const endFrame = Math.max(startFrame + 1, Math.min(env.rms.length - 1, Math.round(s.endSec * env.frameRate)));
+    const impactFrame = refineImpactFrame(startFrame, env, s.fromContinuousSplit);
+    const region: ActiveRegion = {
+      startFrame,
+      endFrame,
+      impactFrame,
+      peakEnergy: Number(s.peakEnergy.toFixed(3)),
+      lufs: Number(s.coreLufs.toFixed(2)),
+      dropIndex: Number(s.dropIndex.toFixed(3)),
+      fakeoutSlamFrames: [],
+    };
+    if (s.isDrop) {
+      dropRegions.push(region);
+    } else {
+      rawPreDrops.push(region);
+    }
+  }
+
+  // Merge adjacent pre-drop chunks separated by <= 3.5s so intro/verse pills stay tidy
+  const preDropRegions: ActiveRegion[] = [];
+  const preBridgeFrames = Math.round(env.frameRate * 3.5);
+  for (const p of rawPreDrops) {
+    const prev = preDropRegions[preDropRegions.length - 1];
+    if (prev && p.startFrame - prev.endFrame <= preBridgeFrames) {
+      prev.endFrame = p.endFrame;
+      prev.peakEnergy = Math.max(prev.peakEnergy, p.peakEnergy);
+      prev.lufs = Math.max(prev.lufs, p.lufs);
+      prev.dropIndex = Math.max(prev.dropIndex, p.dropIndex);
+    } else {
+      preDropRegions.push({ ...p });
+    }
+  }
+
+  return { dropRegions, preDropRegions };
 }
 
 interface SectionTempoEstimate {
@@ -734,18 +1195,19 @@ function detectKickSwitchesInRegion(
 
 /**
  * Detects rapid uptempo Kickrolls (1/8th or 1/16th rapid kick bursts: >= 1.8x local beat rate)
- * inside active sections or right before drops/switches. Zero AI credits.
+ * strictly scoped to real Drops (inside a drop or leading directly into a drop within 3.2s).
+ * Never flags isolated kickrolls sitting in verses / pre-drops. Zero AI credits.
  */
 function detectKickrolls(
   env: MultiBandEnvelopes,
   durationSec: number,
   primaryBpm: number,
-  dropImpactSecs: number[],
+  dropSpans: Array<{ dropImpactSec: number; endSec: number }>,
 ): TrackDropSection[] {
   const { lowOnset, rms, frameRate } = env;
-  if (lowOnset.length < frameRate * 4) return [];
+  if (lowOnset.length < frameRate * 4 || dropSpans.length === 0) return [];
 
-  // Find sharp low-end onset peaks (min separation = 40ms -> supports up to 1/16th at 240 BPM)
+  // Find sharp low-end onset peaks (min separation = 45ms -> supports up to 1/16th at 240 BPM)
   const minPeakSep = Math.max(2, Math.round(frameRate * 0.045));
   const peakTimes: number[] = [];
   let maxRms = 1e-6;
@@ -783,17 +1245,22 @@ function detectKickrolls(
         const endSec = peakTimes[i - 1]!;
         const dur = endSec - runStart;
         if (dur >= 0.3 && dur <= 2.6) {
-          const nearImpact = dropImpactSecs.some(
-            (imp) => imp >= runStart - 0.5 && imp <= endSec + 2.5,
+          const leadsIntoDrop = dropSpans.some(
+            (d) => d.dropImpactSec >= runStart - 0.5 && d.dropImpactSec <= endSec + 3.2,
           );
-          rolls.push({ startSec: runStart, endSec, count: runCount, nearImpact });
+          const insideDrop = dropSpans.some(
+            (d) => runStart >= d.dropImpactSec - 0.25 && runStart <= d.endSec - 0.4,
+          );
+          if (leadsIntoDrop || insideDrop) {
+            rolls.push({ startSec: runStart, endSec, count: runCount, nearImpact: leadsIntoDrop });
+          }
         }
       }
       runCount = 1;
     }
   }
 
-  // Deduplicate rolls within 6s of each other, prioritizing rolls leading into drops/switches or highest hit count
+  // Deduplicate rolls within 6s of each other, prioritizing rolls leading into drops or highest hit count
   rolls.sort((a, b) => Number(b.nearImpact) - Number(a.nearImpact) || b.count - a.count);
   const selected: typeof rolls = [];
   for (const r of rolls) {
@@ -817,10 +1284,13 @@ function detectKickrolls(
 }
 
 /**
- * Pure-DSP Track Audio Analyzer v2:
+ * Pure-DSP Track Audio Analyzer v3:
  * - High-precision modulo-period phase-folding BPM (no 200 BPM bias!)
  * - Supports multi-BPM tracks natively (e.g. CAFFEINE 140 -> 220 -> 260 BPM)
- * - Detects ALL drops (unlimited), mid-drop Kick Switches (4-band spectral novelty), and Kickrolls
+ * - Separates gabber-kick Pre-drops / Verses / Intros from real Drops via ITU-R BS.1770
+ *   K-weighted LUFS, upper-band zaag crunch (>1.6 kHz), stereo side energy (L-R), and structure
+ * - Splits continuous verse -> drop transitions and bridges mid-drop fakeouts (<= 4.2s) into Highlights
+ * - Scopes Kick Switches & Kickrolls strictly to real Drops
  */
 export function analyzePcmSamples(
   samples: Float32Array,
@@ -828,14 +1298,35 @@ export function analyzePcmSamples(
     sampleRate?: number;
     hintBpm?: number | null;
     lockedBpm?: number | null;
+    leftSamples?: Float32Array | null;
+    rightSamples?: Float32Array | null;
   },
 ): TrackAudioAnalysis {
   const sampleRate = options?.sampleRate ?? ANALYSIS_SAMPLE_RATE;
   const durationSec = Number((samples.length / sampleRate).toFixed(3));
-  const env = computeOnsetAndEnergyEnvelopes(samples, sampleRate);
+  // Feed onset/BPM analysis at ~11 kHz so high-frequency cymbal/air noise above 5.5 kHz
+  // never dilutes kick-transient phase folding, while keeping full 22 kHz stereo for v3 LUFS/timbre!
+  let onsetSamples = samples;
+  let onsetSampleRate = sampleRate;
+  if (sampleRate >= 20000) {
+    const halfLen = Math.floor(samples.length / 2);
+    const ds = new Float32Array(halfLen);
+    for (let i = 0; i < halfLen; i++) {
+      ds[i] = 0.5 * (samples[i * 2]! + samples[i * 2 + 1]!);
+    }
+    onsetSamples = ds;
+    onsetSampleRate = sampleRate / 2;
+  }
+  const env = computeOnsetAndEnergyEnvelopes(onsetSamples, onsetSampleRate);
   const { rms, onset, lowOnset, frameRate } = env;
 
-  const regions = findActiveDropRegions(rms, onset, frameRate);
+  const { dropRegions: rawDropRegions, preDropRegions } = findAndClassifyActiveRegionsV3(
+    samples,
+    options?.leftSamples ?? null,
+    options?.rightSamples ?? null,
+    sampleRate,
+    env,
+  );
   const lockedBpm = options?.lockedBpm && options.lockedBpm >= 60 ? options.lockedBpm : null;
 
   // First establish the authoritative global tempo across the whole track
@@ -850,9 +1341,9 @@ export function analyzePcmSamples(
     lockedBpm,
   );
 
-  // Estimate tempo for each active drop section, rejecting rational aliases (3/4, 4/3, 5/3, etc.)
+  // Estimate tempo for each classified drop section, rejecting rational aliases (3/4, 4/3, 5/3, etc.)
   // while preserving genuine multi-BPM switches (e.g. CAFFEINE 140 -> 220 -> 260 BPM)
-  const sectionTempos = regions.map((r) => {
+  const rawSectionTempos = rawDropRegions.map((r) => {
     const localTempo = estimateTempoForSlice(
       onset,
       lowOnset,
@@ -915,6 +1406,32 @@ export function analyzePcmSamples(
       },
     };
   });
+
+  // Bridge adjacent classified DROPS across genuine mid-drop fakeout pauses (<= 4.2s) ONLY when BPM matches
+  // so one drop with a 2-3s vocal fakeout stays ONE Drop with a Highlight on the post-fakeout slam.
+  const fakeoutBridgeFrames = Math.round(frameRate * 4.2);
+  const sectionTempos: typeof rawSectionTempos = [];
+  for (const item of rawSectionTempos) {
+    const prev = sectionTempos[sectionTempos.length - 1];
+    const gapFrames = prev ? item.region.startFrame - prev.region.endFrame : Infinity;
+    const sameBpm = prev ? Math.abs(prev.tempo.bpm - item.tempo.bpm) < 6 : false;
+    if (prev && gapFrames <= fakeoutBridgeFrames && sameBpm) {
+      prev.region = {
+        ...prev.region,
+        endFrame: item.region.endFrame,
+        peakEnergy: Math.max(prev.region.peakEnergy, item.region.peakEnergy),
+        lufs: Math.max(prev.region.lufs, item.region.lufs),
+        dropIndex: Math.max(prev.region.dropIndex, item.region.dropIndex),
+        fakeoutSlamFrames: [...prev.region.fakeoutSlamFrames, item.region.impactFrame],
+      };
+    } else {
+      sectionTempos.push({
+        region: { ...item.region, fakeoutSlamFrames: [...item.region.fakeoutSlamFrames] },
+        tempo: item.tempo,
+      });
+    }
+  }
+  const regions = sectionTempos.map((s) => s.region);
 
   // Decide whether this track is single-BPM or truly multi-BPM (sections differing >= 6 BPM)
   const bpms = sectionTempos.map((s) => s.tempo.bpm);
@@ -1008,10 +1525,51 @@ export function analyzePcmSamples(
     return { beats, bars };
   };
 
-  // Construct global or piecewise multi-BPM beat/bar grid + ALL Drops + ALL Kick Switches
+  // Construct global or piecewise multi-BPM beat/bar grid + ALL Drops + Drop-scoped Kick Switches / Fakeout Slams
   const beatsSec: number[] = [];
   const barsSec: number[] = [];
   const allMarkers: TrackDropSection[] = [];
+  const structuralDropSpans: Array<{ dropImpactSec: number; endSec: number }> = [];
+
+  const snapToBeats = (sec: number, gridBeats: number[]): number => {
+    if (gridBeats.length === 0) return Number(sec.toFixed(2));
+    let best = gridBeats[0]!;
+    let minD = Math.abs(best - sec);
+    for (const b of gridBeats) {
+      const d = Math.abs(b - sec);
+      if (d < minD) {
+        minD = d;
+        best = b;
+      }
+    }
+    return Number((minD <= 0.35 ? best : sec).toFixed(2));
+  };
+
+  const pushFakeoutSlams = (
+    region: ActiveRegion,
+    dropIdx: number,
+    sectionBpm: number,
+    regionEndSec: number,
+    gridBeats: number[],
+  ) => {
+    region.fakeoutSlamFrames.forEach((slamFrame, slamIdx) => {
+      const slamSec = snapToBeats(slamFrame / frameRate, gridBeats);
+      const tooClose = allMarkers.some((m) => Math.abs(m.dropImpactSec - slamSec) < 2.2);
+      if (!tooClose) {
+        allMarkers.push({
+          id: `hl-fk-${dropIdx + 1}-${slamIdx + 1}-${Math.round(slamSec * 10)}`,
+          kind: "highlight",
+          label: "Highlight",
+          startSec: Number(Math.max(0, slamSec - 2.5).toFixed(2)),
+          endSec: Number(Math.min(regionEndSec, slamSec + 12).toFixed(2)),
+          dropImpactSec: slamSec,
+          peakEnergy: region.peakEnergy,
+          lufs: region.lufs,
+          bpm: sectionBpm,
+        });
+      }
+    });
+  };
 
   if (!isMultiBpm || sectionTempos.length === 0) {
     const fullGrid = buildSpanGrid(
@@ -1024,23 +1582,10 @@ export function analyzePcmSamples(
     beatsSec.push(...fullGrid.beats);
     barsSec.push(...fullGrid.bars);
 
-    const snapToBeat = (sec: number): number => {
-      if (beatsSec.length === 0) return Number(sec.toFixed(2));
-      let best = beatsSec[0]!;
-      let minD = Math.abs(best - sec);
-      for (const b of beatsSec) {
-        const d = Math.abs(b - sec);
-        if (d < minD) {
-          minD = d;
-          best = b;
-        }
-      }
-      return Number((minD <= 0.35 ? best : sec).toFixed(2));
-    };
-
     regions.forEach((region, idx) => {
-      const impactSec = snapToBeat(region.impactFrame / frameRate);
+      const impactSec = snapToBeats(region.impactFrame / frameRate, beatsSec);
       const regionEndSec = Number((region.endFrame / frameRate).toFixed(2));
+      structuralDropSpans.push({ dropImpactSec: impactSec, endSec: regionEndSec });
       allMarkers.push({
         id: `drop-${idx + 1}-${Math.round(impactSec * 10)}`,
         kind: "drop",
@@ -1049,11 +1594,17 @@ export function analyzePcmSamples(
         endSec: regionEndSec,
         dropImpactSec: impactSec,
         peakEnergy: region.peakEnergy,
+        lufs: region.lufs,
         bpm: primaryBpm,
       });
 
+      pushFakeoutSlams(region, idx, primaryBpm, regionEndSec, beatsSec);
       const switches = detectKickSwitchesInRegion(region, primaryBpm, barsSec, env, idx);
-      allMarkers.push(...switches);
+      for (const sw of switches) {
+        if (!allMarkers.some((m) => Math.abs(m.dropImpactSec - sw.dropImpactSec) < 2.2)) {
+          allMarkers.push(sw);
+        }
+      }
     });
   } else {
     // Multi-BPM piecewise grid (e.g. CAFFEINE 140 -> 220 -> 260 BPM!)
@@ -1074,6 +1625,7 @@ export function analyzePcmSamples(
 
       const impactSec = Number(impactRaw.toFixed(2));
       const regionEndSec = Number((region.endFrame / frameRate).toFixed(2));
+      structuralDropSpans.push({ dropImpactSec: impactSec, endSec: regionEndSec });
       allMarkers.push({
         id: `drop-${idx + 1}-${Math.round(impactSec * 10)}`,
         kind: "drop",
@@ -1082,17 +1634,22 @@ export function analyzePcmSamples(
         endSec: regionEndSec,
         dropImpactSec: impactSec,
         peakEnergy: region.peakEnergy,
+        lufs: region.lufs,
         bpm: tempo.bpm,
       });
 
+      pushFakeoutSlams(region, idx, tempo.bpm, regionEndSec, spanGrid.beats);
       const switches = detectKickSwitchesInRegion(region, tempo.bpm, spanGrid.bars, env, idx);
-      allMarkers.push(...switches);
+      for (const sw of switches) {
+        if (!allMarkers.some((m) => Math.abs(m.dropImpactSec - sw.dropImpactSec) < 2.2)) {
+          allMarkers.push(sw);
+        }
+      }
     });
   }
 
-  // Merge kickroll highlights with spectral kick-switch highlights, deduplicating close overlaps
-  const existingDropAndHighlights = allMarkers.map((m) => m.dropImpactSec);
-  const kickrolls = detectKickrolls(env, durationSec, primaryBpm, existingDropAndHighlights);
+  // Merge drop-scoped kickroll highlights with kick-switch / fakeout highlights
+  const kickrolls = detectKickrolls(env, durationSec, primaryBpm, structuralDropSpans);
   for (const kr of kickrolls) {
     const tooClose = allMarkers.some((m) => {
       const minSep = (m.kind ?? "drop") === "drop" ? 1.5 : 2.5;
@@ -1120,6 +1677,25 @@ export function analyzePcmSamples(
 
   allMarkers.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
 
+  // Build separate preDrops list (verses / gabber pre-drops / intros) — strictly excluded from auto-edit drops
+  const preDrops: TrackDropSection[] = preDropRegions
+    .map((region, idx) => {
+      const impactSec = snapToBeats(region.impactFrame / frameRate, beatsSec);
+      const regionEndSec = Number((region.endFrame / frameRate).toFixed(2));
+      return {
+        id: `predrop-${idx + 1}-${Math.round(impactSec * 10)}`,
+        kind: "pre_drop" as const,
+        label: `Pre-drop ${idx + 1}`,
+        startSec: Number(Math.max(0, impactSec).toFixed(2)),
+        endSec: regionEndSec,
+        dropImpactSec: impactSec,
+        peakEnergy: region.peakEnergy,
+        lufs: region.lufs,
+        bpm: primaryBpm,
+      };
+    })
+    .sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+
   // Compact 120-point energy envelope for UI waveform display
   const bucketCount = Math.min(120, Math.max(16, rms.length));
   const energyEnvelope: number[] = [];
@@ -1136,7 +1712,7 @@ export function analyzePcmSamples(
   }
 
   return {
-    version: 2,
+    version: 3,
     durationSec,
     sampleRate,
     bpm: primaryBpm,
@@ -1147,6 +1723,7 @@ export function analyzePcmSamples(
     beatsSec,
     barsSec,
     drops: allMarkers,
+    preDrops,
     energyEnvelope,
     envelopeStepSec: Number((durationSec / Math.max(1, bucketCount)).toFixed(3)),
     analyzedAt: new Date().toISOString(),
@@ -1203,21 +1780,23 @@ export async function resolveCatalogAudioFile(item: {
 }
 
 /**
- * Full end-to-end FFmpeg + DSP v2 analysis for an audio file on disk.
+ * Full end-to-end FFmpeg + DSP v3 analysis for an audio file on disk.
  */
 export async function analyzeAudioFile(
   filePath: string,
   hintBpm?: number | null,
   options?: { lockedBpm?: number | null },
 ): Promise<TrackAudioAnalysis> {
-  const samples = await decodeAudioToMonoPcm(filePath, ANALYSIS_SAMPLE_RATE);
-  if (samples.length === 0) {
+  const { left, right, mono } = await decodeAudioToStereoPcm(filePath, ANALYSIS_SAMPLE_RATE);
+  if (mono.length === 0) {
     throw new Error("Decoded audio is empty — file may be corrupted or contain no audio stream.");
   }
-  return analyzePcmSamples(samples, {
+  return analyzePcmSamples(mono, {
     sampleRate: ANALYSIS_SAMPLE_RATE,
     hintBpm,
     lockedBpm: options?.lockedBpm,
+    leftSamples: left,
+    rightSamples: right,
   });
 }
 
