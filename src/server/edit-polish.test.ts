@@ -4,7 +4,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { TrackAudioAnalysis } from "#/db/schema";
-import { decodeAudioToMonoPcm } from "./audio-analysis.server";
+import { decodeAudioToMonoPcm, analyzeAudioFile } from "./audio-analysis.server";
 import { syncClipPcmToMasterPcm } from "./audio-sync.server";
 import { clampDirectionToActiveDancingWindow } from "./gemini-director.server";
 import { deleteMediaObject, getScratchDir } from "./media-storage.server";
@@ -297,4 +297,60 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
     expect(silent.method).toBe("drop_snap_fallback");
     expect(silent.audioRmsDb).toBeLessThanOrEqual(-80);
   }, 15_000);
+
+  it("frames full multi-part drop arcs (including Part 2 & bar-snapped endings) instead of cutting short at 16s", async () => {
+    const hardcorePath = resolve(process.cwd(), "public", "songs", "hardcore-power.mp3");
+    const induzaagPath = resolve(process.cwd(), "public", "songs", "induzaag.mp3");
+    if (!existsSync(hardcorePath) || !existsSync(induzaagPath)) return;
+
+    const [hardcore, induzaag] = await Promise.all([
+      analyzeAudioFile(hardcorePath),
+      analyzeAudioFile(induzaagPath),
+    ]);
+
+    // Long 2-part drop (hardcore-power Drop 1: ~38.4–74.9s, 2nd half at ~57.7s):
+    // Full-drop edit should span the buildup, Part 1, AND Part 2 (>30s), with FX & cuts continuing into Part 2!
+    const hcDrop1 = hardcore.drops.find((d) => (d.kind ?? "drop") === "drop")!;
+    const hcSingle = buildSingleTakeEditRecipe({
+      clipId: "hc-1",
+      clipDurationSec: hardcore.durationSec,
+      detectedOffsetSec: 0,
+      trackAnalysis: hardcore,
+      preset: "hard",
+      audioHeadroomDb: -1.5,
+    });
+    const hcDur = hcSingle.masterEndSec - hcSingle.masterStartSec;
+    expect(hcDur).toBeGreaterThanOrEqual(32);
+    expect(hcDur).toBeLessThanOrEqual(42);
+    expect(hcSingle.masterEndSec).toBeGreaterThanOrEqual(hcDrop1.endSec - 1.5);
+    // FX must stay active well into Part 2 (> 28s relative time)
+    expect(hcSingle.fxEvents.some((e) => e.timeSec >= 28)).toBe(true);
+
+    // Multi-take cuts must also continue through Part 2 (> 20 segments on a 38s drop)
+    const hcMulti = buildMultiTakeEditRecipe({
+      takes: [
+        { clipId: "a1", durationSec: hardcore.durationSec, detectedOffsetSec: 0 },
+        { clipId: "a2", durationSec: hardcore.durationSec, detectedOffsetSec: 0 },
+      ],
+      trackAnalysis: hardcore,
+      preset: "punchy",
+      audioHeadroomDb: -1.5,
+    });
+    expect(hcMulti.segments.length).toBeGreaterThanOrEqual(20);
+
+    // Shorter drop (induzaag Drop 1: ~36.0–53.8s): stays tight (~19–22s) ending cleanly at Drop 1's finish
+    const inDrop1 = induzaag.drops.find((d) => (d.kind ?? "drop") === "drop")!;
+    const inSingle = buildSingleTakeEditRecipe({
+      clipId: "in-1",
+      clipDurationSec: induzaag.durationSec,
+      detectedOffsetSec: 0,
+      trackAnalysis: induzaag,
+      preset: "punchy",
+      audioHeadroomDb: -1.5,
+    });
+    const inDur = inSingle.masterEndSec - inSingle.masterStartSec;
+    expect(inDur).toBeGreaterThanOrEqual(18);
+    expect(inDur).toBeLessThanOrEqual(24);
+    expect(inSingle.masterEndSec).toBeLessThanOrEqual(inDrop1.endSec + 1.0);
+  }, 20_000);
 });

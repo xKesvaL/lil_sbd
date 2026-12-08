@@ -13,6 +13,7 @@ import type {
   TrackDropSection,
 } from "#/db/schema";
 import { extractCadenceConfig, generateCadenceSlots } from "./autopilot-scheduler.server";
+import { planMusicalDropWindow } from "./video-editor.server";
 import {
   buildStorageKey,
   getScratchDir,
@@ -201,16 +202,22 @@ export function buildTrackDropCandidates(
   const trackDur = analysis?.durationSec ?? 180;
   const drops: TrackDropSection[] = analysis?.drops ?? [];
 
-  if (drops.length > 0) {
+  if (drops.length > 0 && analysis) {
     return drops.map((d, idx) => {
-      const start = Math.max(0, Number(Math.min(trackDur - 8, d.dropImpactSec - 3.5).toFixed(2)));
-      const available = Math.max(6, Math.min(18, trackDur - start));
+      const planned = planMusicalDropWindow({
+        drop: d,
+        trackAnalysis: analysis,
+        windowMin: 0,
+        windowMax: trackDur,
+        maxDurationSec: 36,
+        minDurationSec: 12,
+      });
       return {
         dropKey: d.id || `drop-${idx}-${Math.round(d.dropImpactSec)}`,
         label: d.label || `Drop ${idx + 1}`,
-        masterStartSec: start,
+        masterStartSec: planned.masterStartSec,
         dropImpactSec: d.dropImpactSec,
-        durationSec: Number(available.toFixed(2)),
+        durationSec: planned.durationSec,
       };
     });
   }

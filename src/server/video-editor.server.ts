@@ -9,6 +9,7 @@ import type {
   EditRecipeSegment,
   PostEditRecipe,
   TrackAudioAnalysis,
+  TrackDropSection,
 } from "#/db/schema";
 import {
   buildStorageKey,
@@ -107,8 +108,171 @@ const PRESET_FX_CONFIG: Record<
   },
 };
 
+export interface MusicalDropWindow {
+  masterStartSec: number;
+  masterEndSec: number;
+  durationSec: number;
+  buildupSec: number;
+  includesSecondHalf: boolean;
+}
+
 /**
- * Deterministically plans the optimal buildup -> drop trim window and beat-synced
+ * Snaps a candidate clip end timestamp cleanly onto a musical phrase/bar boundary
+ * (+0.15s tail so the final kick/crash doesn't clip abruptly), staying strictly inside [minEnd, maxEnd].
+ */
+function snapEndToMusicalPhrase(params: {
+  rawEndSec: number;
+  anchorSec: number;
+  barSec: number;
+  barsSec: number[];
+  minEndSec: number;
+  maxEndSec: number;
+  preferFourBarPhrase?: boolean;
+}): number {
+  const { rawEndSec, anchorSec, barSec, barsSec, minEndSec, maxEndSec, preferFourBarPhrase } =
+    params;
+  const clampedRaw = Math.max(minEndSec, Math.min(maxEndSec, rawEndSec));
+  if (barsSec.length === 0) return Number(clampedRaw.toFixed(2));
+
+  const tailSec = 0.15;
+  const searchLo = Math.max(minEndSec, clampedRaw - (preferFourBarPhrase ? barSec * 4.2 : 1.4));
+  const searchHi = Math.min(maxEndSec - tailSec, clampedRaw + 0.9);
+
+  const candidates = barsSec.filter((b) => b >= searchLo && b <= searchHi);
+  if (candidates.length === 0) {
+    return Number(clampedRaw.toFixed(2));
+  }
+
+  if (preferFourBarPhrase && barSec > 0.3) {
+    // Prefer a clean 4-bar phrase boundary relative to the drop impact
+    const phraseBars = candidates.filter((b) => {
+      const barCount = Math.round((b - anchorSec) / barSec);
+      return barCount >= 4 && barCount % 4 === 0;
+    });
+    if (phraseBars.length > 0) {
+      const bestPhrase = phraseBars.reduce((best, b) =>
+        Math.abs(b - clampedRaw) < Math.abs(best - clampedRaw) ? b : best,
+      );
+      return Number(Math.min(maxEndSec, bestPhrase + tailSec).toFixed(2));
+    }
+  }
+
+  const nearestBar = candidates.reduce((best, b) =>
+    Math.abs(b - clampedRaw) < Math.abs(best - clampedRaw) ? b : best,
+  );
+  return Number(Math.min(maxEndSec, nearestBar + tailSec).toFixed(2));
+}
+
+/**
+ * Plans a musically complete, bar-aligned edit window for a Drop inside [windowMin, windowMax]:
+ * - Starts ~2 bars before dropImpactSec (clamped to [2.0s, 4.0s] and snapped to a bar downbeat).
+ * - Covers the FULL structural drop (including Part 2 / kick switches & post-fakeout slams) up to
+ *   `maxDurationSec` (default 42s) instead of arbitrarily chopping drops short at 16–18s.
+ * - Snaps the ending cleanly onto the drop's natural finish or a 4-bar phrase boundary.
+ */
+export function planMusicalDropWindow(params: {
+  drop: TrackDropSection;
+  trackAnalysis: TrackAudioAnalysis;
+  windowMin: number;
+  windowMax: number;
+  maxDurationSec?: number;
+  minDurationSec?: number;
+}): MusicalDropWindow {
+  const {
+    drop,
+    trackAnalysis,
+    windowMin,
+    windowMax,
+    maxDurationSec = 42,
+    minDurationSec = 8,
+  } = params;
+
+  const availableSpan = Math.max(0.5, windowMax - windowMin);
+  const bpm = drop.bpm || trackAnalysis.bpm || 180;
+  const barSec = (60 / Math.max(60, bpm)) * 4;
+  const barsSec = trackAnalysis.barsSec ?? [];
+
+  // 1. Bar-aligned buildup lead-in: target 2 bars before dropImpactSec, clamped to [2.0s, 4.0s]
+  const idealBuildup = Math.max(2.0, Math.min(4.0, barSec * 2));
+  let startSec = Math.max(windowMin, drop.dropImpactSec - idealBuildup);
+  if (barsSec.length > 0) {
+    const startBarCandidates = barsSec.filter(
+      (b) => b >= windowMin && b <= drop.dropImpactSec - 1.2 && Math.abs(b - startSec) <= 0.6,
+    );
+    if (startBarCandidates.length > 0) {
+      startSec = startBarCandidates.reduce((best, b) =>
+        Math.abs(b - startSec) < Math.abs(best - startSec) ? b : best,
+      );
+    }
+  }
+
+  const maxAllowedEnd = Math.min(windowMax, startSec + Math.min(availableSpan, maxDurationSec));
+  const minAllowedEnd = Math.min(maxAllowedEnd, startSec + Math.min(availableSpan, minDurationSec));
+
+  // 2. Natural drop finish (covers Part 1 + any Part 2 / kick switch inside the structural drop)
+  const dropNaturalEnd = Math.max(drop.dropImpactSec + 8, drop.endSec);
+  const innerHighlights = trackAnalysis.drops.filter(
+    (h) =>
+      (h.kind ?? "drop") !== "drop" &&
+      h.dropImpactSec >= drop.dropImpactSec + 3.0 &&
+      h.dropImpactSec <= dropNaturalEnd - 1.5,
+  );
+
+  let endSec: number;
+  if (dropNaturalEnd <= maxAllowedEnd + 0.8) {
+    // Full drop fits cleanly inside our duration & footage bounds -> include ALL of it!
+    endSec = snapEndToMusicalPhrase({
+      rawEndSec: Math.min(maxAllowedEnd, dropNaturalEnd),
+      anchorSec: drop.dropImpactSec,
+      barSec,
+      barsSec,
+      minEndSec: minAllowedEnd,
+      maxEndSec: maxAllowedEnd,
+      preferFourBarPhrase: false,
+    });
+  } else {
+    // Extra-long drop (> 42s or longer than clip): snap cleanly to a 4-bar phrase boundary,
+    // avoiding cutting off right after a late kick switch just started.
+    let targetEnd = maxAllowedEnd;
+    const lateSwitch = innerHighlights.find(
+      (h) => h.dropImpactSec >= targetEnd - 3.2 && h.dropImpactSec < targetEnd,
+    );
+    if (lateSwitch && lateSwitch.dropImpactSec - startSec >= 16) {
+      targetEnd = lateSwitch.dropImpactSec - 0.1;
+    }
+    endSec = snapEndToMusicalPhrase({
+      rawEndSec: targetEnd,
+      anchorSec: drop.dropImpactSec,
+      barSec,
+      barsSec,
+      minEndSec: minAllowedEnd,
+      maxEndSec: maxAllowedEnd,
+      preferFourBarPhrase: true,
+    });
+  }
+
+  // If footage ended early so startSec..endSec got tight, shift startSec earlier inside [windowMin, ...] if possible
+  const finalDur = Math.max(0.5, endSec - startSec);
+  if (finalDur < minDurationSec && availableSpan >= minDurationSec) {
+    startSec = Math.max(windowMin, endSec - minDurationSec);
+  }
+
+  const lastInnerHighlight = innerHighlights[innerHighlights.length - 1];
+  const includesSecondHalf =
+    endSec >= dropNaturalEnd - 1.5 ||
+    (lastInnerHighlight ? endSec >= lastInnerHighlight.dropImpactSec + 5 : false);
+
+  return {
+    masterStartSec: Number(startSec.toFixed(2)),
+    masterEndSec: Number(endSec.toFixed(2)),
+    durationSec: Number(Math.max(0.5, endSec - startSec).toFixed(2)),
+    buildupSec: Number(Math.max(0, drop.dropImpactSec - startSec).toFixed(2)),
+    includesSecondHalf,
+  };
+}
+
+/**
+ * Deterministically plans the optimal buildup -> full drop trim window and beat-synced
  * FX event timeline for a single-take vertical video.
  */
 export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditRecipe {
@@ -131,49 +295,79 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
   );
   const availableOverlap = Math.max(0.5, validMasterMax - validMasterMin);
 
-  // Choose target clip length (ideal 14–22s for high-retention Reels/Shorts/TikTok)
-  const desiredDuration = Math.min(
-    availableOverlap,
-    Math.max(4, Math.min(24, input.overrideDurationSec ?? (availableOverlap > 22 ? 18 : availableOverlap))),
-  );
-
   const structuralDrops = trackAnalysis.drops.filter(
     (d) => (d.kind ?? "drop") === "drop",
   );
   const highlights = trackAnalysis.drops.filter((d) => (d.kind ?? "drop") !== "drop");
 
+  // Prefer a true Drop, then any Highlight inside the available overlap window
+  const overlappingDrop =
+    structuralDrops.find(
+      (d) =>
+        d.dropImpactSec >= validMasterMin + 1.0 &&
+        d.dropImpactSec <= validMasterMax - 3.0,
+    ) ??
+    highlights.find(
+      (d) =>
+        d.dropImpactSec >= validMasterMin + 1.0 &&
+        d.dropImpactSec <= validMasterMax - 3.0,
+    );
+
   let masterStartSec: number;
+  let desiredDuration: number;
+
   if (
     input.overrideMasterStartSec !== undefined &&
     Number.isFinite(input.overrideMasterStartSec)
   ) {
+    const matchedDrop =
+      structuralDrops.find(
+        (d) =>
+          d.dropImpactSec >= input.overrideMasterStartSec! - 1 &&
+          d.dropImpactSec <= input.overrideMasterStartSec! + 6,
+      ) ?? overlappingDrop;
+    const autoDur =
+      matchedDrop && input.overrideDurationSec === undefined
+        ? planMusicalDropWindow({
+            drop: matchedDrop,
+            trackAnalysis,
+            windowMin: Math.max(validMasterMin, input.overrideMasterStartSec),
+            windowMax: validMasterMax,
+            maxDurationSec: 42,
+          }).durationSec
+        : availableOverlap > 28
+          ? 24
+          : availableOverlap;
+    desiredDuration = Math.min(
+      availableOverlap,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? autoDur)),
+    );
     masterStartSec = Math.max(
       validMasterMin,
       Math.min(validMasterMax - desiredDuration, input.overrideMasterStartSec),
     );
+  } else if (overlappingDrop) {
+    const planned = planMusicalDropWindow({
+      drop: overlappingDrop,
+      trackAnalysis,
+      windowMin: validMasterMin,
+      windowMax: validMasterMax,
+      maxDurationSec: 42,
+    });
+    desiredDuration = Math.min(
+      availableOverlap,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? planned.durationSec)),
+    );
+    masterStartSec = Math.max(
+      validMasterMin + Math.min(0.4, Math.max(0, availableOverlap - desiredDuration)),
+      Math.min(validMasterMax - desiredDuration, planned.masterStartSec),
+    );
   } else {
-    // Prefer a true Drop, then any Highlight inside the available overlap window
-    const overlappingDrop =
-      structuralDrops.find(
-        (d) =>
-          d.dropImpactSec >= validMasterMin + 1.0 &&
-          d.dropImpactSec <= validMasterMax - 3.0,
-      ) ??
-      highlights.find(
-        (d) =>
-          d.dropImpactSec >= validMasterMin + 1.0 &&
-          d.dropImpactSec <= validMasterMax - 3.0,
-      );
-
-    if (overlappingDrop) {
-      // Start ~3.5s before the drop impact (trimmed cleanly away from camera walk-up)
-      const idealStart = overlappingDrop.dropImpactSec - 3.5;
-      masterStartSec = Math.max(
-        validMasterMin + Math.min(0.6, Math.max(0, availableOverlap - desiredDuration)),
-        Math.min(validMasterMax - desiredDuration, idealStart),
-      );
-    } else if (availableOverlap > desiredDuration + 1.5) {
-      // Trim ~1s walk-to-camera buffer at the start and center around highest energy
+    desiredDuration = Math.min(
+      availableOverlap,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? (availableOverlap > 26 ? 20 : availableOverlap))),
+    );
+    if (availableOverlap > desiredDuration + 1.5) {
       const leadTrim = Math.min(1.5, (availableOverlap - desiredDuration) * 0.4);
       masterStartSec = validMasterMin + leadTrim;
     } else {
@@ -237,8 +431,9 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
     chosenTriggers.push(...barsInWindow);
   }
 
-  // Filter out triggers too close to an already-added drop impact and cap total count
-  const maxBeatFx = fxCfg.maxBeatFx;
+  // Scale beat-FX cap with clip length so Part 2 of a 30–42s full drop stays just as kinetic as Part 1
+  const durScale = Math.max(1, finalDuration / 18);
+  const maxBeatFx = Math.min(60, Math.round(fxCfg.maxBeatFx * durScale));
   let added = 0;
   let dropBarCounter = 0;
   for (const masterT of chosenTriggers) {
@@ -427,9 +622,17 @@ export function buildSingleTakeFiltergraph(
   const resScale = width / 1080;
 
   // Build summed damped exponential expressions for zoom, shake, roll, and flash
-  const zoomEvents = recipe.fxEvents.filter((e) => e.type === "punch_zoom").slice(0, 30);
-  const shakeEvents = recipe.fxEvents.filter((e) => e.type === "micro_shake").slice(0, 22);
-  const flashEvents = recipe.fxEvents.filter((e) => e.type === "drop_flash").slice(0, 12);
+  // Scale caps with clip length so full 30–42s two-part drops keep full FX energy through Part 2
+  const fxDurScale = Math.max(1, durationSec / 18);
+  const zoomEvents = recipe.fxEvents
+    .filter((e) => e.type === "punch_zoom")
+    .slice(0, Math.min(58, Math.round(30 * fxDurScale)));
+  const shakeEvents = recipe.fxEvents
+    .filter((e) => e.type === "micro_shake")
+    .slice(0, Math.min(42, Math.round(22 * fxDurScale)));
+  const flashEvents = recipe.fxEvents
+    .filter((e) => e.type === "drop_flash")
+    .slice(0, Math.min(20, Math.round(12 * fxDurScale)));
 
   // 1. Pre-drop buildup slow push-in leading right up to the primary drop impact
   const primaryDropFlash = flashEvents.find((e) => e.intensity >= 0.95 && e.timeSec >= 1.2);
@@ -452,7 +655,8 @@ export function buildSingleTakeFiltergraph(
     let cursor = cutAnchor;
     let tight = true;
     let count = 0;
-    while (cursor < durationSec - 0.8 && count < 6) {
+    const maxVirtualCuts = Math.min(12, Math.max(6, Math.round(6 * fxDurScale)));
+    while (cursor < durationSec - 0.8 && count < maxVirtualCuts) {
       const segEnd = Math.min(durationSec, cursor + phraseLen);
       if (tight && segEnd - cursor >= 0.8) {
         virtualCutZoomTerms.push(
@@ -539,9 +743,10 @@ export function buildSingleTakeFiltergraph(
         }
       }
     }
+    const maxRollHits = Math.min(24, Math.round((recipe.preset === "hard" ? 12 : 6) * fxDurScale));
     rollCandidates
       .sort((a, b) => a.timeSec - b.timeSec)
-      .slice(0, recipe.preset === "hard" ? 12 : 6)
+      .slice(0, maxRollHits)
       .forEach((e, idx) => {
         const t0 = e.timeSec.toFixed(3);
         const t1 = (e.timeSec + 0.28).toFixed(3);
@@ -563,7 +768,7 @@ export function buildSingleTakeFiltergraph(
 
   const contrastPulseTerms: string[] = [];
   if (cfg.contrastPulse > 0 && flashEvents.length > 0) {
-    for (const e of flashEvents.slice(0, 10)) {
+    for (const e of flashEvents.slice(0, Math.min(18, Math.round(10 * fxDurScale)))) {
       const t0 = e.timeSec.toFixed(3);
       const t1 = (e.timeSec + 0.26).toFixed(3);
       const amp = (cfg.contrastPulse * e.intensity).toFixed(4);
@@ -745,8 +950,9 @@ export function planContentPackWindows(input: {
   const clampWindow = (
     rawStart: number,
     rawDur: number,
+    maxDur = 42,
   ): { start: number; dur: number } => {
-    const dur = Math.min(availableSpan, Math.max(8, Math.min(20, rawDur)));
+    const dur = Math.min(availableSpan, Math.max(8, Math.min(maxDur, rawDur)));
     const start = Math.max(windowMin, Math.min(windowMax - dur, rawStart));
     return { start: Number(start.toFixed(2)), dur: Number(dur.toFixed(2)) };
   };
@@ -764,48 +970,88 @@ export function planContentPackWindows(input: {
       d.dropImpactSec <= windowMax - 3,
   );
 
-  // Generate up to 3 distinct musical phases per structural Drop
+  // Generate up to 3 distinct musical phases per structural Drop:
+  // 1) Full Drop Arc (buildup -> Part 1 -> Part 2 / kick switch -> clean bar finish, up to 42s)
+  // 2) Part 2 / Kick Switch Spotlight (tighter reel focused directly on the 2nd half to drop finish)
+  // 3) Late-Drop Climax / Tight Punch Cut (snappy 13–18s climax closer)
   structuralDrops.forEach((drop, dropIdx) => {
     const dropLabel = drop.label.replace(/\s*\/\s*Kick Switch/i, "") || `Drop ${dropIdx + 1}`;
     const dropLength = Math.max(8, drop.endSec - drop.dropImpactSec);
+    const bpm = drop.bpm || trackAnalysis.bpm || 180;
+    const barSec = (60 / Math.max(60, bpm)) * 4;
 
-    // Phase 1: Buildup -> Drop Impact (classic 16s arc)
-    const impactWin = clampWindow(drop.dropImpactSec - 3.5, 16);
+    // Phase 1: Complete Musical Drop Arc (never chops a 2-part drop short at 16s!)
+    const fullArc = planMusicalDropWindow({
+      drop,
+      trackAnalysis,
+      windowMin,
+      windowMax,
+      maxDurationSec: 42,
+    });
     candidates.push({
-      label: `${dropLabel} — Buildup & Impact`,
-      masterStartSec: impactWin.start,
-      durationSec: impactWin.dur,
+      label: fullArc.includesSecondHalf
+        ? `${dropLabel} — Full Drop`
+        : `${dropLabel} — Buildup & Impact`,
+      masterStartSec: fullArc.masterStartSec,
+      durationSec: fullArc.durationSec,
       score: 100 + drop.peakEnergy * 20 - dropIdx * 2,
     });
 
-    // Phase 2: Mid-Drop / Kick Switch (shifted forward onto the evolving zaag section)
-    if (dropLength >= 10 || availableSpan >= 24) {
-      const innerHighlight = highlights.find(
-        (h) =>
-          h.dropImpactSec > drop.dropImpactSec + 3 &&
-          h.dropImpactSec < drop.endSec - 2,
+    // Phase 2: Part 2 / Kick Switch Spotlight (runs from ~2 bars before switch cleanly to drop finish)
+    if (dropLength >= 12 || availableSpan >= 24) {
+      const innerHighlights = highlights.filter(
+        (h) => h.dropImpactSec > drop.dropImpactSec + 3 && h.dropImpactSec < drop.endSec - 5,
       );
-      const midAnchor = innerHighlight
-        ? innerHighlight.dropImpactSec - 2.5
-        : drop.dropImpactSec + Math.min(7, dropLength * 0.35);
-      const midWin = clampWindow(midAnchor, 14);
+      const innerHighlight =
+        innerHighlights.find(
+          (h) => h.dropImpactSec >= drop.dropImpactSec + dropLength * 0.32,
+        ) ?? innerHighlights[0];
+      const leadIn = Math.max(1.8, Math.min(3.0, barSec * 2));
+      const rawMidAnchor = innerHighlight
+        ? innerHighlight.dropImpactSec - leadIn
+        : drop.dropImpactSec + Math.min(10, dropLength * 0.42);
+      const targetMidEnd = snapEndToMusicalPhrase({
+        rawEndSec: Math.min(windowMax, drop.endSec),
+        anchorSec: innerHighlight?.dropImpactSec ?? drop.dropImpactSec,
+        barSec,
+        barsSec: trackAnalysis.barsSec ?? [],
+        minEndSec: Math.min(windowMax, drop.dropImpactSec + 8),
+        maxEndSec: Math.min(windowMax, drop.endSec + 0.6),
+        preferFourBarPhrase: true,
+      });
+      // Keep Phase 2 ending cleanly at drop finish instead of spilling into the post-drop breakdown
+      const midAnchor = Math.max(
+        drop.dropImpactSec - 1,
+        Math.min(rawMidAnchor, targetMidEnd - 12),
+      );
+      const midDur = Math.max(10, Math.min(26, targetMidEnd - midAnchor));
+      const midWin = clampWindow(midAnchor, midDur, 26);
       candidates.push({
         label: innerHighlight
-          ? `${dropLabel} — Kick Switch`
-          : `${dropLabel} — Mid-Drop Pressure`,
+          ? `${dropLabel} — Part 2 / Kick Switch`
+          : `${dropLabel} — Second Half Pressure`,
         masterStartSec: midWin.start,
         durationSec: midWin.dur,
         score: 90 + drop.peakEnergy * 15 - dropIdx * 2,
       });
     }
 
-    // Phase 3: Late-Drop Climax / Tight Punch Cut
-    if (dropLength >= 15 || availableSpan >= 32) {
+    // Phase 3: Late-Drop Climax / Tight Punch Cut (only when drop is long enough to avoid spilling past end)
+    if (dropLength >= 20) {
+      const climaxDur = Math.min(18, Math.max(13, Math.round(dropLength * 0.42)));
+      const lateEnd = snapEndToMusicalPhrase({
+        rawEndSec: Math.min(windowMax, drop.endSec),
+        anchorSec: drop.dropImpactSec,
+        barSec,
+        barsSec: trackAnalysis.barsSec ?? [],
+        minEndSec: Math.min(windowMax, drop.dropImpactSec + 10),
+        maxEndSec: Math.min(windowMax, drop.endSec + 0.6),
+      });
       const lateAnchor = Math.max(
-        drop.dropImpactSec + Math.min(13, dropLength * 0.62),
-        drop.endSec - 13,
+        drop.dropImpactSec + Math.min(14, dropLength * 0.5),
+        lateEnd - climaxDur,
       );
-      const lateWin = clampWindow(lateAnchor, 13);
+      const lateWin = clampWindow(lateAnchor, Math.max(11, lateEnd - lateAnchor), 20);
       candidates.push({
         label: `${dropLabel} — Drop Climax`,
         masterStartSec: lateWin.start,
@@ -815,10 +1061,18 @@ export function planContentPackWindows(input: {
     }
   });
 
-  // Add standalone Highlights (kickrolls / switches outside existing starts)
+  // Add standalone Highlights (kickrolls / switches outside existing starts & not right at drop tail)
   highlights.forEach((hl, hlIdx) => {
-    const win = clampWindow(hl.dropImpactSec - 2.5, 14);
-    const tooClose = candidates.some((c) => Math.abs(c.masterStartSec - win.start) < 3.5);
+    const parentDrop = structuralDrops.find(
+      (d) => hl.dropImpactSec >= d.dropImpactSec && hl.dropImpactSec <= d.endSec + 1,
+    );
+    if (parentDrop && parentDrop.endSec - hl.dropImpactSec < 7) {
+      return;
+    }
+    const desiredEnd = parentDrop ? Math.min(windowMax, parentDrop.endSec) : hl.dropImpactSec + 16;
+    const rawStart = hl.dropImpactSec - 2.5;
+    const win = clampWindow(rawStart, Math.max(12, desiredEnd - rawStart), 24);
+    const tooClose = candidates.some((c) => Math.abs(c.masterStartSec - win.start) < 2.5);
     if (!tooClose) {
       candidates.push({
         label: `Highlight ${hlIdx + 1} — Kick Switch`,
@@ -971,36 +1225,71 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
   const windowMax = !hasExplicitWindow && hasMultiOverlap ? overlapMax : unionMax;
   const availableSpan = Math.max(1, windowMax - windowMin);
 
-  const desiredDuration = Math.min(
-    availableSpan,
-    Math.max(4, Math.min(24, input.overrideDurationSec ?? (availableSpan > 20 ? 18 : availableSpan))),
-  );
-
   const structuralDrops = trackAnalysis.drops.filter((d) => (d.kind ?? "drop") === "drop");
 
+  const overlappingDrop =
+    structuralDrops.find(
+      (d) => d.dropImpactSec >= windowMin + 1.0 && d.dropImpactSec <= windowMax - 3.0,
+    ) ??
+    trackAnalysis.drops.find(
+      (d) => d.dropImpactSec >= windowMin + 1.0 && d.dropImpactSec <= windowMax - 3.0,
+    );
+
   let masterStartSec: number;
+  let desiredDuration: number;
+
   if (
     input.overrideMasterStartSec !== undefined &&
     Number.isFinite(input.overrideMasterStartSec)
   ) {
+    const matchedDrop =
+      structuralDrops.find(
+        (d) =>
+          d.dropImpactSec >= input.overrideMasterStartSec! - 1 &&
+          d.dropImpactSec <= input.overrideMasterStartSec! + 6,
+      ) ?? overlappingDrop;
+    const autoDur =
+      matchedDrop && input.overrideDurationSec === undefined
+        ? planMusicalDropWindow({
+            drop: matchedDrop,
+            trackAnalysis,
+            windowMin: Math.max(windowMin, input.overrideMasterStartSec),
+            windowMax,
+            maxDurationSec: 42,
+          }).durationSec
+        : availableSpan > 28
+          ? 24
+          : availableSpan;
+    desiredDuration = Math.min(
+      availableSpan,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? autoDur)),
+    );
     masterStartSec = Math.max(
       windowMin,
       Math.min(windowMax - desiredDuration, input.overrideMasterStartSec),
     );
+  } else if (overlappingDrop) {
+    const planned = planMusicalDropWindow({
+      drop: overlappingDrop,
+      trackAnalysis,
+      windowMin,
+      windowMax,
+      maxDurationSec: 42,
+    });
+    desiredDuration = Math.min(
+      availableSpan,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? planned.durationSec)),
+    );
+    masterStartSec = Math.max(
+      windowMin,
+      Math.min(windowMax - desiredDuration, planned.masterStartSec),
+    );
   } else {
-    const overlappingDrop =
-      structuralDrops.find(
-        (d) => d.dropImpactSec >= windowMin + 1.0 && d.dropImpactSec <= windowMax - 3.0,
-      ) ??
-      trackAnalysis.drops.find(
-        (d) => d.dropImpactSec >= windowMin + 1.0 && d.dropImpactSec <= windowMax - 3.0,
-      );
-    if (overlappingDrop) {
-      const idealStart = overlappingDrop.dropImpactSec - 3.5;
-      masterStartSec = Math.max(windowMin, Math.min(windowMax - desiredDuration, idealStart));
-    } else {
-      masterStartSec = windowMin;
-    }
+    desiredDuration = Math.min(
+      availableSpan,
+      Math.max(4, Math.min(45, input.overrideDurationSec ?? (availableSpan > 26 ? 20 : availableSpan))),
+    );
+    masterStartSec = windowMin;
   }
 
   const masterEndSec = Number(Math.min(windowMax, masterStartSec + desiredDuration).toFixed(3));
@@ -1043,7 +1332,8 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
   }
 
   const sortedCandidates = Array.from(new Set(candidates)).sort((a, b) => a - b);
-  const maxCuts = 14; // keep FFmpeg graph clean, fast & rhythmic (max 14 segments)
+  // Scale segment budget with duration so 30–42s full-drop mashups keep cutting cleanly through Part 2
+  const maxCuts = Math.min(34, Math.max(14, Math.round(finalDuration * 1.05)));
 
   for (const cand of sortedCandidates) {
     if (rawBoundaries.length >= maxCuts) break;

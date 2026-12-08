@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { EditPreset, PlatformCopyVariants, TrackAudioAnalysis } from "#/db/schema";
 import { ensureLocalMediaFile, getScratchDir } from "./media-storage.server";
+import { planMusicalDropWindow } from "./video-editor.server";
 import {
   buildTrackDownloadLink,
   buildTrackSmartLink,
@@ -41,7 +42,7 @@ export const geminiDirectionOutputSchema = z.object({
   activeDancingStartSec: z.number().min(0),
   activeDancingEndSec: z.number().min(0),
   recommendedMasterStartSec: z.number().min(0),
-  recommendedDurationSec: z.number().min(4).max(30),
+  recommendedDurationSec: z.number().min(4).max(45),
   recommendedPreset: z.enum(["subtle", "punchy", "hard"]),
   preferredTakeOrder: z.array(z.number().int().min(0)).optional(),
   sceneSummary: z.string().min(1).max(180),
@@ -280,22 +281,36 @@ export function buildDeterministicDirectionFallback(params: {
   const validMin = Math.max(0, detectedOffsetSec);
   const validMax = Math.min(trackAnalysis.durationSec, detectedOffsetSec + clipDurationSec);
   const overlap = Math.max(1, validMax - validMin);
-  const durationSec = Math.min(overlap, Math.max(4, Math.min(20, overlap > 20 ? 17 : overlap)));
 
-  const overlappingDrops = trackAnalysis.drops.filter(
-    (d) => d.dropImpactSec >= validMin + 1 && d.dropImpactSec <= validMax - 2.5,
+  const structuralDrops = trackAnalysis.drops.filter(
+    (d) =>
+      (d.kind ?? "drop") === "drop" &&
+      d.dropImpactSec >= validMin + 1 &&
+      d.dropImpactSec <= validMax - 2.5,
   );
+  const overlappingDrops =
+    structuralDrops.length > 0
+      ? structuralDrops
+      : trackAnalysis.drops.filter(
+          (d) => d.dropImpactSec >= validMin + 1 && d.dropImpactSec <= validMax - 2.5,
+        );
   const chosenDrop =
     overlappingDrops.length > 0
       ? overlappingDrops[variationIndex % overlappingDrops.length]
       : undefined;
 
   let masterStartSec = validMin;
+  let durationSec = Math.min(overlap, Math.max(4, Math.min(24, overlap > 24 ? 20 : overlap)));
   if (chosenDrop) {
-    masterStartSec = Math.max(
-      validMin,
-      Math.min(validMax - durationSec, chosenDrop.dropImpactSec - 3.5),
-    );
+    const planned = planMusicalDropWindow({
+      drop: chosenDrop,
+      trackAnalysis,
+      windowMin: validMin,
+      windowMax: validMax,
+      maxDurationSec: 42,
+    });
+    masterStartSec = planned.masterStartSec;
+    durationSec = planned.durationSec;
   } else if (overlap > durationSec + 1.2) {
     masterStartSec = validMin + Math.min(1.5, (overlap - durationSec) * 0.4);
   }
@@ -498,7 +513,7 @@ export function clampDirectionToActiveDancingWindow(params: {
   const boundMax = hasUsableActiveWindow ? activeMasterMax : validMasterMax;
 
   const maxAllowedDur = Math.max(0.5, boundMax - boundMin);
-  const targetDur = Math.min(maxAllowedDur, Math.max(4, Math.min(26, params.recommendedDurationSec)));
+  const targetDur = Math.min(maxAllowedDur, Math.max(4, Math.min(45, params.recommendedDurationSec)));
   const clampedDur = maxAllowedDur < 4 ? maxAllowedDur : targetDur;
   const clampedMasterStart = Math.max(
     boundMin,
@@ -582,12 +597,36 @@ export async function directClipWithGemini(params: {
       params.detectedOffsetSec + params.clipDurationSec,
     );
 
-    const dropsInRange = params.trackAnalysis.drops.map((d) => ({
-      label: d.label,
-      buildupStartMasterSec: d.startSec,
-      dropImpactMasterSec: d.dropImpactSec,
-      endMasterSec: d.endSec,
-    }));
+    const dropsInRange = params.trackAnalysis.drops.map((d) => {
+      const kind = d.kind ?? "drop";
+      const isStructural = kind === "drop";
+      const planned =
+        isStructural &&
+        d.dropImpactSec >= validMasterMin + 1 &&
+        d.dropImpactSec <= validMasterMax - 3
+          ? planMusicalDropWindow({
+              drop: d,
+              trackAnalysis: params.trackAnalysis,
+              windowMin: validMasterMin,
+              windowMax: validMasterMax,
+              maxDurationSec: 42,
+            })
+          : null;
+      return {
+        kind,
+        label: d.label,
+        buildupStartMasterSec: d.startSec,
+        dropImpactMasterSec: d.dropImpactSec,
+        endMasterSec: d.endSec,
+        dropLengthSec: Number(Math.max(0, d.endSec - d.dropImpactSec).toFixed(1)),
+        ...(planned
+          ? {
+              suggestedFullArcStartSec: planned.masterStartSec,
+              suggestedFullArcDurationSec: planned.durationSec,
+            }
+          : {}),
+      };
+    });
 
     const copyCtx = resolveDirectorCopyContext(params.trackContext);
 
@@ -619,7 +658,7 @@ export async function directClipWithGemini(params: {
       ``,
       `EDITING & TONE RULES:`,
       `1. Trim out any dead air at the start/end where the artist is setting up the phone, walking back, or walking toward the camera to stop recording.`,
-      `2. Choose recommendedMasterStartSec inside [${validMasterMin.toFixed(2)}, ${Math.max(validMasterMin, validMasterMax - 4).toFixed(2)}] and recommendedDurationSec between 10 and 22s (clamped to available overlap) so the edit opens on buildup/energy and hits the main drop cleanly.`,
+      `2. Choose recommendedMasterStartSec inside [${validMasterMin.toFixed(2)}, ${Math.max(validMasterMin, validMasterMax - 4).toFixed(2)}] and recommendedDurationSec between 12 and 42s (clamped to available active dancing overlap). Follow the FULL musical arc of the chosen drop (use suggestedFullArcStartSec / suggestedFullArcDurationSec when available): start ~2 bars before the drop impact and let the edit run through any 2nd half / kick switch to the drop's natural end instead of cutting a long drop short at 16s.`,
       `3. Pick recommendedPreset ("subtle" | "punchy" | "hard") matching the clip's energy and lighting.`,
       `4. Write English-only copy in a professional, human, direct, NON-CORNY artist voice.`,
       `   Pure music showcase ONLY (focus on the track, BPM, kick/sound energy, and the primary CTA link). NEVER mention any production course, free course, lessons, or tutorials.`,

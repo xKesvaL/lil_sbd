@@ -119,7 +119,7 @@ export function WaveformTrimScrubber({
 
   const totalDur = Math.max(10, analysis.durationSec || 180);
   const clampedStart = Math.max(0, Math.min(totalDur - 4, Number.isFinite(startSec) ? startSec : 0));
-  const clampedDur = Math.max(4, Math.min(35, Number.isFinite(durationSec) ? durationSec : 16));
+  const clampedDur = Math.max(4, Math.min(45, Number.isFinite(durationSec) ? durationSec : 16));
   const clampedEnd = Math.min(totalDur, clampedStart + clampedDur);
 
   // Downsample energyEnvelope into 72 crisp bars
@@ -199,7 +199,7 @@ export function WaveformTrimScrubber({
     } else if (dragMode === "resize_right") {
       const nextDur = Math.max(
         4,
-        Math.min(35, totalDur - dragOriginRef.current.startSec, dragOriginRef.current.durationSec + deltaSec),
+        Math.min(45, totalDur - dragOriginRef.current.startSec, dragOriginRef.current.durationSec + deltaSec),
       );
       onChangeDurationSec(Math.round(nextDur));
     } else if (dragMode === "resize_left") {
@@ -209,7 +209,7 @@ export function WaveformTrimScrubber({
         Math.min(origEnd - 4, Math.max(origEnd - 35, dragOriginRef.current.startSec + deltaSec)),
       );
       onChangeStartSec(Number(nextStart.toFixed(1)));
-      onChangeDurationSec(Math.max(4, Math.min(35, Math.round(origEnd - nextStart))));
+      onChangeDurationSec(Math.max(4, Math.min(45, Math.round(origEnd - nextStart))));
     }
   };
 

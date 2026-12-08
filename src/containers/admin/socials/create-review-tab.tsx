@@ -543,7 +543,7 @@ function ReviewInboxCard({
             ? { overrideMasterStartSec: parsedStart }
             : {}),
           ...(parsedDuration !== undefined && Number.isFinite(parsedDuration)
-            ? { overrideDurationSec: Math.max(4, Math.min(35, parsedDuration)) }
+            ? { overrideDurationSec: Math.max(4, Math.min(45, parsedDuration)) }
             : {}),
           burnHookOverlay,
           hookOverlayText,
@@ -1941,13 +1941,13 @@ function ReviewInboxCard({
                         htmlFor={`${idPrefix}-duration`}
                         className="block text-xs font-semibold text-muted-foreground"
                       >
-                        Length (4–35 sec)
+                        Length (4–45 sec)
                       </label>
                       <input
                         id={`${idPrefix}-duration`}
                         type="number"
                         min={4}
-                        max={35}
+                        max={45}
                         value={tweakDurationSec}
                         onChange={(e) => setTweakDurationSec(e.target.value)}
                         className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
