@@ -231,7 +231,7 @@ describe("Phase 4 — Per-Platform Copy, Auto First Comment, Runway/Digest Alert
     };
 
     expect(parsed.start_url).toBe("/admin/socials");
-    expect(parsed.scope).toBe("/admin/socials");
+    expect(parsed.scope).toBe("/admin");
     expect(parsed.display).toBe("standalone");
     expect(parsed.shortcuts.some((s) => s.url === "/admin/socials?quick=record")).toBe(true);
     expect(parsed.shortcuts.some((s) => s.url === "/admin/socials?quick=upload")).toBe(true);

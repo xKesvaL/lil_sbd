@@ -19,16 +19,18 @@ import {
   IconTrash,
   IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "#/components/ui/badge";
 import { Button } from "#/components/ui/button";
 import { Switch } from "#/components/ui/switch";
 import type { ArtistCatalogItemRecord, EditPreset } from "#/db/schema";
 import { cn } from "#/lib/utils";
+import { SafeZoneOverlay, type SafeZoneMode } from "./review-visual-tools";
 import { ConfirmActionDialog } from "./studio-ui";
 
 export interface RecordedTakePayload {
+  id?: string;
   blob: Blob;
   fileName: string;
   durationSec: number;
@@ -58,6 +60,7 @@ interface InAppCameraStudioProps {
   preset: EditPreset;
   multiFileBehavior: StudioOutputBehavior;
   packCount?: PackCountOption;
+  uploadStatusText?: string | null;
   onSubmitTakes: (
     takes: RecordedTakePayload[],
     options: {
@@ -116,11 +119,14 @@ function pickSupportedMimeType(): { mimeType: string; extension: "mp4" | "webm" 
   return { mimeType: "", extension: "webm" };
 }
 
+const SAFE_ZONE_CYCLE: SafeZoneMode[] = ["instagram_reels", "tiktok", "youtube_shorts", "off"];
+
 export function InAppCameraStudio({
   track,
   preset,
   multiFileBehavior: initialBehavior,
   packCount: initialPackCount = "auto",
+  uploadStatusText,
   onSubmitTakes,
   onClose,
 }: InAppCameraStudioProps) {
@@ -138,7 +144,7 @@ export function InAppCameraStudio({
   // Camera & Recording settings
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [mirrorPreview, setMirrorPreview] = useState(true);
-  const [showSafeZone, setShowSafeZone] = useState(true);
+  const [safeZoneMode, setSafeZoneMode] = useState<SafeZoneMode>("instagram_reels");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
 
@@ -149,6 +155,8 @@ export function InAppCameraStudio({
   const [countdownSetting, setCountdownSetting] = useState<0 | 3 | 5 | 10>(3);
   const [leadInEnabled, setLeadInEnabled] = useState(true);
   const [isAuditioning, setIsAuditioning] = useState(false);
+  const [audioStatus, setAudioStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [audioErrorText, setAudioErrorText] = useState<string | null>(null);
 
   // Live capture state
   const [phase, setPhase] = useState<"camera" | "countdown" | "recording" | "preview">("camera");
@@ -160,15 +168,21 @@ export function InAppCameraStudio({
   // Takes & Preview state
   const [savedTakes, setSavedTakes] = useState<InternalTake[]>([]);
   const [activeTake, setActiveTake] = useState<InternalTake | null>(null);
+  const [editingSavedTakeId, setEditingSavedTakeId] = useState<string | null>(null);
   const [isPreviewPlaying, setIsPreviewPlaying] = useState(false);
+  const [previewTimeSec, setPreviewTimeSec] = useState(0);
   const [latencyOffsetMs, setLatencyOffsetMs] = useState<number>(0);
   const [submitBehavior, setSubmitBehavior] = useState<StudioOutputBehavior>(initialBehavior);
   const [packCount, setPackCount] = useState<PackCountOption>(initialPackCount);
   const [trimMode, setTrimMode] = useState<"exact" | "ai">("exact");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
+  const [confirmRetakeOpen, setConfirmRetakeOpen] = useState(false);
 
   // Refs
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const waveformTrackRef = useRef<HTMLDivElement | null>(null);
+  const isScrubbingWaveformRef = useRef(false);
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -248,29 +262,71 @@ export function InAppCameraStudio({
     };
   }, []);
 
-  // Setup master audio element
+  // Downsample full energyEnvelope evenly into 72 bars (never truncating at index 96)
+  const downsampledWaveformBars = useMemo(() => {
+    const env = analysis?.energyEnvelope;
+    if (!env || env.length === 0) return [];
+    const targetCount = 72;
+    const result: number[] = [];
+    for (let i = 0; i < targetCount; i++) {
+      const startIdx = Math.floor((i / targetCount) * env.length);
+      const endIdx = Math.max(startIdx + 1, Math.floor(((i + 1) / targetCount) * env.length));
+      let sum = 0;
+      let count = 0;
+      for (let j = startIdx; j < endIdx && j < env.length; j++) {
+        sum += env[j] ?? 0;
+        count++;
+      }
+      result.push(count > 0 ? sum / count : 0.2);
+    }
+    const maxVal = Math.max(0.05, ...result);
+    return result.map((v) => Math.max(0.14, Math.min(1, v / maxVal)));
+  }, [analysis?.energyEnvelope]);
+
+  // Setup master audio element with load & error tracking
+  const [audioReloadNonce, setAudioReloadNonce] = useState(0);
   useEffect(() => {
-    if (!audioUrl) return;
+    if (!audioUrl) {
+      setAudioStatus("error");
+      setAudioErrorText("Selected track has no master audio file.");
+      return;
+    }
+    setAudioStatus("loading");
+    setAudioErrorText(null);
     const audio = new Audio(audioUrl);
     audio.preload = "auto";
     const onLoaded = () => {
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         setTrackDurationSec(audio.duration);
       }
+      setAudioStatus("ready");
+      setAudioErrorText(null);
+    };
+    const onCanPlay = () => {
+      setAudioStatus("ready");
+      setAudioErrorText(null);
+    };
+    const onError = () => {
+      setAudioStatus("error");
+      setAudioErrorText("Could not load master track audio. Check your connection and retry.");
     };
     const onEnded = () => {
       setIsAuditioning(false);
     };
     audio.addEventListener("loadedmetadata", onLoaded);
+    audio.addEventListener("canplay", onCanPlay);
+    audio.addEventListener("error", onError);
     audio.addEventListener("ended", onEnded);
     audioRef.current = audio;
     return () => {
       audio.pause();
       audio.removeEventListener("loadedmetadata", onLoaded);
+      audio.removeEventListener("canplay", onCanPlay);
+      audio.removeEventListener("error", onError);
       audio.removeEventListener("ended", onEnded);
       audio.src = "";
     };
-  }, [audioUrl]);
+  }, [audioUrl, audioReloadNonce]);
 
   // Acquire video-only camera stream (audio: false keeps mobile speaker volume at 100%)
   const startCameraStream = useCallback(async (targetFacing: "user" | "environment") => {
@@ -520,7 +576,15 @@ export function InAppCameraStudio({
     // Unlock silently while waiting for lead-in, or start lead-in immediately if countdown == 2
     audio.muted = true;
     audio.currentTime = Math.max(0, startSec - leadInSec);
-    void audio.play().catch(() => {});
+    void audio.play().catch(() => {
+      if (countdownTimerRef.current) {
+        clearInterval(countdownTimerRef.current);
+        countdownTimerRef.current = null;
+      }
+      setPhase("camera");
+      setAudioErrorText("Browser blocked audio playback. Tap Record again to allow synced audio.");
+      toast.error("Audio playback was blocked — tap Record again.");
+    });
 
     setPhase("countdown");
     setCountdownRemaining(countdownSetting);
@@ -536,7 +600,11 @@ export function InAppCameraStudio({
           audioRef.current.currentTime = Math.max(0, startSec - leadInSec);
           audioRef.current.muted = false;
           if (audioRef.current.paused) {
-            void audioRef.current.play().catch(() => {});
+            void audioRef.current.play().catch(() => {
+              stopRecording();
+              setAudioErrorText("Audio playback failed during lead-in. Tap Record to retry.");
+              toast.error("Audio failed during lead-in");
+            });
           }
           setInLeadIn(true);
         }
@@ -553,7 +621,15 @@ export function InAppCameraStudio({
             audioRef.current.muted = false;
           }
           if (audioRef.current.paused) {
-            void audioRef.current.play().catch(() => {});
+            void audioRef.current
+              .play()
+              .then(() => beginMediaRecording())
+              .catch(() => {
+                setPhase("camera");
+                setAudioErrorText("Audio playback failed to start. Tap Record to retry.");
+                toast.error("Could not start master audio playback");
+              });
+            return;
           }
         }
         beginMediaRecording();
@@ -613,18 +689,30 @@ export function InAppCameraStudio({
     }
   };
 
-  const handleRetake = () => {
+  const handleConfirmRetake = () => {
     pausePreview();
     if (activeTake) {
+      if (editingSavedTakeId) {
+        // Re-recording a saved take removes it from savedTakes
+        setSavedTakes((prev) => prev.filter((t) => t.id !== editingSavedTakeId));
+        setEditingSavedTakeId(null);
+      }
       URL.revokeObjectURL(activeTake.objectUrl);
       setActiveTake(null);
     }
+    setConfirmRetakeOpen(false);
     setPhase("camera");
   };
 
   const handleSaveAndAddAngle = () => {
     if (!activeTake) return;
     pausePreview();
+    if (editingSavedTakeId) {
+      setEditingSavedTakeId(null);
+      setActiveTake(null);
+      setPhase("camera");
+      return;
+    }
     if (savedTakes.length >= 5) {
       toast.info("Maximum 6 takes per session reached.");
     }
@@ -632,6 +720,15 @@ export function InAppCameraStudio({
     setActiveTake(null);
     setPhase("camera");
     toast.success(`Saved Take ${savedTakes.length + 1}. Ready for your next angle!`);
+  };
+
+  const handlePreviewSavedTake = (take: InternalTake) => {
+    stopAudition();
+    setEditingSavedTakeId(take.id);
+    setActiveTake(take);
+    setPreviewTimeSec(0);
+    setTrimMode(take.fixedDurationSec !== null && take.durationSec <= 24 ? "exact" : "ai");
+    setPhase("preview");
   };
 
   const handleRemoveSavedTake = (id: string) => {
@@ -645,12 +742,17 @@ export function InAppCameraStudio({
   const handleFinalizeAndSend = async (includeActiveTake: boolean) => {
     pausePreview();
     const list =
-      includeActiveTake && activeTake ? [...savedTakes, activeTake] : [...savedTakes];
+      includeActiveTake && activeTake
+        ? editingSavedTakeId
+          ? [...savedTakes]
+          : [...savedTakes, activeTake]
+        : [...savedTakes];
     if (list.length === 0) return;
 
     setIsSubmitting(true);
     try {
       const payloads: RecordedTakePayload[] = list.map((t) => ({
+        id: t.id,
         blob: t.blob,
         fileName: t.fileName,
         durationSec: t.durationSec,
@@ -676,7 +778,8 @@ export function InAppCameraStudio({
     }
   };
 
-  const requestClose = () => {
+  const requestClose = useCallback(() => {
+    if (isSubmitting) return;
     if (phase === "recording" || phase === "countdown") {
       stopRecording();
       return;
@@ -688,9 +791,34 @@ export function InAppCameraStudio({
     stopAudition();
     pausePreview();
     onClose();
+  }, [activeTake, isSubmitting, onClose, pausePreview, phase, savedTakes.length, stopAudition, stopRecording]);
+
+  // Focus dialog on mount + handle Escape key cleanly
+  useEffect(() => {
+    dialogRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (confirmCloseOpen || confirmRetakeOpen) return;
+        e.preventDefault();
+        requestClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmCloseOpen, confirmRetakeOpen, requestClose]);
+
+  const scrubWaveformAtClientX = (clientX: number) => {
+    const rect = waveformTrackRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const sec = Number((ratio * Math.max(1, trackDurationSec - 2)).toFixed(1));
+    stopAudition();
+    setStartSec(sec);
   };
 
-  const totalTakeCount = savedTakes.length + (activeTake ? 1 : 0);
+  const totalTakeCount = editingSavedTakeId
+    ? savedTakes.length
+    : savedTakes.length + (activeTake ? 1 : 0);
   const effectiveWindowEnd =
     clipLengthSec !== null
       ? Math.min(trackDurationSec, startSec + clipLengthSec)
@@ -701,16 +829,23 @@ export function InAppCameraStudio({
       : Math.min(100, ((recordAudioOffsetSecRef.current + elapsedSec) / Math.max(1, trackDurationSec)) * 100);
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col bg-[#08070d] text-foreground">
+    <div
+      ref={dialogRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`In-App Camera Studio — ${track.title}`}
+      tabIndex={-1}
+      className="fixed inset-0 z-50 flex h-dvh flex-col bg-[#08070d] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-foreground outline-none"
+    >
       {/* Top Studio Header Bar */}
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/80 px-3 py-2.5 backdrop-blur-xl sm:px-5">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-black/80 px-3 py-2 backdrop-blur-xl sm:px-5">
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex size-8 shrink-0 items-center justify-center border border-violet-400/40 bg-primary/25 text-violet-200">
             <IconCamera className="size-4" />
           </div>
           <div className="min-w-0">
             <p className="truncate text-xs font-bold sm:text-sm">{track.title}</p>
-            <p className="truncate text-[0.68rem] text-muted-foreground">
+            <p className="truncate text-xs text-muted-foreground">
               {Math.round(analysis?.bpm ?? track.bpm ?? 200)} BPM • Clock-Locked Sync •{" "}
               <span className="capitalize">{preset}</span> FX
             </p>
@@ -719,7 +854,7 @@ export function InAppCameraStudio({
 
         <div className="flex shrink-0 items-center gap-1.5">
           {totalTakeCount > 0 ? (
-            <Badge className="border-violet-400/50 bg-primary/25 text-[0.68rem] text-violet-100">
+            <Badge className="border-violet-400/50 bg-primary/25 text-xs text-violet-100">
               {totalTakeCount}/6 Takes
             </Badge>
           ) : null}
@@ -728,56 +863,103 @@ export function InAppCameraStudio({
             <>
               <Button
                 type="button"
-                size="icon-xs"
+                size="icon"
                 variant="outline"
                 onClick={handleFlipCamera}
                 aria-label="Switch camera"
                 title="Switch front / back camera"
               >
-                <IconCameraRotate className="size-3.5" />
+                <IconCameraRotate className="size-4" />
               </Button>
               <Button
                 type="button"
-                size="icon-xs"
+                size="icon"
                 variant={mirrorPreview ? "default" : "outline"}
                 onClick={() => setMirrorPreview((v) => !v)}
                 aria-label="Toggle mirror preview"
+                aria-pressed={mirrorPreview}
                 title="Toggle mirror preview"
               >
-                <IconFlipHorizontal className="size-3.5" />
+                <IconFlipHorizontal className="size-4" />
               </Button>
               <Button
                 type="button"
-                size="icon-xs"
-                variant={showSafeZone ? "default" : "outline"}
-                onClick={() => setShowSafeZone((v) => !v)}
-                aria-label="Toggle 9:16 safe-zone guide"
-                title="Toggle Reels / TikTok / Shorts safe-zone guide"
+                size="sm"
+                variant={safeZoneMode !== "off" ? "default" : "outline"}
+                onClick={() => {
+                  const idx = SAFE_ZONE_CYCLE.indexOf(safeZoneMode);
+                  setSafeZoneMode(SAFE_ZONE_CYCLE[(idx + 1) % SAFE_ZONE_CYCLE.length]!);
+                }}
+                aria-label={`Safe zone overlay: ${safeZoneMode === "off" ? "Off" : safeZoneMode}`}
+                title="Cycle IG Reels / TikTok / YT Shorts safe-zone guide"
+                className="h-9 px-2.5 text-xs"
               >
-                <IconFrame className="size-3.5" />
+                <IconFrame className="size-4" />
+                <span className="hidden sm:inline">
+                  {safeZoneMode === "off"
+                    ? "Guide: Off"
+                    : safeZoneMode === "instagram_reels"
+                      ? "IG"
+                      : safeZoneMode === "tiktok"
+                        ? "TikTok"
+                        : "YT"}
+                </span>
               </Button>
             </>
           ) : null}
 
           <Button
             type="button"
-            size="icon-xs"
+            size="icon"
             variant="ghost"
             disabled={isSubmitting}
             onClick={requestClose}
             aria-label="Close Camera Studio"
-            title="Close Camera Studio"
+            title="Close Camera Studio (Esc)"
           >
             <IconX className="size-4" />
           </Button>
         </div>
       </header>
 
-      {/* Center Stage: Live Camera OR Synced Take Preview */}
+      {/* Audio Error Banner */}
+      {audioErrorText ? (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-destructive/50 bg-destructive/15 px-3 py-2 text-xs text-rose-200 sm:px-5"
+        >
+          <span className="inline-flex items-center gap-2">
+            <IconAlertTriangle className="size-4 shrink-0 text-rose-300" />
+            <span>{audioErrorText}</span>
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setAudioReloadNonce((n) => n + 1)}
+          >
+            <IconRefresh className="size-3.5" />
+            <span>Retry Audio</span>
+          </Button>
+        </div>
+      ) : null}
+
+      {/* Upload Progress Banner (visible above z-50 overlay) */}
+      {isSubmitting && uploadStatusText ? (
+        <div
+          role="status"
+          className="flex shrink-0 items-center justify-center gap-2 border-b border-violet-400/40 bg-primary/20 px-3 py-2 text-xs font-medium text-violet-100"
+        >
+          <IconLoader2 className="size-4 animate-spin" />
+          <span>{uploadStatusText}</span>
+        </div>
+      ) : null}
+
+      {/* Center Stage: Live Camera OR Synced Take Preview (strict 9:16 aspect ratio without stretch) */}
       <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-black p-2 sm:p-4">
         <div
           className={cn(
-            "relative h-full max-h-full aspect-9/16 max-w-full overflow-hidden border bg-black transition-shadow duration-75",
+            "relative aspect-9/16 max-h-full max-w-full w-[min(100%,calc((100dvh-16rem)*9/16))] overflow-hidden border bg-black transition-shadow duration-75",
             beatPulse
               ? "border-violet-400 shadow-[0_0_32px_-4px_rgba(167,139,250,0.65)]"
               : "border-white/15",
@@ -816,19 +998,14 @@ export function InAppCameraStudio({
                 </div>
               ) : null}
 
-              {/* 9:16 Reels / TikTok / Shorts Safe-Zone Guide */}
-              {showSafeZone && cameraReady && !cameraError ? (
-                <div className="pointer-events-none absolute inset-0">
-                  <div className="absolute inset-x-3 top-[12%] bottom-[22%] border border-dashed border-white/25" />
-                  <span className="absolute top-[12%] left-4 -translate-y-4 text-[0.58rem] font-semibold uppercase tracking-widest text-white/40">
-                    Safe Framing Zone
-                  </span>
-                </div>
+              {/* Unified 9:16 Safe-Zone Guide (IG Reels / TikTok / YT Shorts + 1:1 crop) */}
+              {safeZoneMode !== "off" && cameraReady && !cameraError ? (
+                <SafeZoneOverlay mode={safeZoneMode} />
               ) : null}
 
               {/* Countdown Overlay */}
               {phase === "countdown" ? (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/45 backdrop-blur-[2px]">
+                <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/45 backdrop-blur-[2px]">
                   <span className="font-mono text-7xl font-black text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.8)]">
                     {countdownRemaining}
                   </span>
@@ -844,9 +1021,9 @@ export function InAppCameraStudio({
                   </Badge>
                   <Button
                     type="button"
-                    size="xs"
+                    size="sm"
                     variant="outline"
-                    className="mt-2 bg-black/60"
+                    className="mt-2 min-h-10 bg-black/60 px-4"
                     onClick={stopRecording}
                   >
                     Cancel
@@ -857,13 +1034,13 @@ export function InAppCameraStudio({
               {/* Active Recording HUD */}
               {phase === "recording" ? (
                 <>
-                  <div className="absolute inset-x-0 top-0 h-1.5 bg-white/15">
+                  <div className="absolute inset-x-0 top-0 z-20 h-1.5 bg-white/15">
                     <div
                       className="h-full bg-rose-500 transition-[width] duration-75"
                       style={{ width: `${recordProgressPct}%` }}
                     />
                   </div>
-                  <div className="absolute top-3 left-3 flex items-center gap-2 border border-rose-500/60 bg-black/75 px-2.5 py-1 text-xs font-bold text-white backdrop-blur-md">
+                  <div className="absolute top-3 left-3 z-20 flex items-center gap-2 border border-rose-500/60 bg-black/75 px-2.5 py-1 text-xs font-bold text-white backdrop-blur-md">
                     <span className="size-2 animate-pulse rounded-full bg-rose-500" />
                     <span className="font-mono tabular-nums">
                       {formatSec(elapsedSec)}
@@ -881,7 +1058,9 @@ export function InAppCameraStudio({
                 src={activeTake.objectUrl}
                 playsInline
                 muted
+                onTimeUpdate={(e) => setPreviewTimeSec(e.currentTarget.currentTime)}
                 onEnded={() => {
+                  setPreviewTimeSec(0);
                   syncAndPlayPreview(activeTake, latencyOffsetMs, true);
                 }}
                 onClick={() => {
@@ -894,8 +1073,8 @@ export function InAppCameraStudio({
                 )}
               />
 
-              <div className="pointer-events-none absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
-                <Badge className="border-emerald-500/50 bg-black/80 text-[0.68rem] text-emerald-300 backdrop-blur-md">
+              <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap items-center gap-1.5">
+                <Badge className="border-emerald-500/50 bg-black/80 text-xs text-emerald-300 backdrop-blur-md">
                   <IconCheck className="mr-1 size-3" />
                   Synced @ {formatSec(Math.max(0, activeTake.rawOffsetSec + latencyOffsetMs / 1000))}{" "}
                   • {activeTake.durationSec.toFixed(1)}s
@@ -909,7 +1088,7 @@ export function InAppCameraStudio({
                   else syncAndPlayPreview(activeTake, latencyOffsetMs, false);
                 }}
                 aria-label={isPreviewPlaying ? "Pause preview" : "Play synced preview"}
-                className="absolute right-3 bottom-3 flex size-10 cursor-pointer items-center justify-center border border-white/25 bg-black/75 text-white backdrop-blur-md transition-colors hover:bg-black"
+                className="absolute right-3 bottom-3 z-10 flex size-11 cursor-pointer items-center justify-center border border-white/25 bg-black/75 text-white backdrop-blur-md transition-colors hover:bg-black"
               >
                 {isPreviewPlaying ? (
                   <IconPlayerPause className="size-5" />
@@ -922,8 +1101,8 @@ export function InAppCameraStudio({
         </div>
       </div>
 
-      {/* Bottom Studio Control Deck */}
-      <footer className="shrink-0 border-t border-white/10 bg-[#0f0d18]/95 px-3 py-3 backdrop-blur-2xl sm:px-5">
+      {/* Bottom Studio Control Deck (bounded height + scroll safe on 375px portrait) */}
+      <footer className="max-h-[44dvh] shrink-0 overflow-y-auto border-t border-white/10 bg-[#0f0d18]/95 px-3 py-3 backdrop-blur-2xl sm:px-5">
         <div className="mx-auto max-w-3xl space-y-3">
           {phase === "recording" ? (
             <div className="flex items-center justify-center py-1">
@@ -939,14 +1118,86 @@ export function InAppCameraStudio({
           ) : phase === "preview" && activeTake ? (
             /* PREVIEW & LATENCY CALIBRATION DECK */
             <div className="space-y-3">
-              {/* Sync Fine-Tune Slider (Remembered for Bluetooth speakers/earbuds) */}
-              <div className="flex flex-wrap items-center gap-3 border border-border/70 bg-background/70 px-3 py-2 text-xs">
+              {/* Preview Scrubber Bar */}
+              <div className="flex items-center gap-2 text-xs">
+                <span className="w-10 font-mono text-muted-foreground tabular-nums">
+                  {formatSec(previewTimeSec)}
+                </span>
+                <input
+                  type="range"
+                  aria-label="Preview playback position"
+                  min={0}
+                  max={Math.max(0.5, activeTake.durationSec)}
+                  step={0.1}
+                  value={Math.min(previewTimeSec, activeTake.durationSec)}
+                  onChange={(e) => {
+                    const nextT = Number(e.target.value);
+                    setPreviewTimeSec(nextT);
+                    if (previewVideoRef.current) previewVideoRef.current.currentTime = nextT;
+                    if (audioRef.current) {
+                      const effectiveOffset = Math.max(
+                        0,
+                        activeTake.rawOffsetSec + latencyOffsetMs / 1000,
+                      );
+                      audioRef.current.currentTime = Math.min(
+                        trackDurationSec - 0.1,
+                        effectiveOffset + nextT,
+                      );
+                    }
+                  }}
+                  className="h-1.5 flex-1 cursor-pointer accent-primary"
+                />
+                <span className="w-10 text-right font-mono text-muted-foreground tabular-nums">
+                  {formatSec(activeTake.durationSec)}
+                </span>
+              </div>
+
+              {/* Sync Fine-Tune Slider + ±20ms / ±50ms Steppers */}
+              <div className="flex flex-wrap items-center gap-2 border border-border/70 bg-background/70 px-3 py-2 text-xs">
                 <div className="flex items-center gap-1.5 text-muted-foreground">
                   <IconClock className="size-3.5 text-violet-300" />
                   <span className="font-semibold text-foreground">Sync Fine-Tune</span>
-                  <span className="font-mono text-[0.7rem] text-violet-300">
+                  <span className="font-mono text-xs text-violet-300">
                     {latencyOffsetMs > 0 ? `+${latencyOffsetMs}ms` : `${latencyOffsetMs}ms`}
                   </span>
+                </div>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-1.5 font-mono text-xs"
+                    onClick={() => handleLatencyChange(latencyOffsetMs - 50)}
+                  >
+                    -50
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-1.5 font-mono text-xs"
+                    onClick={() => handleLatencyChange(latencyOffsetMs - 20)}
+                  >
+                    -20
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-1.5 font-mono text-xs"
+                    onClick={() => handleLatencyChange(latencyOffsetMs + 20)}
+                  >
+                    +20
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-1.5 font-mono text-xs"
+                    onClick={() => handleLatencyChange(latencyOffsetMs + 50)}
+                  >
+                    +50
+                  </Button>
                 </div>
                 <input
                   type="range"
@@ -956,19 +1207,20 @@ export function InAppCameraStudio({
                   step={10}
                   value={latencyOffsetMs}
                   onChange={(e) => handleLatencyChange(Number(e.target.value))}
-                  className="h-1.5 min-w-36 flex-1 cursor-pointer accent-primary"
+                  className="h-1.5 min-w-28 flex-1 cursor-pointer accent-primary"
                 />
                 {latencyOffsetMs !== 0 ? (
                   <Button
                     type="button"
-                    size="xs"
+                    size="sm"
                     variant="ghost"
+                    className="h-7 px-2 text-xs"
                     onClick={() => handleLatencyChange(0)}
                   >
                     Reset
                   </Button>
                 ) : (
-                  <span className="hidden text-[0.68rem] text-muted-foreground sm:inline">
+                  <span className="hidden text-xs text-muted-foreground sm:inline">
                     Saved for Bluetooth
                   </span>
                 )}
@@ -987,7 +1239,7 @@ export function InAppCameraStudio({
                           : "Generate 1 edited video from this take"
                       }
                       className={cn(
-                        "cursor-pointer px-2.5 py-1 text-[0.7rem] font-semibold transition-colors",
+                        "min-h-8 cursor-pointer px-2.5 py-1 text-xs font-semibold transition-colors",
                         submitBehavior === "mashup"
                           ? "bg-primary text-primary-foreground"
                           : "text-muted-foreground hover:text-foreground",
@@ -1000,7 +1252,7 @@ export function InAppCameraStudio({
                       onClick={() => setSubmitBehavior("pack")}
                       title="Generate multiple distinct videos across drops & highlights from your recorded footage"
                       className={cn(
-                        "cursor-pointer px-2.5 py-1 text-[0.7rem] font-semibold transition-colors",
+                        "min-h-8 cursor-pointer px-2.5 py-1 text-xs font-semibold transition-colors",
                         submitBehavior === "pack"
                           ? "bg-primary text-primary-foreground"
                           : "text-muted-foreground hover:text-foreground",
@@ -1013,7 +1265,7 @@ export function InAppCameraStudio({
                         type="button"
                         onClick={() => setSubmitBehavior("separate")}
                         className={cn(
-                          "cursor-pointer px-2.5 py-1 text-[0.7rem] font-semibold transition-colors",
+                          "min-h-8 cursor-pointer px-2.5 py-1 text-xs font-semibold transition-colors",
                           submitBehavior === "separate"
                             ? "bg-primary text-primary-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -1032,7 +1284,7 @@ export function InAppCameraStudio({
                           type="button"
                           onClick={() => setPackCount(cnt)}
                           className={cn(
-                            "cursor-pointer px-2 py-1 text-[0.68rem] font-semibold transition-colors",
+                            "min-h-8 cursor-pointer px-2 py-1 text-xs font-semibold transition-colors",
                             packCount === cnt
                               ? "bg-primary text-primary-foreground"
                               : "text-muted-foreground hover:text-foreground",
@@ -1046,34 +1298,41 @@ export function InAppCameraStudio({
                 </div>
 
                 {submitBehavior !== "pack" ? (
-                  <div className="inline-flex items-center border border-border/75 bg-background/80 p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setTrimMode("exact")}
-                      disabled={activeTake.durationSec > 24}
-                      title="Keep the exact section you filmed and add beat-synced FX"
-                      className={cn(
-                        "cursor-pointer px-2.5 py-1 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40",
-                        trimMode === "exact"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Keep Exact Take
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTrimMode("ai")}
-                      title="Let AI Director pick the strongest highlight window inside your recording"
-                      className={cn(
-                        "cursor-pointer px-2.5 py-1 text-[0.7rem] font-semibold transition-colors",
-                        trimMode === "ai"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Let AI Trim
-                    </button>
+                  <div className="flex flex-col items-end gap-1">
+                    <div className="inline-flex items-center border border-border/75 bg-background/80 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setTrimMode("exact")}
+                        disabled={activeTake.durationSec > 24}
+                        title="Keep the exact section you filmed and add beat-synced FX"
+                        className={cn(
+                          "min-h-8 cursor-pointer px-2.5 py-1 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+                          trimMode === "exact"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        Keep Exact Take
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setTrimMode("ai")}
+                        title="Let AI Director pick the strongest highlight window inside your recording"
+                        className={cn(
+                          "min-h-8 cursor-pointer px-2.5 py-1 text-xs font-semibold transition-colors",
+                          trimMode === "ai"
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        Let AI Trim
+                      </button>
+                    </div>
+                    {activeTake.durationSec > 24 ? (
+                      <span className="text-xs text-muted-foreground">
+                        AI Trim required for takes over 24s
+                      </span>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
@@ -1085,14 +1344,24 @@ export function InAppCameraStudio({
                   size="sm"
                   variant="outline"
                   disabled={isSubmitting}
-                  onClick={handleRetake}
+                  onClick={() => setConfirmRetakeOpen(true)}
                 >
                   <IconRefresh className="size-4" />
                   <span>Retake</span>
                 </Button>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {savedTakes.length < 5 ? (
+                  {editingSavedTakeId ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isSubmitting}
+                      onClick={handleSaveAndAddAngle}
+                    >
+                      <span>Back to Camera</span>
+                    </Button>
+                  ) : savedTakes.length < 5 ? (
                     <Button
                       type="button"
                       size="sm"
@@ -1134,50 +1403,106 @@ export function InAppCameraStudio({
           ) : (
             /* CAMERA IDLE CONTROL DECK: SECTION PICKER + TIMING + SHUTTER */
             <div className="space-y-3">
-              {/* Saved Takes Strip (when recording multi-angle mashup) */}
+              {/* Saved Takes Strip (tap any pill to re-preview + choose output mode) */}
               {savedTakes.length > 0 ? (
-                <div className="flex flex-wrap items-center justify-between gap-2 border border-violet-400/35 bg-primary/12 px-3 py-2 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 font-semibold text-violet-200">
-                      <IconArrowsShuffle className="size-3.5" />
-                      <span>Saved Takes:</span>
-                    </span>
-                    {savedTakes.map((t, idx) => (
-                      <span
-                        key={t.id}
-                        className="inline-flex items-center gap-1 border border-border/70 bg-background/80 px-2 py-0.5 text-[0.68rem]"
-                      >
-                        <span>
-                          #{idx + 1} ({formatSec(t.rawOffsetSec)} · {t.durationSec.toFixed(0)}s)
+                <div className="space-y-2 border border-violet-400/35 bg-primary/12 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 font-semibold text-violet-200">
+                        <IconArrowsShuffle className="size-3.5" />
+                        <span>Saved Takes:</span>
+                      </span>
+                      {savedTakes.map((t, idx) => (
+                        <span
+                          key={t.id}
+                          className="inline-flex items-center border border-border/70 bg-background/80 text-xs"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewSavedTake(t)}
+                            title={`Preview Take #${idx + 1}`}
+                            className="inline-flex min-h-8 cursor-pointer items-center gap-1 px-2 hover:bg-card/70 hover:text-violet-200"
+                          >
+                            <IconPlayerPlay className="size-3 text-violet-300" />
+                            <span>
+                              #{idx + 1} ({formatSec(t.rawOffsetSec)} · {t.durationSec.toFixed(0)}s)
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSavedTake(t.id)}
+                            aria-label={`Remove take ${idx + 1}`}
+                            className="inline-flex size-8 cursor-pointer items-center justify-center border-l border-border/60 text-muted-foreground hover:bg-destructive/15 hover:text-rose-300"
+                          >
+                            <IconTrash className="size-3.5" />
+                          </button>
                         </span>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="inline-flex items-center border border-border/75 bg-background/80 p-0.5">
                         <button
                           type="button"
-                          onClick={() => handleRemoveSavedTake(t.id)}
-                          aria-label={`Remove take ${idx + 1}`}
-                          className="cursor-pointer text-muted-foreground hover:text-rose-300"
+                          onClick={() => setSubmitBehavior("mashup")}
+                          className={cn(
+                            "min-h-7 cursor-pointer px-2 text-xs font-semibold transition-colors",
+                            submitBehavior === "mashup"
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
                         >
-                          <IconTrash className="size-3" />
+                          {savedTakes.length > 1 ? "Mashup" : "1 Video"}
                         </button>
-                      </span>
-                    ))}
+                        <button
+                          type="button"
+                          onClick={() => setSubmitBehavior("pack")}
+                          className={cn(
+                            "min-h-7 cursor-pointer px-2 text-xs font-semibold transition-colors",
+                            submitBehavior === "pack"
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          Pack
+                        </button>
+                        {savedTakes.length > 1 ? (
+                          <button
+                            type="button"
+                            onClick={() => setSubmitBehavior("separate")}
+                            className={cn(
+                              "min-h-7 cursor-pointer px-2 text-xs font-semibold transition-colors",
+                              submitBehavior === "separate"
+                                ? "bg-primary text-primary-foreground"
+                                : "text-muted-foreground hover:text-foreground",
+                            )}
+                          >
+                            Separate
+                          </button>
+                        ) : null}
+                      </div>
+
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isSubmitting}
+                        onClick={() => void handleFinalizeAndSend(false)}
+                      >
+                        {isSubmitting ? (
+                          <IconLoader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <IconSend className="size-3.5" />
+                        )}
+                        <span>
+                          Send {savedTakes.length} Take{savedTakes.length > 1 ? "s" : ""}
+                        </span>
+                      </Button>
+                    </div>
                   </div>
-                  <Button
-                    type="button"
-                    size="xs"
-                    disabled={isSubmitting}
-                    onClick={() => void handleFinalizeAndSend(false)}
-                  >
-                    {isSubmitting ? (
-                      <IconLoader2 className="size-3 animate-spin" />
-                    ) : (
-                      <IconSend className="size-3" />
-                    )}
-                    <span>Send {savedTakes.length} Take{savedTakes.length > 1 ? "s" : ""}</span>
-                  </Button>
                 </div>
               ) : null}
 
-              {/* Smart Section Picker: 1-Tap Drop/Highlight Chips + Scrubbable Mini-Waveform */}
+              {/* Smart Section Picker: 1-Tap Drop/Highlight Chips + Single Pointer-Draggable Waveform Slider */}
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <div className="flex flex-wrap items-center gap-1">
@@ -1188,7 +1513,7 @@ export function InAppCameraStudio({
                         setStartSec(0);
                       }}
                       className={cn(
-                        "cursor-pointer border px-2 py-0.5 text-[0.68rem] font-semibold transition-colors",
+                        "min-h-8 cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
                         startSec < 0.5
                           ? "border-violet-400 bg-primary text-primary-foreground"
                           : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
@@ -1209,7 +1534,7 @@ export function InAppCameraStudio({
                             setStartSec(target);
                           }}
                           className={cn(
-                            "cursor-pointer border px-2 py-0.5 text-[0.68rem] font-semibold transition-colors",
+                            "min-h-8 cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
                             isActive
                               ? "border-violet-400 bg-primary text-primary-foreground"
                               : isHighlight
@@ -1217,54 +1542,111 @@ export function InAppCameraStudio({
                                 : "border-border/70 bg-background/70 text-muted-foreground hover:text-foreground",
                           )}
                         >
-                          {isHighlight ? "Highlight" : d.label.replace(/\s*\/\s*Kick Switch/i, "")}{" "}
+                          {isHighlight ? d.label || "Highlight" : d.label.replace(/\s*\/\s*Kick Switch/i, "")}{" "}
                           ({formatSec(d.dropImpactSec)})
                         </button>
                       );
                     })}
                   </div>
 
-                  <div className="flex items-center gap-2 text-[0.7rem] text-muted-foreground">
+                  <div className="flex items-center gap-2 text-xs text-muted-foreground">
                     <span className="font-mono text-foreground">
                       {formatSec(startSec)} – {formatSec(effectiveWindowEnd)}
                     </span>
                     <Button
                       type="button"
-                      size="xs"
+                      size="sm"
                       variant="outline"
+                      disabled={audioStatus === "error"}
                       onClick={toggleAudition}
                     >
                       {isAuditioning ? (
-                        <IconPlayerPause className="size-3" />
+                        <IconPlayerPause className="size-3.5" />
                       ) : (
-                        <IconPlayerPlay className="size-3" />
+                        <IconPlayerPlay className="size-3.5" />
                       )}
                       <span>{isAuditioning ? "Stop" : "Hear"}</span>
                     </Button>
                   </div>
                 </div>
 
-                {/* Scrubbable Waveform Bar */}
+                {/* Single Pointer-Draggable Waveform Slider (0 Tab Traps, Full Track Downsampling) */}
                 <div className="relative">
-                  {analysis?.energyEnvelope?.length ? (
-                    <div className="flex h-8 items-end gap-[1px] overflow-hidden border border-border/60 bg-background/80 px-1 py-1">
-                      {analysis.energyEnvelope.slice(0, 96).map((amp, idx) => {
-                        const totalBars = Math.min(96, analysis.energyEnvelope.length);
-                        const barTime = (idx / totalBars) * trackDurationSec;
+                  {downsampledWaveformBars.length > 0 ? (
+                    <div
+                      ref={waveformTrackRef}
+                      role="slider"
+                      tabIndex={0}
+                      aria-label="Recording start position"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.max(1, Math.floor(trackDurationSec))}
+                      aria-valuenow={Math.round(startSec)}
+                      aria-valuetext={`${formatSec(startSec)} to ${formatSec(effectiveWindowEnd)}`}
+                      onKeyDown={(e) => {
+                        if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                          e.preventDefault();
+                          const step = e.shiftKey ? 5 : 1;
+                          const delta = e.key === "ArrowLeft" ? -step : step;
+                          stopAudition();
+                          setStartSec((prev) =>
+                            Number(
+                              Math.max(0, Math.min(trackDurationSec - 2, prev + delta)).toFixed(1),
+                            ),
+                          );
+                        }
+                      }}
+                      onPointerDown={(e) => {
+                        isScrubbingWaveformRef.current = true;
+                        try {
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                        } catch {
+                          // ignore
+                        }
+                        scrubWaveformAtClientX(e.clientX);
+                      }}
+                      onPointerMove={(e) => {
+                        if (!isScrubbingWaveformRef.current) return;
+                        scrubWaveformAtClientX(e.clientX);
+                      }}
+                      onPointerUp={() => {
+                        isScrubbingWaveformRef.current = false;
+                      }}
+                      onPointerCancel={() => {
+                        isScrubbingWaveformRef.current = false;
+                      }}
+                      className="relative flex h-11 w-full cursor-ew-resize items-end gap-[2px] overflow-hidden border border-border/70 bg-background/80 px-1 py-1.5 select-none touch-none focus-visible:ring-2 focus-visible:ring-violet-400/70 focus-visible:outline-none"
+                    >
+                      {downsampledWaveformBars.map((amp, idx) => {
+                        const barTime =
+                          ((idx + 0.5) / downsampledWaveformBars.length) * trackDurationSec;
                         const inWindow = barTime >= startSec && barTime <= effectiveWindowEnd;
                         return (
-                          <button
+                          <span
                             key={idx}
-                            type="button"
-                            onClick={() => {
-                              stopAudition();
-                              setStartSec(Number(barTime.toFixed(1)));
-                            }}
-                            aria-label={`Set recording start to ${formatSec(barTime)}`}
-                            style={{ height: `${Math.max(14, Math.round(amp * 100))}%` }}
+                            aria-hidden="true"
+                            style={{ height: `${Math.round(amp * 100)}%` }}
                             className={cn(
-                              "flex-1 cursor-pointer rounded-[1px] transition-colors",
+                              "pointer-events-none flex-1 transition-colors",
                               inWindow ? "bg-violet-400" : "bg-muted-foreground/30",
+                            )}
+                          />
+                        );
+                      })}
+                      {(analysis?.drops ?? []).map((drop, idx) => {
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, (drop.dropImpactSec / Math.max(1, trackDurationSec)) * 100),
+                        );
+                        return (
+                          <span
+                            key={drop.id || idx}
+                            aria-hidden="true"
+                            style={{ left: `${pct}%` }}
+                            className={cn(
+                              "pointer-events-none absolute inset-y-0 w-0.5",
+                              (drop.kind ?? "drop") === "drop"
+                                ? "bg-amber-400/85"
+                                : "bg-fuchsia-400/80",
                             )}
                           />
                         );
@@ -1292,14 +1674,14 @@ export function InAppCameraStudio({
               <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   {/* Length */}
-                  <div className="inline-flex h-8 items-center border border-border/75 bg-background/80 p-0.5">
+                  <div className="inline-flex h-9 items-center border border-border/75 bg-background/80 p-0.5">
                     {LENGTH_OPTIONS.map((opt) => (
                       <button
                         key={opt.label}
                         type="button"
                         onClick={() => setClipLengthSec(opt.sec)}
                         className={cn(
-                          "h-full cursor-pointer px-2 text-[0.7rem] font-semibold transition-colors",
+                          "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
                           clipLengthSec === opt.sec
                             ? "bg-primary text-primary-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -1311,7 +1693,7 @@ export function InAppCameraStudio({
                   </div>
 
                   {/* Countdown */}
-                  <div className="inline-flex h-8 items-center border border-border/75 bg-background/80 p-0.5">
+                  <div className="inline-flex h-9 items-center border border-border/75 bg-background/80 p-0.5">
                     {TIMER_OPTIONS.map((sec) => (
                       <button
                         key={sec}
@@ -1319,7 +1701,7 @@ export function InAppCameraStudio({
                         onClick={() => setCountdownSetting(sec)}
                         title={sec === 0 ? "Start immediately" : `${sec}-second countdown`}
                         className={cn(
-                          "h-full cursor-pointer px-2 text-[0.7rem] font-semibold transition-colors",
+                          "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
                           countdownSetting === sec
                             ? "bg-primary text-primary-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -1331,7 +1713,7 @@ export function InAppCameraStudio({
                   </div>
 
                   {countdownSetting >= 2 ? (
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 text-[0.7rem] text-muted-foreground select-none">
+                    <label className="inline-flex min-h-9 cursor-pointer items-center gap-2 text-xs text-muted-foreground select-none">
                       <Switch
                         size="sm"
                         checked={leadInEnabled}
@@ -1346,18 +1728,36 @@ export function InAppCameraStudio({
                 <Button
                   type="button"
                   size="lg"
-                  disabled={!cameraReady || Boolean(cameraError) || phase === "countdown"}
+                  disabled={
+                    !cameraReady ||
+                    Boolean(cameraError) ||
+                    audioStatus === "error" ||
+                    phase === "countdown"
+                  }
                   onClick={handleStartCapture}
-                  className="bg-rose-600 px-5 font-bold text-white hover:bg-rose-500 border-rose-500"
+                  className="border-rose-500 bg-rose-600 px-5 font-bold text-white hover:bg-rose-500"
                 >
                   <IconPlayerRecordFilled className="size-4" />
-                  <span>{savedTakes.length > 0 ? `Record Take ${savedTakes.length + 1}` : "Record"}</span>
+                  <span>
+                    {savedTakes.length > 0 ? `Record Take ${savedTakes.length + 1}` : "Record"}
+                  </span>
                 </Button>
               </div>
             </div>
           )}
         </div>
       </footer>
+
+      <ConfirmActionDialog
+        open={confirmRetakeOpen}
+        onOpenChange={setConfirmRetakeOpen}
+        title="Discard this take and re-record?"
+        description="This recorded take will be permanently discarded so you can record a fresh take."
+        confirmLabel="Discard & Retake"
+        cancelLabel="Keep Take"
+        variant="destructive"
+        onConfirm={handleConfirmRetake}
+      />
 
       <ConfirmActionDialog
         open={confirmCloseOpen}

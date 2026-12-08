@@ -1,5 +1,5 @@
 import { existsSync, unlinkSync } from "node:fs";
-import { and, asc, desc, eq, isNull, or } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, ne, or } from "drizzle-orm";
 import { db, ensureSchemaInitialized, getDatabaseMode } from "#/db";
 import {
   artistCatalogItems,
@@ -672,12 +672,17 @@ export async function retryFailedPublishImpl(data: { postId: string }) {
   const post = rows[0];
   if (!post) throw new Error("Post not found");
 
-  const pendingPlatforms = (post.platforms ?? [])
-    .filter(isPublishablePlatform)
-    .filter((p) => {
-      const st = post.platformDeliveries?.[p]?.status;
-      return st !== "published" && st !== "inbox_ready";
-    });
+  const isStoryPost = (post.platforms ?? []).includes("instagram_story");
+  const pendingPlatforms = isStoryPost
+    ? post.platformDeliveries?.instagram_story?.status === "published"
+      ? []
+      : (["instagram_story"] as SocialPlatform[])
+    : (post.platforms ?? [])
+        .filter(isPublishablePlatform)
+        .filter((p) => {
+          const st = post.platformDeliveries?.[p]?.status;
+          return st !== "published" && st !== "inbox_ready";
+        });
 
   if (pendingPlatforms.length === 0) {
     return { ok: true, message: "Already published to all selected platforms." };
@@ -709,6 +714,7 @@ type RawClipInput = {
 
 export async function createAutoEditPostImpl(data: {
   catalogItemId: string;
+  existingPostId?: string;
   rawClip?: RawClipInput;
   rawClips?: RawClipInput[];
   preset?: EditPreset;
@@ -768,36 +774,56 @@ export async function createAutoEditPostImpl(data: {
 
   const isMultiTake = clipsToAttach.length > 1;
   const preset: EditPreset = data.preset ?? profile?.defaultEditPreset ?? "punchy";
-  const postId = `post-${userId}-${Date.now()}`;
+  const existingPost = data.existingPostId
+    ? existingPosts.find((p) => p.id === data.existingPostId)
+    : undefined;
+  const postId = existingPost ? existingPost.id : `post-${userId}-${Date.now()}`;
   const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
 
-  await db.insert(socialPosts).values({
-    id: postId,
-    userId,
-    catalogItemId: track.id,
-    title: isMultiTake
-      ? `${track.title} — ${clipsToAttach.length}-Angle Mashup`
-      : `${track.title} — Drop Clip`,
-    status: "editing",
-    reviewStatus: "processing",
-    editMode: isMultiTake ? "multi_take" : "single_take",
-    platforms:
-      chosenPlatforms.length > 0
-        ? chosenPlatforms
-        : ["youtube_shorts", "instagram_reels", "tiktok"],
-    pillar: "drop_showcase",
-    scheduledFor: nextSlot,
-    autoPublish: false,
-    platformDeliveries: {},
-    onScreenHookEn: data.hookOverlayText?.trim() || "",
-    onScreenHookFr: data.hookOverlayText?.trim() || "",
-    captionEn: defaultCaption,
-    captionFr: defaultCaption,
-    ctaEn: "",
-    ctaFr: "",
-    hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
-    shotList: [],
-  });
+  if (existingPost) {
+    await db
+      .delete(socialRawClips)
+      .where(and(eq(socialRawClips.postId, existingPost.id), eq(socialRawClips.userId, userId)));
+    await db
+      .update(socialPosts)
+      .set({
+        catalogItemId: track.id,
+        status: "editing",
+        reviewStatus: "processing",
+        editMode: isMultiTake ? "multi_take" : "single_take",
+        ...(chosenPlatforms.length > 0 ? { platforms: chosenPlatforms } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(socialPosts.id, existingPost.id), eq(socialPosts.userId, userId)));
+  } else {
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      catalogItemId: track.id,
+      title: isMultiTake
+        ? `${track.title} — ${clipsToAttach.length}-Angle Mashup`
+        : `${track.title} — Drop Clip`,
+      status: "editing",
+      reviewStatus: "processing",
+      editMode: isMultiTake ? "multi_take" : "single_take",
+      platforms:
+        chosenPlatforms.length > 0
+          ? chosenPlatforms
+          : ["youtube_shorts", "instagram_reels", "tiktok"],
+      pillar: "drop_showcase",
+      scheduledFor: nextSlot,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: data.hookOverlayText?.trim() || "",
+      onScreenHookFr: data.hookOverlayText?.trim() || "",
+      captionEn: defaultCaption,
+      captionFr: defaultCaption,
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      shotList: [],
+    });
+  }
 
   for (let i = 0; i < clipsToAttach.length; i++) {
     const clip = clipsToAttach[i]!;
@@ -1489,7 +1515,10 @@ export async function upsertSocialConnectionImpl(data: {
     accessToken: tokenToSave,
     refreshToken: refreshToSave,
     tokenExpiresAt,
-    metadata: data.metadata ?? existing[0]?.metadata ?? {},
+    metadata: {
+      ...(existing[0]?.metadata ?? {}),
+      ...(data.metadata ?? {}),
+    },
     updatedAt: new Date(),
   });
 
@@ -1652,6 +1681,34 @@ export async function upsertCatalogItemImpl(data: {
       : undefined;
 
   if (data.id) {
+    const existingRows = await db
+      .select()
+      .from(artistCatalogItems)
+      .where(and(eq(artistCatalogItems.id, data.id), eq(artistCatalogItems.userId, userId)))
+      .limit(1);
+    const existingItem = existingRows[0];
+
+    // Merge streamingLinks so saving from partial forms never erases Apple Music / YouTube / Pre-Save URLs
+    const definedLinks: Record<string, string | undefined> = {};
+    for (const [key, val] of Object.entries(data.streamingLinks ?? {})) {
+      if (val !== undefined) {
+        definedLinks[key] = val.trim() || undefined;
+      }
+    }
+    const mergedStreamingLinks = {
+      ...(existingItem?.streamingLinks ?? {}),
+      ...definedLinks,
+    };
+
+    const nextMasterAudio =
+      data.masterAudioPath !== undefined
+        ? data.masterAudioPath || null
+        : (existingItem?.masterAudioPath ?? null);
+    const masterAudioChanged =
+      data.masterAudioPath !== undefined &&
+      Boolean(nextMasterAudio) &&
+      nextMasterAudio !== (existingItem?.masterAudioPath ?? null);
+
     await db
       .update(artistCatalogItems)
       .set({
@@ -1660,7 +1717,7 @@ export async function upsertCatalogItemImpl(data: {
         title: data.title,
         albumOrChapter: data.albumOrChapter ?? null,
         releaseDate: new Date(data.releaseDate),
-        artworkUrl: data.artworkUrl || "/covers/DEAD-OPS.png",
+        artworkUrl: data.artworkUrl || existingItem?.artworkUrl || "/covers/DEAD-OPS.png",
         audioPreviewUrl: data.audioPreviewUrl || null,
         ...(data.masterAudioPath !== undefined
           ? { masterAudioPath: data.masterAudioPath || null }
@@ -1672,10 +1729,23 @@ export async function upsertCatalogItemImpl(data: {
         ...(cleanArtists !== undefined ? { artists: cleanArtists } : {}),
         ...(cleanHandles !== undefined ? { collaboratorHandles: cleanHandles } : {}),
         ...(data.isFreeDownload !== undefined ? { isFreeDownload: data.isFreeDownload } : {}),
-        streamingLinks: data.streamingLinks,
+        streamingLinks: mergedStreamingLinks,
         updatedAt: new Date(),
       })
       .where(and(eq(artistCatalogItems.id, data.id), eq(artistCatalogItems.userId, userId)));
+
+    if (masterAudioChanged) {
+      await enqueueJob({
+        userId,
+        catalogItemId: data.id,
+        jobType: "analyze_track",
+        stageLabel: `Queued audio analysis for ${data.title}`,
+        payload: { catalogItemId: data.id },
+      });
+      ensureBackgroundWorkerRunning();
+      triggerWorkerTickSoon();
+    }
+
     return { id: data.id };
   }
 
@@ -1868,20 +1938,23 @@ export async function updateTrackAudioMetadataImpl(data: {
           2,
         ),
       );
-      const kind: TrackSectionKind =
-        data.addMarker.kind === "drop" ? "drop" : "highlight";
+      const kind: TrackSectionKind = data.addMarker.kind;
       const defaultLabel =
-        kind === "highlight"
-          ? "Highlight"
-          : `Drop ${nextDrops.filter((d) => (d.kind ?? "drop") === "drop").length + 1}`;
+        kind === "kick_switch"
+          ? "Kick Switch"
+          : kind === "kickroll"
+            ? "Kickroll"
+            : kind === "highlight"
+              ? "Highlight"
+              : `Drop ${nextDrops.filter((d) => (d.kind ?? "drop") === "drop").length + 1}`;
+      const preRoll = kind === "highlight" ? 2.5 : kind === "kickroll" ? 2 : 3.5;
+      const tailLen = kind === "highlight" ? 12 : 16;
       nextDrops.push({
         id: `manual-${kind}-${Date.now()}-${Math.round(impact * 10)}`,
         kind,
         label: data.addMarker.label?.trim() || defaultLabel,
-        startSec: Number(Math.max(0, impact - (kind === "highlight" ? 2.5 : 3.5)).toFixed(2)),
-        endSec: Number(
-          Math.min(nextAnalysis.durationSec || impact + 16, impact + (kind === "highlight" ? 12 : 16)).toFixed(2),
-        ),
+        startSec: Number(Math.max(0, impact - preRoll).toFixed(2)),
+        endSec: Number(Math.min(nextAnalysis.durationSec || impact + tailLen, impact + tailLen).toFixed(2)),
         dropImpactSec: impact,
         peakEnergy: 1,
         bpm: nextBpm,
@@ -2111,7 +2184,7 @@ export async function upsertSocialPostImpl(data: {
 
 export async function publishPostNowImpl(data: {
   postId: string;
-  platforms?: PublishablePlatform[];
+  platforms?: Array<PublishablePlatform | "instagram_story">;
 }) {
   const session = await requireSessionImpl();
   return publishSocialPostToPlatforms(data.postId, session.user.id, data.platforms);
@@ -2460,13 +2533,44 @@ export async function deleteCampaignImpl(data: { id: string; deletePosts: boolea
   if (data.deletePosts) {
     await db
       .delete(socialPosts)
-      .where(and(eq(socialPosts.campaignId, data.id), eq(socialPosts.userId, userId)));
+      .where(
+        and(
+          eq(socialPosts.campaignId, data.id),
+          eq(socialPosts.userId, userId),
+          ne(socialPosts.status, "posted"),
+        ),
+      );
   }
 
   await db
     .delete(releaseCampaigns)
     .where(and(eq(releaseCampaigns.id, data.id), eq(releaseCampaigns.userId, userId)));
 
+  return { ok: true };
+}
+
+export async function updateCampaignDetailsImpl(data: {
+  campaignId: string;
+  title: string;
+  releaseDate: string;
+  notes?: string;
+}) {
+  const session = await requireSessionImpl();
+  const parsedDate = new Date(data.releaseDate);
+  if (Number.isNaN(parsedDate.getTime())) {
+    throw new Error("Invalid release date.");
+  }
+  await db
+    .update(releaseCampaigns)
+    .set({
+      title: data.title.trim(),
+      releaseDate: parsedDate,
+      notes: data.notes?.trim() || null,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, session.user.id)),
+    );
   return { ok: true };
 }
 
@@ -2489,6 +2593,29 @@ export async function createHashtagPresetImpl(data: {
   });
 
   return { id };
+}
+
+export async function updateHashtagPresetImpl(data: {
+  id: string;
+  name: string;
+  platform: "all" | "instagram" | "tiktok" | "youtube_shorts";
+  tags: string[];
+}) {
+  const session = await requireSessionImpl();
+  await db
+    .update(hashtagPresets)
+    .set({
+      name: data.name.trim(),
+      platform: data.platform,
+      tags: data.tags.map((t) => (t.startsWith("#") ? t : `#${t}`)),
+    })
+    .where(
+      and(
+        eq(hashtagPresets.id, data.id),
+        or(eq(hashtagPresets.userId, session.user.id), isNull(hashtagPresets.userId)),
+      ),
+    );
+  return { ok: true };
 }
 
 export async function deleteHashtagPresetImpl(data: { id: string }) {
@@ -2743,7 +2870,7 @@ export async function generateVaultFillBatchImpl(data: {
     throw new Error("Select at least 1 track with master audio in Tracks & Settings.");
   }
 
-  const planned = planVaultFillBatch({
+  let planned = planVaultFillBatch({
     profile,
     tracks: tracksWithAudio,
     brollClips,
@@ -2755,8 +2882,23 @@ export async function generateVaultFillBatchImpl(data: {
     preset: data.preset ?? profile?.defaultEditPreset ?? "punchy",
   });
 
+  // If the requested horizon is full, extend search up to 60 days so users aren't blocked by a full 14-day window
   if (planned.length === 0) {
-    throw new Error("No open cadence slots available in that window.");
+    planned = planVaultFillBatch({
+      profile,
+      tracks: tracksWithAudio,
+      brollClips,
+      existingPosts,
+      slotCount: data.slotCount ?? 4,
+      horizonDays: 60,
+      vibeTags: data.vibeTags,
+      clipStyle: data.clipStyle ?? "auto",
+      preset: data.preset ?? profile?.defaultEditPreset ?? "punchy",
+    });
+  }
+
+  if (planned.length === 0) {
+    throw new Error("No open cadence slots available in the next 60 days.");
   }
 
   const chosenPlatforms: PublishablePlatform[] =

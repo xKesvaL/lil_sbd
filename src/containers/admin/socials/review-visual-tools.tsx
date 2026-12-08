@@ -63,14 +63,14 @@ export function SafeZoneOverlay({ mode }: { mode: SafeZoneMode }) {
         </div>
       </div>
 
-      {/* Bottom caption / audio marquee safe-zone */}
+      {/* Bottom caption / audio marquee safe-zone (lightened tint so native controls stay legible) */}
       <div
         className={cn(
-          "absolute inset-x-0 bottom-0 border-t border-dashed border-rose-400/60 bg-black/45",
+          "absolute inset-x-0 bottom-0 border-t border-dashed border-rose-400/65 bg-black/20",
           isTikTok ? "h-[24%]" : isIg ? "h-[22%]" : "h-[20%]",
         )}
       >
-        <span className="absolute bottom-1.5 left-2 bg-black/70 px-1.5 py-0.5 text-[0.58rem] font-semibold uppercase tracking-wider text-rose-200">
+        <span className="absolute top-1.5 left-2 bg-black/75 px-1.5 py-0.5 text-[0.58rem] font-semibold uppercase tracking-wider text-rose-200">
           Captions &amp; Audio Bar
         </span>
       </div>
@@ -97,6 +97,7 @@ export function WaveformTrimScrubber({
   startSec,
   durationSec,
   offsetSec,
+  initialOffsetSec,
   onChangeStartSec,
   onChangeDurationSec,
   onChangeOffsetSec,
@@ -106,6 +107,7 @@ export function WaveformTrimScrubber({
   startSec: number;
   durationSec: number;
   offsetSec: number | null;
+  initialOffsetSec?: number | null;
   onChangeStartSec: (next: number) => void;
   onChangeDurationSec: (next: number) => void;
   onChangeOffsetSec: (next: number) => void;
@@ -152,8 +154,27 @@ export function WaveformTrimScrubber({
 
   const handlePointerDownTrack = (e: React.PointerEvent<HTMLDivElement>) => {
     const clickedSec = secFromClientX(e.clientX);
-    const nextStart = Math.max(0, Math.min(totalDur - clampedDur, clickedSec - clampedDur / 2));
-    onChangeStartSec(Number(nextStart.toFixed(1)));
+    const nextStart = Number(
+      Math.max(0, Math.min(totalDur - clampedDur, clickedSec - clampedDur / 2)).toFixed(1),
+    );
+    onChangeStartSec(nextStart);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore in jsdom
+    }
+    setDragMode("move");
+    dragOriginRef.current = { x: e.clientX, startSec: nextStart, durationSec: clampedDur };
+  };
+
+  const handleTrackKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      const step = e.shiftKey ? 2 : 0.5;
+      const delta = e.key === "ArrowLeft" ? -step : step;
+      const nextStart = Math.max(0, Math.min(totalDur - clampedDur, clampedStart + delta));
+      onChangeStartSec(Number(nextStart.toFixed(1)));
+    }
   };
 
   const startDrag = (mode: "move" | "resize_left" | "resize_right", e: React.PointerEvent) => {
@@ -218,12 +239,16 @@ export function WaveformTrimScrubber({
       {/* Interactive Energy Waveform */}
       <div
         ref={barTrackRef}
+        role="group"
+        tabIndex={0}
+        aria-label={`Waveform trim window ${formatSec(clampedStart)} to ${formatSec(clampedEnd)}. Use left and right arrow keys to nudge start time.`}
+        onKeyDown={handleTrackKeyDown}
         onPointerDown={handlePointerDownTrack}
         onPointerMove={handleDragMove}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
-        className="relative h-14 w-full cursor-crosshair overflow-hidden border border-border/75 bg-card/75 px-0.5 select-none touch-none"
-        title="Click or drag to reposition the clip window"
+        className="relative h-16 w-full cursor-crosshair overflow-hidden border border-border/75 bg-card/75 px-0.5 select-none touch-none focus-visible:ring-2 focus-visible:ring-violet-400/70 focus-visible:outline-none"
+        title="Click or drag to reposition the clip window (Arrow keys ±0.5s, Shift+Arrow ±2s)"
       >
         <div className="flex h-full w-full items-end gap-[2px] py-1">
           {bars.map((amp, idx) => {
@@ -232,6 +257,7 @@ export function WaveformTrimScrubber({
             return (
               <div
                 key={idx}
+                aria-hidden="true"
                 className={cn(
                   "flex-1 transition-colors",
                   inside ? "bg-violet-400" : "bg-muted-foreground/30",
@@ -255,13 +281,22 @@ export function WaveformTrimScrubber({
                 e.stopPropagation();
                 onSnapDrop(Math.max(0, Number((drop.dropImpactSec - 3.5).toFixed(1))));
               }}
+              aria-label={`Snap to ${drop.label} (${formatSec(drop.dropImpactSec)})`}
               title={`Snap to ${drop.label} (${formatSec(drop.dropImpactSec)})`}
               style={{ left: `${pct}%` }}
-              className="group absolute inset-y-0 z-20 -ml-1.5 flex w-3 cursor-pointer flex-col items-center"
+              className="group absolute inset-y-0 z-20 -ml-2.5 flex w-5 cursor-pointer flex-col items-center focus-visible:ring-2 focus-visible:ring-violet-400/70 focus-visible:outline-none"
             >
               <span
+                aria-hidden="true"
                 className={cn(
-                  "h-full w-0.5 transition-colors",
+                  "mt-0.5 size-2 shrink-0 rotate-45 border border-black/60",
+                  isMainDrop ? "bg-amber-400" : "bg-fuchsia-400",
+                )}
+              />
+              <span
+                aria-hidden="true"
+                className={cn(
+                  "flex-1 w-0.5 transition-colors",
                   isMainDrop
                     ? "bg-amber-400/90 group-hover:bg-amber-300"
                     : "bg-fuchsia-400/80 group-hover:bg-fuchsia-300",
@@ -280,64 +315,88 @@ export function WaveformTrimScrubber({
           <div
             onPointerDown={(e) => startDrag("resize_left", e)}
             title="Drag left edge to trim start"
-            className="absolute inset-y-0 -left-1.5 w-3 cursor-ew-resize"
-          />
+            className="absolute inset-y-0 -left-3 flex w-6 cursor-ew-resize items-center justify-center"
+          >
+            <span
+              aria-hidden="true"
+              className="h-6 w-1.5 border border-black/50 bg-violet-200 shadow-sm"
+            />
+          </div>
           <div
             onPointerDown={(e) => startDrag("resize_right", e)}
             title="Drag right edge to trim length"
-            className="absolute inset-y-0 -right-1.5 w-3 cursor-ew-resize"
-          />
+            className="absolute inset-y-0 -right-3 flex w-6 cursor-ew-resize items-center justify-center"
+          >
+            <span
+              aria-hidden="true"
+              className="h-6 w-1.5 border border-black/50 bg-violet-200 shadow-sm"
+            />
+          </div>
         </div>
       </div>
 
       {/* Sync Offset Fine-Nudge Stepper */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[0.68rem]">
-        <div className="flex flex-wrap items-center gap-1">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
           <span className="text-muted-foreground">Sync Nudge:</span>
           <Button
             type="button"
-            size="xs"
+            size="sm"
             variant="outline"
-            className="h-6 px-1.5 font-mono text-[0.65rem]"
+            className="h-8 px-2 font-mono text-xs"
             onClick={() => nudgeOffset(-0.1)}
           >
             -100ms
           </Button>
           <Button
             type="button"
-            size="xs"
+            size="sm"
             variant="outline"
-            className="h-6 px-1.5 font-mono text-[0.65rem]"
+            className="h-8 px-2 font-mono text-xs"
             onClick={() => nudgeOffset(-0.05)}
           >
-            <IconMinus className="size-2.5" />
+            <IconMinus className="size-3" />
             50ms
           </Button>
-          <span className="border border-border/65 bg-card/60 px-2 py-0.5 font-mono text-foreground">
+          <span className="border border-border/65 bg-card/60 px-2.5 py-1 font-mono text-foreground">
             {offsetSec !== null && Number.isFinite(offsetSec) ? `${offsetSec.toFixed(2)}s` : "Auto"}
           </span>
           <Button
             type="button"
-            size="xs"
+            size="sm"
             variant="outline"
-            className="h-6 px-1.5 font-mono text-[0.65rem]"
+            className="h-8 px-2 font-mono text-xs"
             onClick={() => nudgeOffset(0.05)}
           >
-            <IconPlus className="size-2.5" />
+            <IconPlus className="size-3" />
             50ms
           </Button>
           <Button
             type="button"
-            size="xs"
+            size="sm"
             variant="outline"
-            className="h-6 px-1.5 font-mono text-[0.65rem]"
+            className="h-8 px-2 font-mono text-xs"
             onClick={() => nudgeOffset(0.1)}
           >
             +100ms
           </Button>
+          {offsetSec !== null &&
+          initialOffsetSec !== undefined &&
+          initialOffsetSec !== null &&
+          Math.abs(offsetSec - initialOffsetSec) > 0.005 ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-8 px-2 text-xs text-muted-foreground hover:text-foreground"
+              onClick={() => onChangeOffsetSec(Number(initialOffsetSec.toFixed(2)))}
+            >
+              Reset
+            </Button>
+          ) : null}
         </div>
 
-        <span className="text-[0.64rem] text-muted-foreground">
+        <span className="text-xs text-muted-foreground">
           Gold = Drop · Pink = Kick Switch
         </span>
       </div>
@@ -453,25 +512,67 @@ export function CoverFramePicker({
       </div>
 
       {/* Optional 1:1 Grid-Safe Cover Title */}
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          aria-label="Optional cover title text"
-          value={coverTitle}
-          onChange={(e) => setCoverTitle(e.target.value)}
-          placeholder="Optional clean cover title (centered in IG 1:1 grid crop)..."
-          className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
-        />
-        {currentCoverOffsetSec !== undefined ? (
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            type="text"
+            aria-label="Optional cover title text"
+            value={coverTitle}
+            onChange={(e) => setCoverTitle(e.target.value)}
+            placeholder="Optional clean cover title (centered in IG 1:1 grid crop)..."
+            className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+          />
           <Button
             type="button"
-            size="xs"
+            size="sm"
             variant="outline"
             disabled={savingOffset !== null}
-            onClick={() => void applyCoverAtOffset(currentCoverOffsetSec)}
+            onClick={() => void applyCoverAtOffset(currentCoverOffsetSec ?? 0)}
           >
-            Apply Title
+            {savingOffset !== null ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
+            <span>
+              {currentCoverOffsetSec !== undefined
+                ? "Apply Title"
+                : "Apply Title (0.0s)"}
+            </span>
           </Button>
+        </div>
+        {currentCoverOffsetSec === undefined ? (
+          <p className="text-xs text-muted-foreground">
+            Pick a frame below, click Use Current Frame, or apply directly to 0.0s.
+          </p>
+        ) : null}
+
+        {coverTitle.trim() && (currentThumbnailUrl || candidates[0]?.url) ? (
+          <div className="flex items-center gap-3 border border-border/65 bg-card/45 p-2">
+            <div className="relative aspect-9/16 w-16 shrink-0 overflow-hidden border border-border/80 bg-black">
+              <img
+                src={
+                  candidates.find(
+                    (c) =>
+                      currentCoverOffsetSec !== undefined &&
+                      Math.abs(currentCoverOffsetSec - c.offsetSec) < 0.15,
+                  )?.url ||
+                  currentThumbnailUrl ||
+                  candidates[0]?.url
+                }
+                alt="1:1 Grid cover preview"
+                className="size-full object-cover"
+              />
+              <div className="pointer-events-none absolute inset-x-0 top-[21.875%] bottom-[21.875%] flex items-center justify-center border-y border-violet-300/80 bg-black/35 px-1 text-center">
+                <span className="line-clamp-3 text-[0.55rem] font-extrabold tracking-tight text-white uppercase drop-shadow-[0_1px_4px_rgba(0,0,0,0.95)]">
+                  {coverTitle.trim()}
+                </span>
+              </div>
+            </div>
+            <div className="min-w-0 space-y-0.5 text-xs">
+              <p className="font-semibold text-foreground">IG 1:1 Profile Grid Preview</p>
+              <p className="text-muted-foreground">
+                Title sits centered inside the violet 1:1 crop guide so it stays legible on your
+                Instagram grid.
+              </p>
+            </div>
+          </div>
         ) : null}
       </div>
 

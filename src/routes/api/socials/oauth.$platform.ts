@@ -33,9 +33,26 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
         }
 
         const url = new URL(request.url);
+        const oauthError =
+          url.searchParams.get("error_description") ||
+          url.searchParams.get("error_reason") ||
+          url.searchParams.get("error");
         const code = url.searchParams.get("code");
         const baseUrl = getBaseUrl(request);
         const redirectUri = `${baseUrl}/api/socials/oauth/${rawPlatform}`;
+
+        // Handle provider cancellation / access_denied before initiating a new redirect (prevents infinite loop)
+        if (oauthError) {
+          const msg = encodeURIComponent(
+            oauthError === "access_denied"
+              ? "Authorization was cancelled or denied by the provider."
+              : oauthError,
+          );
+          return Response.redirect(
+            `${baseUrl}/admin/socials/settings?section=channels&oauth_error=${msg}`,
+            302,
+          );
+        }
 
         // ------------------------------------------------------------------
         // Step 1: Initiate OAuth Redirect (when ?code is not present)
@@ -147,9 +164,14 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
             tokenUrl.searchParams.set("code", code!);
 
             const shortRes = await fetch(tokenUrl.toString());
-            const shortJson = (await shortRes.json()) as { access_token?: string };
+            const shortJson = (await shortRes.json()) as {
+              access_token?: string;
+              error?: { message?: string };
+            };
             if (!shortJson.access_token) {
-              throw new Error("Failed to exchange Meta OAuth code");
+              throw new Error(
+                shortJson.error?.message || "Failed to exchange Meta OAuth code",
+              );
             }
 
             // Exchange for 60-day long-lived token
@@ -317,10 +339,16 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
               refresh_token?: string;
               expires_in?: number;
               scope?: string;
+              error?: string;
+              error_description?: string;
             };
 
             if (!tokenJson.access_token) {
-              throw new Error("Google OAuth token exchange failed");
+              throw new Error(
+                tokenJson.error_description ||
+                  tokenJson.error ||
+                  "Google OAuth token exchange failed",
+              );
             }
 
             const chanRes = await fetch(
@@ -364,7 +392,7 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
           }
 
           return Response.redirect(
-            `${baseUrl}/admin/socials/settings?connected=${rawPlatform}`,
+            `${baseUrl}/admin/socials/settings?section=channels&connected=${rawPlatform}`,
             302,
           );
         } catch (err) {
@@ -372,7 +400,7 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
             err instanceof Error ? err.message : "OAuth connection failed",
           );
           return Response.redirect(
-            `${baseUrl}/admin/socials/settings?oauth_error=${msg}`,
+            `${baseUrl}/admin/socials/settings?section=channels&oauth_error=${msg}`,
             302,
           );
         }

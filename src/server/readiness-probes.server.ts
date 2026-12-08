@@ -57,7 +57,7 @@ export interface StudioReminder {
   title: string;
   detail: string;
   targetTab: "create" | "queue" | "vault" | "releases" | "settings";
-  targetSection?: "catalog" | "channels" | "cadence" | "system";
+  targetSection?: "catalog" | "tracks" | "channels" | "cadence" | "system";
   ctaLabel: string;
 }
 
@@ -716,22 +716,24 @@ export function buildStudioSetupReminders(input: {
       severity: "action",
       title: "Import your Lil SBD track catalog",
       detail: "Sync tracks from lilsbd.com so Auto-Edit, Smart Links, and Release Rollouts know your BPMs, collabs, and masters.",
-      targetTab: "settings",
-      targetSection: "catalog",
+      targetTab: "releases",
+      targetSection: "tracks",
       ctaLabel: "Open Catalog",
     });
   } else {
     const unanalyzedWithAudio = input.catalog.filter(
-      (t) => (t.masterAudioPath || t.audioPreviewUrl) && !t.audioAnalysis,
+      (t) =>
+        (t.masterAudioPath || t.audioPreviewUrl) &&
+        (!t.audioAnalysis || (t.audioAnalysis.version ?? 1) < 2),
     );
     if (unanalyzedWithAudio.length > 0) {
       reminders.push({
         id: "rem-analyze-tracks",
         severity: "action",
-        title: `${unanalyzedWithAudio.length} track${unanalyzedWithAudio.length === 1 ? "" : "s"} not analyzed yet`,
+        title: `${unanalyzedWithAudio.length} track${unanalyzedWithAudio.length === 1 ? "" : "s"} need Audio Brain v2`,
         detail: "Run Audio Brain v2 so beat-sync, waveform trim markers, and Fill Next 2 Weeks know every drop & kick switch.",
-        targetTab: "settings",
-        targetSection: "catalog",
+        targetTab: "releases",
+        targetSection: "tracks",
         ctaLabel: "Analyze Catalog",
       });
     }

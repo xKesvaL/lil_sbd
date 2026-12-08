@@ -217,6 +217,7 @@ export const createAutoEditPostServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       catalogItemId: z.string().min(1),
+      existingPostId: z.string().min(1).optional(),
       rawClip: rawClipInputSchema.optional(),
       rawClips: z.array(rawClipInputSchema).min(1).max(6).optional(),
       preset: z.enum(["subtle", "punchy", "hard"]).optional(),
@@ -587,7 +588,7 @@ export const publishPostNowServerFn = createServerFn({ method: "POST" })
     z.object({
       postId: z.string(),
       platforms: z
-        .array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"]))
+        .array(z.enum(["instagram_reels", "tiktok", "youtube_shorts", "instagram_story"]))
         .optional(),
     }),
   )
@@ -595,7 +596,7 @@ export const publishPostNowServerFn = createServerFn({ method: "POST" })
     const { publishPostNowImpl } = await import("./socials.server");
     return publishPostNowImpl({
       postId: data.postId,
-      platforms: data.platforms as PublishablePlatform[] | undefined,
+      platforms: data.platforms as Array<PublishablePlatform | "instagram_story"> | undefined,
     });
   });
 
@@ -738,6 +739,20 @@ export const deleteCampaignServerFn = createServerFn({ method: "POST" })
     return deleteCampaignImpl(data);
   });
 
+export const updateCampaignDetailsServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      campaignId: z.string().min(1),
+      title: z.string().min(1).max(120),
+      releaseDate: z.string().min(1),
+      notes: z.string().max(1000).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateCampaignDetailsImpl } = await import("./socials.server");
+    return updateCampaignDetailsImpl(data);
+  });
+
 // ============================================================================
 // 7. Hashtag Preset Management
 // ============================================================================
@@ -753,6 +768,20 @@ export const createHashtagPresetServerFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const { createHashtagPresetImpl } = await import("./socials.server");
     return createHashtagPresetImpl(data);
+  });
+
+export const updateHashtagPresetServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      platform: z.enum(["all", "instagram", "tiktok", "youtube_shorts"]).default("all"),
+      tags: z.array(z.string()).min(1),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { updateHashtagPresetImpl } = await import("./socials.server");
+    return updateHashtagPresetImpl(data);
   });
 
 export const deleteHashtagPresetServerFn = createServerFn({ method: "POST" })

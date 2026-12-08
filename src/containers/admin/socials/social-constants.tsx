@@ -94,7 +94,7 @@ export const PLATFORM_META: Record<
     Icon: IconBrandInstagram,
     badgeClass: "border-pink-500/40 bg-pink-500/15 text-pink-300",
     optimalHashtagCount: [3, 6],
-    publishModeHint: "100% Public Auto-Publish (Graph API)",
+    publishModeHint: "Auto-publishes directly to Instagram Reels",
   },
   tiktok: {
     label: "TikTok",
@@ -102,7 +102,7 @@ export const PLATFORM_META: Record<
     Icon: IconBrandTiktok,
     badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
     optimalHashtagCount: [3, 5],
-    publishModeHint: "Auto-Push to TikTok Inbox / Direct Post",
+    publishModeHint: "Pushes to TikTok inbox or direct post",
   },
   youtube_shorts: {
     label: "YouTube Shorts",
@@ -110,7 +110,7 @@ export const PLATFORM_META: Record<
     Icon: IconBrandYoutube,
     badgeClass: "border-red-500/40 bg-red-500/15 text-red-300",
     optimalHashtagCount: [3, 5],
-    publishModeHint: "Resumable Auto-Upload (#Shorts)",
+    publishModeHint: "Auto-uploads as a YouTube Short",
   },
   instagram_carousel: {
     label: "Instagram Carousel",
@@ -126,9 +126,19 @@ export const PLATFORM_META: Record<
     Icon: IconBrandInstagram,
     badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-300",
     optimalHashtagCount: [0, 2],
-    publishModeHint: "Manual Story",
+    publishModeHint: "Publishes or schedules as a 9:16 IG Story",
   },
 };
+
+export function resolveDisplayPlatforms(platforms: SocialPlatform[]): SocialPlatform[] {
+  if (platforms.includes("instagram_story")) {
+    return ["instagram_story"];
+  }
+  const publishable = platforms.filter((p) =>
+    PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform),
+  );
+  return publishable.length > 0 ? publishable : platforms;
+}
 
 export const DELIVERY_STATUS_META: Record<
   DeliveryStatus,
@@ -144,7 +154,7 @@ export const DELIVERY_STATUS_META: Record<
     badgeClass: "border-border/60 bg-background/60 text-muted-foreground",
   },
   scheduled: {
-    label: "Pre-Programmed",
+    label: "Scheduled",
     dotClass: "bg-amber-400",
     badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-200",
   },
@@ -205,7 +215,7 @@ export const STATUS_COLUMNS: Array<{
   {
     id: "ready",
     label: "Ready / Scheduled",
-    description: "Video attached & pre-programmed to post",
+    description: "Video attached & scheduled to post",
     dotClass: "bg-emerald-400",
     badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     Icon: IconBolt,
@@ -249,7 +259,7 @@ export const PILLAR_META: Record<
     Icon: IconBolt,
   },
   course_funnel: {
-    label: "Studio Breakdown",
+    label: "Production Workflow",
     badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     Icon: IconBooks,
   },
@@ -270,6 +280,160 @@ export const IDEA_CATEGORY_LABELS: Record<IdeaCategory, string> = {
 };
 
 export type SettingsSection = "catalog" | "channels" | "cadence" | "system";
+export type ReleasesSection = "tracks" | "rollouts" | "stories" | "links";
+
+export function getStudioTimeZone(timeZone?: string | null): string {
+  const tz = (timeZone || "Europe/Paris").trim();
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return tz;
+  } catch {
+    return "Europe/Paris";
+  }
+}
+
+export function getBrowserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+export function isBrowserTimezoneDifferent(studioTz?: string | null): boolean {
+  const target = getStudioTimeZone(studioTz);
+  const browser = getBrowserTimeZone();
+  return target !== browser;
+}
+
+export function getStudioDateKey(dateLike?: Date | string | null, timeZone?: string | null): string {
+  if (!dateLike) return "";
+  const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
+  if (Number.isNaN(d.getTime())) return "";
+  const tz = getStudioTimeZone(timeZone);
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  } catch {
+    return d.toISOString().slice(0, 10);
+  }
+}
+
+export function formatStudioDateTime(
+  dateLike?: Date | string | null,
+  timeZone?: string | null,
+): string {
+  if (!dateLike) return "Unscheduled";
+  const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
+  if (Number.isNaN(d.getTime())) return "Unscheduled";
+  const tz = getStudioTimeZone(timeZone);
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone: tz,
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
+
+export function formatStudioDateShort(
+  dateLike?: Date | string | null,
+  timeZone?: string | null,
+): string {
+  if (!dateLike) return "TBD";
+  const d =
+    typeof dateLike === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateLike)
+      ? new Date(`${dateLike}T12:00:00.000Z`)
+      : new Date(dateLike);
+  if (Number.isNaN(d.getTime())) return "TBD";
+  const tz = getStudioTimeZone(timeZone);
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone: tz,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(d);
+}
+
+export function formatStudioTime(
+  dateLike?: Date | string | null,
+  timeZone?: string | null,
+): string {
+  if (!dateLike) return "";
+  const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
+  if (Number.isNaN(d.getTime())) return "";
+  const tz = getStudioTimeZone(timeZone);
+  return new Intl.DateTimeFormat(undefined, {
+    timeZone: tz,
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(d);
+}
+
+export function formatStudioInputDateTime(
+  dateLike?: Date | string | null,
+  timeZone?: string | null,
+): string {
+  if (!dateLike) return "";
+  const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
+  if (Number.isNaN(d.getTime())) return "";
+  const tz = getStudioTimeZone(timeZone);
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).formatToParts(d);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  const hour = get("hour") === "24" ? "00" : get("hour");
+  return `${get("year")}-${get("month")}-${get("day")}T${hour}:${get("minute")}`;
+}
+
+export function parseStudioDateTimeLocalToIso(
+  localValue: string,
+  timeZone?: string | null,
+): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(localValue.trim());
+  if (!match) return null;
+  const [, yStr, mStr, dStr, hStr, minStr] = match;
+  const tz = getStudioTimeZone(timeZone);
+  const desiredUtcMs = Date.UTC(
+    Number(yStr),
+    Number(mStr) - 1,
+    Number(dStr),
+    Number(hStr),
+    Number(minStr),
+    0,
+  );
+  // Iteratively resolve offset in target timezone
+  let guess = desiredUtcMs;
+  for (let i = 0; i < 3; i++) {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(guess));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
+    const hr = get("hour") === 24 ? 0 : get("hour");
+    const renderedMs = Date.UTC(get("year"), get("month") - 1, get("day"), hr, get("minute"), 0);
+    const diff = desiredUtcMs - renderedMs;
+    if (diff === 0) break;
+    guess += diff;
+  }
+  return new Date(guess).toISOString();
+}
 
 export const JOB_TYPE_LABELS: Record<string, string> = {
   render_video: "Video Render",
@@ -377,11 +541,11 @@ export const BROLL_VIBE_LIST: BrollVibeTag[] = [
 
 export const BROLL_ENERGY_META: Record<BrollEnergyLevel, { label: string; badgeClass: string }> = {
   low: {
-    label: "Chill",
+    label: "Low / Chill",
     badgeClass: "border-slate-500/45 bg-slate-500/15 text-slate-300",
   },
   medium: {
-    label: "Mid",
+    label: "Medium",
     badgeClass: "border-amber-400/45 bg-amber-500/15 text-amber-200",
   },
   high: {

@@ -46,7 +46,9 @@ vi.mock("#/server/socials", () => ({
   testSocialConnectionServerFn: vi.fn(),
   toggleCampaignChecklistItemServerFn: vi.fn(),
   updateArtistProfileServerFn: vi.fn(),
+  updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
+  updateHashtagPresetServerFn: vi.fn(),
   updateTrackAudioMetadataServerFn: vi.fn(),
   updateTrackReleaseMetaServerFn: vi.fn(),
   upsertCatalogItemServerFn: vi.fn(),
@@ -165,7 +167,7 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     expect(onChange).toHaveBeenCalledWith("b");
   });
 
-  it("renders ReleasesTab with working populated Track, Badge, and Style selects plus Rollout & Collab dialogs", async () => {
+  it("renders ReleasesTab sub-tabs with populated Story Studio selects, Smart Links directory, and Rollout dialog", async () => {
     render(
       <ReleasesTab
         profile={MOCK_PROFILE}
@@ -177,18 +179,17 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
       />,
     );
 
-    // Every <select> in the Promo Story Studio must have real <option> items (regression guard!)
-    const selects = document.querySelectorAll("select");
-    expect(selects.length).toBeGreaterThanOrEqual(3);
-    const trackSelect = selects[0] as HTMLSelectElement;
-    const badgeSelect = selects[1] as HTMLSelectElement;
-    const styleSelect = selects[2] as HTMLSelectElement;
+    // Switch to Promo Stories sub-tab and verify all selects have real <option> items
+    fireEvent.click(screen.getByRole("tab", { name: /Promo Stories/i }));
+    const trackSelect = screen.getByLabelText("Track") as HTMLSelectElement;
+    const badgeSelect = screen.getByLabelText("Release Badge") as HTMLSelectElement;
+    const styleSelect = screen.getByLabelText("Visual Style") as HTMLSelectElement;
 
     expect(trackSelect.options.length).toBe(2);
     expect(trackSelect.options[0]?.textContent).toContain("PHONKYZAAG");
     expect(trackSelect.options[1]?.textContent).toContain("PARTY STARTED");
 
-    expect(badgeSelect.options.length).toBeGreaterThanOrEqual(5);
+    expect(badgeSelect.options.length).toBeGreaterThanOrEqual(6);
     expect(styleSelect.options.length).toBe(3);
 
     // Changing selects updates state without throwing
@@ -201,11 +202,16 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     fireEvent.change(styleSelect, { target: { value: "raw_violet" } });
     expect(styleSelect.value).toBe("raw_violet");
 
-    // Smart Link directory displays both tracks, free bootleg badge, and collaborator handle
+    // Switch to Smart Links & Collabs sub-tab and verify directory details
+    fireEvent.click(screen.getByRole("tab", { name: /Smart Links & Collabs/i }));
     expect(screen.getByText("PHONKYZAAG")).toBeTruthy();
     expect(screen.getByText("PARTY STARTED")).toBeTruthy();
     expect(screen.getByText("@infliction_nl")).toBeTruthy();
     expect(screen.getByText("Free Bootleg / Tool")).toBeTruthy();
+
+    // Switch to Tracks & Audio Brain sub-tab and verify catalog renders inside Music & Releases
+    fireEvent.click(screen.getByRole("tab", { name: /Tracks & Audio Brain/i }));
+    expect(screen.getByText("Tracks & Audio Brain (2)")).toBeTruthy();
 
     // Open New Release Rollout dialog and verify its track select is also populated
     fireEvent.click(screen.getByRole("button", { name: /New Release Rollout/i }));
@@ -215,6 +221,62 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     const dialogSelects = document.querySelectorAll("[role='dialog'] select");
     expect(dialogSelects.length).toBe(1);
     expect((dialogSelects[0] as HTMLSelectElement).options.length).toBe(3); // standalone + 2 tracks
+  });
+
+  it("guards Promo Story publishing when Track changes after generating a Story preview", async () => {
+    mockGeneratePromoStory.mockResolvedValue({
+      asset: {
+        id: "story-1",
+        url: "/stories/phonkyzaag.png",
+        storageKey: "stories/phonkyzaag.png",
+        badgeText: "OUT NOW",
+        themeVariant: "dark_purple",
+        createdAt: NOW.toISOString(),
+      },
+    });
+
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={MOCK_CAMPAIGNS}
+        posts={[]}
+        connections={[
+          {
+            id: "conn-ig",
+            platform: "instagram_reels",
+            accountName: "@lilsbd",
+            externalAccountId: "ig-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: {},
+            updatedAt: NOW,
+          },
+        ]}
+        activeSection="stories"
+        onRefresh={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Generate 9:16 Story Card/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publish IG Story Now/i })).toBeTruthy();
+    });
+    expect(
+      (screen.getByRole("button", { name: /Publish IG Story Now/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Switching Track makes the preview stale and disables publishing until regenerated
+    fireEvent.change(screen.getByLabelText("Track"), { target: { value: "track-2" } });
+    expect(screen.getByText(/Preview is for/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /Publish IG Story Now/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: /Schedule Story/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
   });
 
   it("renders TracksSettingsTab System tab with honest Untested states, Setup Reminders, and live probe updates", async () => {

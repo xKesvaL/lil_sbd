@@ -6,7 +6,6 @@ import {
   IconCheck,
   IconDisc,
   IconEdit,
-  IconFlame,
   IconFolder,
   IconHistory,
   IconLoader2,
@@ -48,8 +47,10 @@ import {
   BROLL_VIBE_LIST,
   BROLL_VIBE_META,
   formatRelativeTime,
+  formatStudioDateTime,
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
+  type ReleasesSection,
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
@@ -64,7 +65,10 @@ interface BrollVaultTabProps {
   openSlotsNext14Days: string[];
   connections: SafeSocialConnection[];
   onRefresh: () => Promise<void>;
-  onNavigateTab: (tab: "create" | "queue" | "releases" | "settings", section?: SettingsSection) => void;
+  onNavigateTab: (
+    tab: "create" | "queue" | "releases" | "settings",
+    section?: SettingsSection | ReleasesSection,
+  ) => void;
 }
 
 const PRESET_LABELS: Record<EditPreset, string> = {
@@ -86,18 +90,6 @@ function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function formatSlotShort(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 function resolveVaultVideoUrl(storageKey: string): string {
@@ -141,12 +133,11 @@ function VaultClipCard({
   const energy = (clip.energyLevel || "high") as BrollEnergyLevel;
 
   const toggleTag = async (tag: BrollVibeTag) => {
-    const next = tags.includes(tag)
-      ? tags.length > 1
-        ? tags.filter((t) => t !== tag)
-        : tags
-      : [...tags, tag];
-    if (next.length === tags.length && next.every((t, i) => t === tags[i])) return;
+    if (tags.includes(tag) && tags.length <= 1) {
+      toast.info("Keep at least 1 vibe tag on each Vault clip.");
+      return;
+    }
+    const next = tags.includes(tag) ? tags.filter((t) => t !== tag) : [...tags, tag];
     setIsUpdating(true);
     try {
       await updateBrollClipServerFn({ data: { id: clip.id, tags: next } });
@@ -158,9 +149,8 @@ function VaultClipCard({
     }
   };
 
-  const cycleEnergy = async () => {
-    const order: BrollEnergyLevel[] = ["high", "medium", "low"];
-    const next = order[(order.indexOf(energy) + 1) % order.length]!;
+  const setEnergyLevel = async (next: BrollEnergyLevel) => {
+    if (next === energy) return;
     setIsUpdating(true);
     try {
       await updateBrollClipServerFn({ data: { id: clip.id, energyLevel: next } });
@@ -197,15 +187,25 @@ function VaultClipCard({
         {/* Preview Media */}
         <div className="relative overflow-hidden border border-border/80 bg-black">
           {isPlaying ? (
-            <video
-              src={resolveVaultVideoUrl(clip.storageKey)}
-              controls
-              autoPlay
-              loop
-              muted
-              playsInline
-              className="aspect-9/16 max-h-[260px] w-full object-contain"
-            />
+            <>
+              <video
+                src={resolveVaultVideoUrl(clip.storageKey)}
+                controls
+                autoPlay
+                loop
+                playsInline
+                className="aspect-9/16 max-h-[260px] w-full object-contain"
+              />
+              <button
+                type="button"
+                onClick={() => setIsPlaying(false)}
+                aria-label="Close video preview"
+                title="Close preview"
+                className="absolute top-2 right-2 z-20 flex size-8 cursor-pointer items-center justify-center border border-white/25 bg-black/80 text-white hover:bg-black"
+              >
+                <IconX className="size-4" />
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -242,18 +242,20 @@ function VaultClipCard({
             ) : null}
           </div>
 
-          <div className="pointer-events-none absolute top-2 right-2">
-            <span
-              className={cn(
-                "border px-1.5 py-0.5 text-[0.64rem] font-semibold",
-                (clip.usageCount ?? 0) === 0
-                  ? "border-emerald-500/45 bg-emerald-950/85 text-emerald-200"
-                  : "border-white/15 bg-black/75 text-white/90",
-              )}
-            >
-              {(clip.usageCount ?? 0) === 0 ? "Fresh" : `Used ${clip.usageCount}×`}
-            </span>
-          </div>
+          {!isPlaying ? (
+            <div className="pointer-events-none absolute top-2 right-2">
+              <span
+                className={cn(
+                  "border px-1.5 py-0.5 text-[0.64rem] font-semibold",
+                  (clip.usageCount ?? 0) === 0
+                    ? "border-emerald-500/45 bg-emerald-950/85 text-emerald-200"
+                    : "border-white/15 bg-black/75 text-white/90",
+                )}
+              >
+                {(clip.usageCount ?? 0) === 0 ? "Fresh" : `Used ${clip.usageCount}×`}
+              </span>
+            </div>
+          ) : null}
         </div>
 
         {/* Label & Delete Header */}
@@ -262,6 +264,7 @@ function VaultClipCard({
             <div className="flex min-w-0 flex-1 items-center gap-1">
               <input
                 type="text"
+                aria-label="Clip name"
                 value={labelDraft}
                 onChange={(e) => setLabelDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -272,20 +275,26 @@ function VaultClipCard({
                   }
                 }}
                 autoFocus
-                className="h-7 min-w-0 flex-1 border border-violet-400 bg-background/90 px-2 text-xs text-foreground focus:outline-none"
+                className="h-8 min-w-0 flex-1 border border-violet-400 bg-background/90 px-2 text-xs text-foreground focus:outline-none"
               />
-              <Button size="icon-xs" disabled={isUpdating} onClick={() => void saveLabel()}>
-                <IconCheck className="size-3" />
+              <Button
+                size="icon-sm"
+                aria-label="Save clip name"
+                disabled={isUpdating}
+                onClick={() => void saveLabel()}
+              >
+                <IconCheck className="size-3.5" />
               </Button>
               <Button
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost"
+                aria-label="Cancel rename"
                 onClick={() => {
                   setLabelDraft(clip.label || clip.fileName);
                   setIsEditingLabel(false);
                 }}
               >
-                <IconX className="size-3" />
+                <IconX className="size-3.5" />
               </Button>
             </div>
           ) : (
@@ -296,7 +305,7 @@ function VaultClipCard({
               >
                 {clip.label || clip.fileName}
               </p>
-              <p className="truncate text-[0.68rem] text-muted-foreground">
+              <p className="truncate text-xs text-muted-foreground">
                 {formatBytes(clip.sizeBytes)}
                 {clip.lastUsedAt ? ` • Used ${formatRelativeTime(clip.lastUsedAt)}` : " • Unused"}
               </p>
@@ -304,9 +313,9 @@ function VaultClipCard({
           )}
 
           {!isEditingLabel ? (
-            <div className="flex shrink-0 items-center gap-0.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               <Button
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost"
                 aria-label="Rename clip"
                 title="Rename clip"
@@ -315,16 +324,17 @@ function VaultClipCard({
                   setIsEditingLabel(true);
                 }}
               >
-                <IconEdit className="size-3.5" />
+                <IconEdit className="size-4" />
               </Button>
               <Button
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost"
                 aria-label="Delete vault clip"
                 title="Delete from Vault"
                 onClick={() => onRequestDelete(clip)}
+                className="hover:bg-destructive/15"
               >
-                <IconTrash className="size-3.5 text-destructive" />
+                <IconTrash className="size-4 text-destructive" />
               </Button>
             </div>
           ) : null}
@@ -334,19 +344,21 @@ function VaultClipCard({
         <div className="flex flex-wrap items-center gap-1">
           {BROLL_VIBE_LIST.map((tag) => {
             const active = tags.includes(tag);
+            const isLastActive = active && tags.length <= 1;
             const meta = BROLL_VIBE_META[tag];
             return (
               <button
                 key={tag}
                 type="button"
+                aria-pressed={active}
                 disabled={isUpdating}
                 onClick={() => void toggleTag(tag)}
-                title={meta.hint}
+                title={isLastActive ? "Keep at least 1 vibe tag" : meta.hint}
                 className={cn(
-                  "cursor-pointer border px-1.5 py-0.5 text-[0.65rem] font-medium transition-colors disabled:opacity-50",
+                  "min-h-7 cursor-pointer border px-2 py-0.5 text-xs font-medium transition-colors disabled:opacity-50",
                   active
                     ? meta.badgeClass
-                    : "border-border/50 bg-background/40 text-muted-foreground/75 hover:border-border hover:text-foreground",
+                    : "border-border/50 bg-background/40 text-muted-foreground/80 hover:border-border hover:text-foreground",
                 )}
               >
                 {meta.label}
@@ -356,25 +368,44 @@ function VaultClipCard({
         </div>
       </div>
 
-      {/* Footer: Energy Level Toggle */}
-      <div className="flex items-center justify-between border-t border-border/50 pt-2 text-[0.68rem]">
+      {/* Footer: Explicit 3-Segment Energy Control */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs">
         <span className="inline-flex items-center gap-1 text-emerald-300/90">
           <IconShieldCheck className="size-3.5" />
           <span>Protected</span>
         </span>
-        <button
-          type="button"
-          disabled={isUpdating}
-          onClick={() => void cycleEnergy()}
-          title="Click to cycle energy level"
-          className={cn(
-            "inline-flex cursor-pointer items-center gap-1 border px-2 py-0.5 text-[0.65rem] font-semibold transition-colors",
-            BROLL_ENERGY_META[energy].badgeClass,
-          )}
+        <div
+          role="group"
+          aria-label="Clip energy level"
+          className="inline-flex border border-border/65 bg-background/60 p-0.5"
         >
-          <IconFlame className="size-3" />
-          <span>{BROLL_ENERGY_META[energy].label}</span>
-        </button>
+          {(
+            [
+              { id: "high", label: "High" },
+              { id: "medium", label: "Mid" },
+              { id: "low", label: "Chill" },
+            ] as const
+          ).map((lvl) => {
+            const active = energy === lvl.id;
+            return (
+              <button
+                key={lvl.id}
+                type="button"
+                aria-pressed={active}
+                disabled={isUpdating}
+                onClick={() => void setEnergyLevel(lvl.id)}
+                className={cn(
+                  "min-h-7 cursor-pointer px-2 text-xs font-semibold transition-colors disabled:opacity-50",
+                  active
+                    ? BROLL_ENERGY_META[lvl.id].badgeClass
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {lvl.label}
+              </button>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -414,6 +445,9 @@ export function BrollVaultTab({
     return fromProfile.length > 0 ? fromProfile : ["youtube_shorts", "instagram_reels", "tiktok"];
   });
   const [isGenerating, setIsGenerating] = useState(false);
+  const [trackSearch, setTrackSearch] = useState("");
+  const [showAllTracks, setShowAllTracks] = useState(false);
+  const [lastQueuedBanner, setLastQueuedBanner] = useState<string | null>(null);
 
   // Vault Upload state
   const [uploadTags, setUploadTags] = useState<BrollVibeTag[]>(["rave"]);
@@ -421,6 +455,9 @@ export function BrollVaultTab({
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState("");
+  const [uploadResults, setUploadResults] = useState<
+    Array<{ name: string; ok: boolean; error?: string }>
+  >([]);
   const [filterTag, setFilterTag] = useState<BrollVibeTag | "all">("all");
   const [clipToDelete, setClipToDelete] = useState<SocialBrollClipRecord | null>(null);
   const [isDeletingClip, setIsDeletingClip] = useState(false);
@@ -428,6 +465,15 @@ export function BrollVaultTab({
   // Evergreen Recycle state
   const [recycleAgeDays, setRecycleAgeDays] = useState<14 | 30 | 60>(30);
   const [recyclingId, setRecyclingId] = useState<string | null>(null);
+
+  const visibleTracksWithAudio = useMemo(() => {
+    const q = trackSearch.trim().toLowerCase();
+    const list = q
+      ? tracksWithAudio.filter((t) => t.title.toLowerCase().includes(q))
+      : tracksWithAudio;
+    if (q || showAllTracks) return list;
+    return list.slice(0, 10);
+  }, [tracksWithAudio, trackSearch, showAllTracks]);
 
   const effectiveSlotCount =
     slotCountOption === "auto"
@@ -566,7 +612,11 @@ export function BrollVaultTab({
     }
 
     setIsUploading(true);
+    setUploadResults([]);
     let uploaded = 0;
+    let failed = 0;
+    const perFileResults: Array<{ name: string; ok: boolean; error?: string }> = [];
+
     try {
       for (let i = 0; i < videoFiles.length; i++) {
         const file = videoFiles[i]!;
@@ -575,29 +625,50 @@ export function BrollVaultTab({
             ? `Uploading ${i + 1}/${videoFiles.length}: ${file.name}...`
             : `Uploading ${file.name}...`,
         );
-        const formData = new FormData();
-        formData.append("video", file);
-        formData.append("tags", JSON.stringify(uploadTags));
-        formData.append("energyLevel", uploadEnergy);
 
-        const res = await fetch("/api/socials/vault-upload", {
-          method: "POST",
-          body: formData,
-        });
-        const json = (await res.json()) as { error?: string };
-        if (!res.ok) {
-          throw new Error(json.error || `Failed to upload ${file.name}`);
+        try {
+          if (file.size > 250 * 1024 * 1024) {
+            throw new Error(`Exceeds 250 MB limit (${formatBytes(file.size)})`);
+          }
+          const formData = new FormData();
+          formData.append("video", file);
+          formData.append("tags", JSON.stringify(uploadTags));
+          formData.append("energyLevel", uploadEnergy);
+
+          const res = await fetch("/api/socials/vault-upload", {
+            method: "POST",
+            body: formData,
+          });
+          const json = (await res.json()) as { error?: string };
+          if (!res.ok) {
+            throw new Error(json.error || `Upload failed (${res.status})`);
+          }
+          uploaded++;
+          perFileResults.push({ name: file.name, ok: true });
+        } catch (err) {
+          failed++;
+          perFileResults.push({
+            name: file.name,
+            ok: false,
+            error: err instanceof Error ? err.message : "Upload failed",
+          });
         }
-        uploaded++;
+        setUploadResults([...perFileResults]);
       }
 
-      await onRefresh();
-      toast.success(
-        `Added ${uploaded} clip${uploaded > 1 ? "s" : ""} to B-Roll Vault (protected from auto-cleanup).`,
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Vault upload failed");
+      if (uploaded > 0 && failed === 0) {
+        toast.success(
+          `Added ${uploaded} clip${uploaded > 1 ? "s" : ""} to B-Roll Vault (protected from auto-cleanup).`,
+        );
+      } else if (uploaded > 0 && failed > 0) {
+        toast.warning(`Uploaded ${uploaded} clip(s); ${failed} failed — see details below.`);
+      } else {
+        toast.error(perFileResults[0]?.error || "Vault upload failed");
+      }
     } finally {
+      if (uploaded > 0) {
+        await onRefresh().catch(() => {});
+      }
       setIsUploading(false);
       setUploadProgressText("");
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -610,7 +681,12 @@ export function BrollVaultTab({
       return;
     }
     if (tracksWithAudio.length === 0) {
-      toast.error("Add or sync at least 1 track with master audio in Settings first.");
+      toast.error("Add or sync at least 1 track with master audio first.", {
+        action: {
+          label: "Open Track Catalog",
+          onClick: () => onNavigateTab("releases", "tracks"),
+        },
+      });
       return;
     }
 
@@ -628,10 +704,14 @@ export function BrollVaultTab({
         },
       });
       await onRefresh();
-      toast.success(
-        `Queued ${res.createdCount} Vault draft${res.createdCount > 1 ? "s" : ""} into Review Inbox!`,
-      );
-      onNavigateTab("create");
+      const msg = `Queued ${res.createdCount} Vault draft${res.createdCount > 1 ? "s" : ""} into Review Inbox.`;
+      setLastQueuedBanner(msg);
+      toast.success(msg, {
+        action: {
+          label: "Open Review Inbox →",
+          onClick: () => onNavigateTab("create"),
+        },
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not generate Vault batch");
     } finally {
@@ -656,10 +736,14 @@ export function BrollVaultTab({
         },
       });
       await onRefresh();
-      toast.success(
-        `Queued fresh "${item.trackTitle}" (${res.dropLabel}) cut into Review Inbox!`,
-      );
-      onNavigateTab("create");
+      const msg = `Queued fresh "${item.trackTitle}" (${res.dropLabel}) cut into Review Inbox.`;
+      setLastQueuedBanner(msg);
+      toast.success(msg, {
+        action: {
+          label: "Open Review Inbox →",
+          onClick: () => onNavigateTab("create"),
+        },
+      });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not recycle track");
     } finally {
@@ -683,13 +767,47 @@ export function BrollVaultTab({
   };
 
   const canGenerate = brollClips.length > 0 && tracksWithAudio.length > 0;
+  const isEmptyVault = brollClips.length === 0;
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-6">
+      {/* In-Place Generation Confirmation Banner (no forced tab redirect) */}
+      {lastQueuedBanner ? (
+        <div
+          role="status"
+          className="order-first flex flex-wrap items-center justify-between gap-2 border border-emerald-500/45 bg-emerald-500/12 px-4 py-3 text-xs text-emerald-100"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <IconCheck className="size-4 shrink-0 text-emerald-300" />
+            <span>{lastQueuedBanner}</span>
+          </span>
+          <div className="flex items-center gap-2">
+            <Button size="sm" onClick={() => onNavigateTab("create")}>
+              <span>Open Review Inbox</span>
+              <IconArrowRight className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Dismiss notification"
+              onClick={() => setLastQueuedBanner(null)}
+            >
+              <IconX className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       {/* ====================================================================
           1. ON-DEMAND "FILL NEXT 2 WEEKS" BATCH GENERATOR
           ==================================================================== */}
-      <section className="space-y-4 border border-violet-400/40 bg-card/60 p-4 backdrop-blur-md sm:p-5">
+      <section
+        className={cn(
+          "space-y-4 border border-violet-400/40 bg-card/60 p-4 backdrop-blur-md sm:p-5",
+          isEmptyVault ? "order-2" : "order-1",
+        )}
+      >
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -748,9 +866,9 @@ export function BrollVaultTab({
             </div>
             {tracksWithAudio.length === 0 ? (
               <Button
-                size="xs"
+                size="sm"
                 variant="outline"
-                onClick={() => onNavigateTab("settings", "catalog")}
+                onClick={() => onNavigateTab("releases", "tracks")}
               >
                 Manage Tracks
               </Button>
@@ -929,25 +1047,38 @@ export function BrollVaultTab({
           </div>
 
           <div className="space-y-1.5">
-            <span className="inline-flex items-center gap-1 text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-              <IconDisc className="size-3" />
-              <span>
-                Tracks{" "}
-                {selectedTrackIds.length === 0
-                  ? `(Rotating All ${tracksWithAudio.length})`
-                  : `(${selectedTrackIds.length} selected)`}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1 text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                <IconDisc className="size-3" />
+                <span>
+                  Tracks{" "}
+                  {selectedTrackIds.length === 0
+                    ? `(Rotating All ${tracksWithAudio.length})`
+                    : `(${selectedTrackIds.length} selected)`}
+                </span>
               </span>
-            </span>
+              {tracksWithAudio.length > 8 ? (
+                <input
+                  type="search"
+                  aria-label="Filter catalog tracks"
+                  value={trackSearch}
+                  onChange={(e) => setTrackSearch(e.target.value)}
+                  placeholder="Filter tracks..."
+                  className="h-7 w-40 border border-border/75 bg-background/80 px-2 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
+              ) : null}
+            </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {tracksWithAudio.slice(0, 10).map((t) => {
+              {visibleTracksWithAudio.map((t) => {
                 const active = selectedTrackIds.includes(t.id);
                 return (
                   <button
                     key={t.id}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleTrackSelection(t.id)}
                     className={cn(
-                      "cursor-pointer border px-2 py-1 text-[0.7rem] font-medium transition-colors",
+                      "min-h-7 cursor-pointer border px-2 py-0.5 text-xs font-medium transition-colors",
                       active
                         ? "border-violet-400/60 bg-primary/25 text-foreground"
                         : "border-border/65 bg-background/50 text-muted-foreground hover:text-foreground",
@@ -957,13 +1088,22 @@ export function BrollVaultTab({
                   </button>
                 );
               })}
+              {!trackSearch.trim() && tracksWithAudio.length > 10 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllTracks((v) => !v)}
+                  className="cursor-pointer px-2 py-0.5 text-xs font-medium text-violet-300 hover:underline"
+                >
+                  {showAllTracks ? "Show fewer" : `Show all ${tracksWithAudio.length} tracks`}
+                </button>
+              ) : null}
               {selectedTrackIds.length > 0 ? (
                 <button
                   type="button"
                   onClick={() => setSelectedTrackIds([])}
-                  className="cursor-pointer px-1.5 py-1 text-[0.7rem] text-muted-foreground hover:text-foreground"
+                  className="cursor-pointer px-1.5 py-0.5 text-xs text-muted-foreground hover:text-foreground"
                 >
-                  All
+                  Clear
                 </button>
               ) : null}
             </div>
@@ -971,24 +1111,34 @@ export function BrollVaultTab({
         </div>
 
         {openSlotsNext14Days.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/45 pt-2.5 text-[0.68rem] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-1.5 border-t border-border/45 pt-2.5 text-xs text-muted-foreground">
             <span className="font-semibold text-foreground/85">Next open slots:</span>
             {openSlotsNext14Days.slice(0, effectiveSlotCount).map((iso) => (
               <span
                 key={iso}
-                className="border border-border/60 bg-background/60 px-2 py-0.5 font-mono"
+                className="border border-border/60 bg-background/60 px-2 py-0.5 font-mono text-xs"
               >
-                {formatSlotShort(iso)}
+                {formatStudioDateTime(iso, profile.timezone)}
               </span>
             ))}
           </div>
-        ) : null}
+        ) : (
+          <div className="border-t border-border/45 pt-2.5 text-xs text-amber-200">
+            Next 14 days are fully scheduled — new drafts will queue into the next open slots after
+            Day 14.
+          </div>
+        )}
       </section>
 
       {/* ====================================================================
           2. TAGGED GLOBAL B-ROLL VAULT LIBRARY
           ==================================================================== */}
-      <section className="space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5">
+      <section
+        className={cn(
+          "space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5",
+          isEmptyVault ? "order-1" : "order-2",
+        )}
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold text-foreground">
@@ -1019,9 +1169,10 @@ export function BrollVaultTab({
                   <button
                     key={tag}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleUploadTag(tag)}
                     className={cn(
-                      "cursor-pointer border px-2 py-0.5 text-[0.68rem] font-medium transition-colors",
+                      "min-h-7 cursor-pointer border px-2 py-0.5 text-xs font-medium transition-colors",
                       active
                         ? meta.badgeClass
                         : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground",
@@ -1041,9 +1192,10 @@ export function BrollVaultTab({
                 <button
                   key={lvl}
                   type="button"
+                  aria-pressed={uploadEnergy === lvl}
                   onClick={() => setUploadEnergy(lvl)}
                   className={cn(
-                    "cursor-pointer border px-2 py-0.5 text-[0.68rem] font-semibold transition-colors",
+                    "min-h-7 cursor-pointer border px-2 py-0.5 text-xs font-semibold transition-colors",
                     uploadEnergy === lvl
                       ? BROLL_ENERGY_META[lvl].badgeClass
                       : "border-border/60 bg-background/60 text-muted-foreground hover:text-foreground",
@@ -1069,6 +1221,7 @@ export function BrollVaultTab({
           <div
             role="button"
             tabIndex={0}
+            aria-label="Upload B-Roll video files"
             aria-disabled={isUploading}
             onClick={() => !isUploading && fileInputRef.current?.click()}
             onKeyDown={(e) => {
@@ -1120,6 +1273,29 @@ export function BrollVaultTab({
               </>
             )}
           </div>
+
+          {uploadResults.length > 0 ? (
+            <div className="space-y-1 border border-border/65 bg-card/50 p-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-foreground">Upload Results</span>
+                <button
+                  type="button"
+                  onClick={() => setUploadResults([])}
+                  className="cursor-pointer text-xs text-muted-foreground hover:text-foreground"
+                >
+                  Dismiss
+                </button>
+              </div>
+              {uploadResults.map((r, idx) => (
+                <div key={`${r.name}-${idx}`} className="flex items-center justify-between gap-2">
+                  <span className="truncate text-foreground/90">{r.name}</span>
+                  <span className={r.ok ? "text-emerald-300" : "text-rose-300"}>
+                    {r.ok ? "Uploaded" : r.error || "Failed"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : null}
         </div>
 
         {/* Vibe Filter Strip */}
@@ -1190,7 +1366,7 @@ export function BrollVaultTab({
       {/* ====================================================================
           3. EVERGREEN REPOST / RECYCLE ENGINE
           ==================================================================== */}
-      <section className="space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5">
+      <section className="order-3 space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="flex items-center gap-2 text-base font-bold text-foreground">
@@ -1227,15 +1403,84 @@ export function BrollVaultTab({
           </div>
         </div>
 
+        {/* Inline Beat FX & Target Channels Summary synced with Generator Settings */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-background/60 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-muted-foreground">Recycle settings:</span>
+            <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+              {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => (
+                <button
+                  key={p}
+                  type="button"
+                  aria-pressed={preset === p}
+                  onClick={() => setPreset(p)}
+                  className={cn(
+                    "cursor-pointer px-2 py-0.5 text-xs font-semibold transition-colors",
+                    preset === p
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {PRESET_LABELS[p]}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1">
+            {PUBLISHABLE_PLATFORMS.map((p) => {
+              const meta = PLATFORM_META[p];
+              const active = selectedPlatforms.includes(p);
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => togglePlatform(p)}
+                  className={cn(
+                    "inline-flex min-h-7 cursor-pointer items-center gap-1 border px-2 text-xs font-medium transition-colors",
+                    active
+                      ? meta.badgeClass
+                      : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <meta.Icon className="size-3" />
+                  <span>{meta.shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
         {recycleItems.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 border border-dashed border-border/70 bg-background/35 px-4 py-8 text-center">
+          <div className="flex flex-col items-center justify-center gap-2.5 border border-dashed border-border/70 bg-background/35 px-4 py-8 text-center">
             <IconHistory className="size-6 text-muted-foreground" />
-            <p className="text-sm font-semibold text-foreground">
-              All catalog tracks have been active within the last {recycleAgeDays} days
-            </p>
-            <p className="max-w-md text-xs text-muted-foreground">
-              Lower the age window above or check back once older releases cool down.
-            </p>
+            {tracksWithAudio.length === 0 ? (
+              <>
+                <p className="text-sm font-semibold text-foreground">
+                  No tracks with master audio yet
+                </p>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  Sync your catalog or upload a master WAV/MP3 so Evergreen Recycle can resurface
+                  tracks automatically.
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onNavigateTab("releases", "tracks")}
+                >
+                  Sync / Add Track
+                </Button>
+              </>
+            ) : (
+              <>
+                <p className="text-sm font-semibold text-foreground">
+                  All catalog tracks have been active within the last {recycleAgeDays} days
+                </p>
+                <p className="max-w-md text-xs text-muted-foreground">
+                  Lower the age window above or check back once older releases cool down.
+                </p>
+              </>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-border/60 border border-border/75 bg-background/75">

@@ -9,7 +9,7 @@ import {
   useRouterState,
 } from "@tanstack/react-router";
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
-import { Toaster } from "sonner";
+import { Toaster } from "#/components/ui/sonner.tsx";
 import { MiniPlayer } from "#/components/audio/mini-player.tsx";
 import { AudioProvider } from "#/components/audio/player.tsx";
 import { Footer } from "#/components/layout/footer.tsx";
@@ -194,7 +194,12 @@ function RootDocument({ children }: { children: React.ReactNode }) {
 
               {!isAdminStudio ? <Footer /> : null}
               {!isAdminStudio ? <MiniPlayer /> : null}
-              <Toaster theme="dark" richColors position="bottom-right" />
+              <Toaster
+                theme="dark"
+                richColors
+                position="top-right"
+                mobileOffset={isAdminStudio ? { top: "4.5rem" } : undefined}
+              />
               <TanStackDevtools
                 config={{
                   position: "bottom-right",

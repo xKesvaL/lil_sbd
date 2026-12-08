@@ -1,4 +1,5 @@
 import { IconLoader2, IconSelector } from "@tabler/icons-react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type * as React from "react";
 import {
   AlertDialog,
@@ -10,6 +11,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "#/components/ui/alert-dialog";
+import { Button } from "#/components/ui/button";
 import { cn } from "#/lib/utils";
 
 interface ConfirmActionDialogProps {
@@ -22,6 +24,11 @@ interface ConfirmActionDialogProps {
   variant?: "default" | "destructive";
   isPending?: boolean;
   onConfirm: () => void | Promise<void>;
+  secondaryAction?: {
+    label: string;
+    variant?: "default" | "outline" | "secondary" | "destructive";
+    onClick: () => void | Promise<void>;
+  };
 }
 
 export function ConfirmActionDialog({
@@ -34,6 +41,7 @@ export function ConfirmActionDialog({
   variant = "destructive",
   isPending = false,
   onConfirm,
+  secondaryAction,
 }: ConfirmActionDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={(next) => !isPending && onOpenChange(next)}>
@@ -50,6 +58,18 @@ export function ConfirmActionDialog({
           <AlertDialogCancel size="sm" disabled={isPending}>
             {cancelLabel}
           </AlertDialogCancel>
+          {secondaryAction ? (
+            <Button
+              type="button"
+              size="sm"
+              variant={secondaryAction.variant ?? "outline"}
+              disabled={isPending}
+              onClick={() => void secondaryAction.onClick()}
+            >
+              {isPending ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
+              <span>{secondaryAction.label}</span>
+            </Button>
+          ) : null}
           <AlertDialogAction
             size="sm"
             variant={variant === "destructive" ? "destructive" : "default"}
@@ -63,6 +83,87 @@ export function ConfirmActionDialog({
       </AlertDialogContent>
     </AlertDialog>
   );
+}
+
+interface StudioDirtyEntry {
+  id: string;
+  sectionLabel: string;
+}
+
+interface StudioDirtyGuardContextValue {
+  dirtyEntries: StudioDirtyEntry[];
+  hasDirtyChanges: boolean;
+  dirtySummary: string;
+  setDirtyEntry: (id: string, isDirty: boolean, sectionLabel: string) => void;
+  clearAllDirty: () => void;
+}
+
+const StudioDirtyGuardContext = createContext<StudioDirtyGuardContextValue | null>(null);
+
+export function StudioDirtyGuardProvider({ children }: { children: React.ReactNode }) {
+  const [entriesMap, setEntriesMap] = useState<Record<string, string>>({});
+
+  const setDirtyEntry = useCallback((id: string, isDirty: boolean, sectionLabel: string) => {
+    setEntriesMap((prev) => {
+      if (isDirty) {
+        if (prev[id] === sectionLabel) return prev;
+        return { ...prev, [id]: sectionLabel };
+      }
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
+
+  const clearAllDirty = useCallback(() => {
+    setEntriesMap({});
+  }, []);
+
+  const dirtyEntries = useMemo(
+    () => Object.entries(entriesMap).map(([id, sectionLabel]) => ({ id, sectionLabel })),
+    [entriesMap],
+  );
+  const hasDirtyChanges = dirtyEntries.length > 0;
+  const dirtySummary = useMemo(() => {
+    const labels = Array.from(new Set(dirtyEntries.map((e) => e.sectionLabel)));
+    return labels.join(", ");
+  }, [dirtyEntries]);
+
+  useEffect(() => {
+    if (!hasDirtyChanges || typeof window === "undefined") return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasDirtyChanges]);
+
+  const value = useMemo(
+    () => ({ dirtyEntries, hasDirtyChanges, dirtySummary, setDirtyEntry, clearAllDirty }),
+    [dirtyEntries, hasDirtyChanges, dirtySummary, setDirtyEntry, clearAllDirty],
+  );
+
+  return (
+    <StudioDirtyGuardContext.Provider value={value}>{children}</StudioDirtyGuardContext.Provider>
+  );
+}
+
+export function useStudioDirtyGuard() {
+  return useContext(StudioDirtyGuardContext);
+}
+
+export function useRegisterStudioDirty(id: string, isDirty: boolean, sectionLabel: string) {
+  const ctx = useContext(StudioDirtyGuardContext);
+  const setDirtyEntry = ctx?.setDirtyEntry;
+  useEffect(() => {
+    if (!setDirtyEntry) return;
+    setDirtyEntry(id, isDirty, sectionLabel);
+    return () => {
+      setDirtyEntry(id, false, sectionLabel);
+    };
+  }, [id, isDirty, sectionLabel, setDirtyEntry]);
 }
 
 interface StudioSelectProps extends React.ComponentProps<"select"> {
