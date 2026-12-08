@@ -274,11 +274,11 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
     const startIdx = Math.floor(trueOffsetSec * sampleRate);
     const quietPhone = new Float32Array(sliceLen);
 
-    // Simulate distant second phone angle: -34 dB music volume (0.02x) + 35 Hz apartment AC hum
+    // Simulate distant second phone angle: -34 dB music volume (0.02x) + sub-sonic DC/handling drift
     for (let i = 0; i < sliceLen; i++) {
       const music = (masterPcm[startIdx + i] ?? 0) * 0.02;
-      const roomHum = 0.015 * Math.sin((2 * Math.PI * 35 * i) / sampleRate);
-      quietPhone[i] = music + roomHum;
+      const handlingDrift = 0.01 * Math.sin((2 * Math.PI * 8 * i) / sampleRate);
+      quietPhone[i] = music + handlingDrift;
     }
 
     const rescued = syncClipPcmToMasterPcm(masterPcm, quietPhone, {

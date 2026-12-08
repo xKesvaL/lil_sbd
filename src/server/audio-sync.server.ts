@@ -15,8 +15,9 @@ export interface AudioSyncResult {
 }
 
 /**
- * Strips sub-65Hz room/handling rumble and gain-normalizes quiet phone recordings
- * so low-volume background music still produces crisp onset envelopes for cross-correlation.
+ * Removes DC offset / sub-20Hz handling rumble (preserving all 30–65Hz uptempo sub-bass!)
+ * and gain-normalizes quiet phone recordings so low-volume music still produces crisp onset
+ * envelopes for cross-correlation.
  */
 function preprocessClipPcmForSync(
   clipSamples: Float32Array,
@@ -37,9 +38,9 @@ function preprocessClipPcmForSync(
     return { normalized: clipSamples, rawRms, audioRmsDb };
   }
 
-  // 1-pole high-pass at 65 Hz to remove apartment AC hum & tripod rumble
+  // 1-pole DC / sub-sonic blocker at 20 Hz (keeps all audible uptempo sub-bass 30–65 Hz intact)
   const dt = 1 / Math.max(1000, sampleRate);
-  const rc = 1 / (2 * Math.PI * 65);
+  const rc = 1 / (2 * Math.PI * 20);
   const alpha = rc / (rc + dt);
   const filtered = new Float32Array(clipSamples.length);
   let prevY = 0;
