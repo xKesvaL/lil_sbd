@@ -16,10 +16,10 @@
     "test": "turbo run test",
     "typecheck": "turbo run typecheck",
     "lint": "turbo run lint",
-    "db:generate": "bun --cwd packages/db run db:generate",
-    "db:push": "bun --cwd packages/db run db:push",
-    "db:studio": "bun --cwd packages/db run db:studio",
-    "ui:add": "bun --cwd packages/ui x shadcn@latest add"
+    "db:generate": "bun run --cwd packages/db db:generate",
+    "db:push": "bun run --cwd packages/db db:push",
+    "db:studio": "bun run --cwd packages/db db:studio",
+    "ui:add": "bun run --cwd packages/ui ui:add"
   },
   "devDependencies": {
     "turbo": "^2.5.4",

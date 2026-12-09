@@ -18,7 +18,7 @@ RUN bun install --frozen-lockfile
 COPY --from=pruner /app/out/full/ .
 COPY tsconfig.base.json ./
 ENV NITRO_PRESET=bun
-RUN bun --cwd apps/studio run build
+RUN bun run --cwd apps/studio build
 
 FROM oven/bun:1.3-slim AS runner
 WORKDIR /app
