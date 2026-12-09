@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "src/**/*.tsx", "vite.config.ts", "content-collections.ts"],
+  "exclude": [
+    "src/routes/course*.tsx",
+    "src/containers/course/**",
+    "src/containers/home/home-course.tsx"
+  ],
+  "compilerOptions": {
+    "paths": {
+      "#/*": ["./src/*"],
+      "@/*": ["./src/*"],
+      "content-collections": ["./.content-collections/generated"]
+    },
+    "types": ["vite-plus/client", "node"]
+  }
+}

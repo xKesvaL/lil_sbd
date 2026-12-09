@@ -3,6 +3,7 @@ node_modules
 .data
 .output
 .nitro
+.turbo
 .cache
 .content-collections
 dist

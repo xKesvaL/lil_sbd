@@ -1,0 +1,769 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import type {
+  ArtistCatalogItemRecord,
+  ArtistProfileRecord,
+  ReleaseCampaignRecord,
+  SocialPostRecord,
+} from "@lilsbd/db/schema";
+
+const mockRunReadinessProbes = vi.fn();
+const mockGeneratePromoStory = vi.fn();
+const mockGenerateRollout = vi.fn();
+const mockListStoredMedia = vi.fn();
+const mockDeleteStoredMedia = vi.fn();
+
+vi.mock("@tanstack/react-router", () => ({
+  Link: ({
+    children,
+    to,
+    className,
+  }: {
+    children?: React.ReactNode;
+    to?: string;
+    className?: string;
+  }) => (
+    <a href={typeof to === "string" ? to : "#"} className={className}>
+      {children}
+    </a>
+  ),
+}));
+
+vi.mock("#/server/socials", () => ({
+  analyzeAllCatalogTracksServerFn: vi.fn(),
+  analyzeCatalogTrackServerFn: vi.fn(),
+  approveAllReviewPostsServerFn: vi.fn(),
+  approveReviewPostServerFn: vi.fn(),
+  createAutoEditPostServerFn: vi.fn(),
+  createAutopilotDraftServerFn: vi.fn(),
+  createContentPackServerFn: vi.fn(),
+  createHashtagPresetServerFn: vi.fn(),
+  deleteCampaignServerFn: vi.fn(),
+  deleteCatalogItemServerFn: vi.fn(),
+  deleteHashtagPresetServerFn: vi.fn(),
+  deleteSocialPostServerFn: vi.fn(),
+  deleteStoredMediaServerFn: (...args: unknown[]) => mockDeleteStoredMedia(...args),
+  disconnectSocialAccountServerFn: vi.fn(),
+  generatePromoStoryCardServerFn: (...args: unknown[]) => mockGeneratePromoStory(...args),
+  generateReleaseCampaignServerFn: (...args: unknown[]) => mockGenerateRollout(...args),
+  listStoredMediaServerFn: (...args: unknown[]) => mockListStoredMedia(...args),
+  previewSyncRawClipsServerFn: vi.fn(),
+  publishPostNowServerFn: vi.fn(),
+  publishPromoStoryToInstagramServerFn: vi.fn(),
+  rebalanceAutopilotQueueServerFn: vi.fn(),
+  rerenderPostServerFn: vi.fn(),
+  rerollPostCopyServerFn: vi.fn(),
+  rerollPostEditServerFn: vi.fn(),
+  retryFailedPublishServerFn: vi.fn(),
+  runMediaCleanupNowServerFn: vi.fn(),
+  runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
+  saveRawClipToVaultServerFn: vi.fn(),
+  sendWeeklyDigestNowServerFn: vi.fn(),
+  syncLilSbdCatalogServerFn: vi.fn().mockResolvedValue({ syncedCount: 0 }),
+  testDiscordWebhookServerFn: vi.fn(),
+  testSocialConnectionServerFn: vi.fn(),
+  toggleCampaignChecklistItemServerFn: vi.fn(),
+  updateArtistProfileServerFn: vi.fn(),
+  updateCampaignDetailsServerFn: vi.fn(),
+  updateCampaignStatusServerFn: vi.fn(),
+  updateHashtagPresetServerFn: vi.fn(),
+  updateReviewPostServerFn: vi.fn(),
+  updateTrackAudioMetadataServerFn: vi.fn(),
+  updateTrackReleaseMetaServerFn: vi.fn(),
+  upsertCatalogItemServerFn: vi.fn(),
+  upsertSocialConnectionServerFn: vi.fn(),
+}));
+
+import { AutopilotQueueTab } from "./autopilot-queue-tab";
+import { CreateReviewTab } from "./create-review-tab";
+import { ReleasesTab } from "./releases-tab";
+import { SafeZoneOverlay, WaveformTrimScrubber } from "./review-visual-tools";
+import { StudioSelect } from "./studio-ui";
+import { TracksSettingsTab } from "./tracks-settings-tab";
+
+const NOW = new Date("2026-12-08T12:00:00.000Z");
+
+const MOCK_PROFILE: ArtistProfileRecord = {
+  id: "prof-1",
+  userId: "u-1",
+  stageName: "LIL SBD",
+  genre: "Uptempo Hardcore",
+  tagline: "Zaag kicks with a real musical backbone.",
+  primaryLanguage: "en",
+  defaultBioLink: "https://lilsbd.com",
+  weeklyPostTarget: 4,
+  targetPlatforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+  timezone: "Europe/Paris",
+  cadenceDays: [1, 3, 5, 0],
+  cadenceTime: "18:00",
+  avoidConsecutiveTrack: true,
+  fullAutopilot: false,
+  defaultEditPreset: "punchy",
+  defaultColorGrade: "clean_natural",
+  burnHookOverlay: false,
+  autoFirstComment: true,
+  audioHeadroomDb: -1.5,
+  rawRetentionDays: 7,
+  renderedRetentionDays: 90,
+  storageCapGb: 8,
+  geminiModel: "",
+  discordWebhookUrl: "",
+  createdAt: NOW,
+  updatedAt: NOW,
+};
+
+const MOCK_CATALOG: ArtistCatalogItemRecord[] = [
+  {
+    id: "track-1",
+    userId: "u-1",
+    type: "track",
+    slug: "phonkyzaag",
+    title: "PHONKYZAAG",
+    albumOrChapter: "Single",
+    releaseDate: new Date("2026-10-09T00:00:00.000Z"),
+    artworkUrl: "/covers/PHONKYZAAG.png",
+    audioPreviewUrl: "/songs/phonkyzaag.mp3",
+    masterAudioPath: "/songs/phonkyzaag.wav",
+    audioAnalysis: null,
+    bpm: 200,
+    keySignature: "F Minor",
+    genreTag: "Uptempo Hardcore",
+    description: null,
+    artists: ["LIL SBD"],
+    collaboratorHandles: [],
+    isFreeDownload: false,
+    streamingLinks: { spotify: "https://open.spotify.com/track/46TYLhbHCAiWFEO9yv6ijK" },
+    hookTimestamps: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+  },
+  {
+    id: "track-2",
+    userId: "u-1",
+    type: "track",
+    slug: "party-started",
+    title: "PARTY STARTED",
+    albumOrChapter: "Single",
+    releaseDate: new Date("2026-09-04T00:00:00.000Z"),
+    artworkUrl: "/covers/PARTY-STARTED.png",
+    audioPreviewUrl: "/songs/party-started.mp3",
+    masterAudioPath: "/songs/party-started.wav",
+    audioAnalysis: null,
+    bpm: 205,
+    keySignature: "F Minor",
+    genreTag: "Uptempo Hardcore",
+    description: null,
+    artists: ["Infliction", "Chapter V", "LIL SBD"],
+    collaboratorHandles: ["@infliction_nl"],
+    isFreeDownload: true,
+    streamingLinks: { soundcloud: "https://soundcloud.com/lil_sbd/infliction-party-started-lil" },
+    hookTimestamps: [],
+    createdAt: NOW,
+    updatedAt: NOW,
+  },
+];
+
+const MOCK_CAMPAIGNS: ReleaseCampaignRecord[] = [];
+
+describe("Admin Socials Studio React UI Tests (jsdom)", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("renders StudioSelect with native <option> children and fires onChange", () => {
+    const onChange = vi.fn();
+    render(
+      <StudioSelect aria-label="Track picker" value="a" onChange={(e) => onChange(e.target.value)}>
+        <option value="a">Track A</option>
+        <option value="b">Track B</option>
+      </StudioSelect>,
+    );
+
+    const select = screen.getByLabelText("Track picker") as HTMLSelectElement;
+    expect(select.options.length).toBe(2);
+    expect(select.value).toBe("a");
+
+    fireEvent.change(select, { target: { value: "b" } });
+    expect(onChange).toHaveBeenCalledWith("b");
+  });
+
+  it("renders ReleasesTab sub-tabs with populated Story Studio selects, Smart Links directory, and Rollout dialog", async () => {
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={MOCK_CAMPAIGNS}
+        posts={[]}
+        connections={[]}
+        onRefresh={async () => {}}
+      />,
+    );
+
+    // Switch to Promo Stories sub-tab and verify all selects have real <option> items
+    fireEvent.click(screen.getByRole("tab", { name: /Promo Stories/i }));
+    const trackSelect = screen.getByLabelText("Track") as HTMLSelectElement;
+    const badgeSelect = screen.getByLabelText("Release Badge") as HTMLSelectElement;
+    const styleSelect = screen.getByLabelText("Visual Style") as HTMLSelectElement;
+
+    expect(trackSelect.options.length).toBe(2);
+    expect(trackSelect.options[0]?.textContent).toContain("PHONKYZAAG");
+    expect(trackSelect.options[1]?.textContent).toContain("PARTY STARTED");
+
+    expect(badgeSelect.options.length).toBeGreaterThanOrEqual(6);
+    expect(styleSelect.options.length).toBe(3);
+
+    // Changing selects updates state without throwing
+    fireEvent.change(trackSelect, { target: { value: "track-2" } });
+    expect(trackSelect.value).toBe("track-2");
+
+    fireEvent.change(badgeSelect, { target: { value: "FREE DL" } });
+    expect(badgeSelect.value).toBe("FREE DL");
+
+    fireEvent.change(styleSelect, { target: { value: "raw_violet" } });
+    expect(styleSelect.value).toBe("raw_violet");
+
+    // Switch to Smart Links & Collabs sub-tab and verify directory details
+    fireEvent.click(screen.getByRole("tab", { name: /Smart Links & Collabs/i }));
+    expect(screen.getByText("PHONKYZAAG")).toBeTruthy();
+    expect(screen.getByText("PARTY STARTED")).toBeTruthy();
+    expect(screen.getByText("@infliction_nl")).toBeTruthy();
+    expect(screen.getByText("Free Bootleg / Tool")).toBeTruthy();
+
+    // Switch to Tracks & Audio Brain sub-tab and verify catalog renders inside Music & Releases
+    fireEvent.click(screen.getByRole("tab", { name: /Tracks & Audio Brain/i }));
+    expect(screen.getByText("Tracks & Audio Brain (2)")).toBeTruthy();
+
+    // Open New Release Rollout dialog and verify its track select is also populated
+    fireEvent.click(screen.getByRole("button", { name: /New Release Rollout/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Plan Release Rollout")).toBeTruthy();
+    });
+    const dialogSelects = document.querySelectorAll("[role='dialog'] select");
+    expect(dialogSelects.length).toBe(1);
+    expect((dialogSelects[0] as HTMLSelectElement).options.length).toBe(3); // standalone + 2 tracks
+  });
+
+  it("guards Promo Story publishing when Track changes after generating a Story preview", async () => {
+    mockGeneratePromoStory.mockResolvedValue({
+      asset: {
+        id: "story-1",
+        url: "/stories/phonkyzaag.png",
+        storageKey: "stories/phonkyzaag.png",
+        badgeText: "OUT NOW",
+        themeVariant: "dark_purple",
+        createdAt: NOW.toISOString(),
+      },
+    });
+
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={MOCK_CAMPAIGNS}
+        posts={[]}
+        connections={[
+          {
+            id: "conn-ig",
+            platform: "instagram_reels",
+            accountName: "@lilsbd",
+            externalAccountId: "ig-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: {},
+            updatedAt: NOW,
+          },
+        ]}
+        activeSection="stories"
+        onRefresh={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Generate 9:16 Story Card/i }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /Publish IG Story Now/i })).toBeTruthy();
+    });
+    expect(
+      (screen.getByRole("button", { name: /Publish IG Story Now/i }) as HTMLButtonElement).disabled,
+    ).toBe(false);
+
+    // Switching Track makes the preview stale and disables publishing until regenerated
+    fireEvent.change(screen.getByLabelText("Track"), { target: { value: "track-2" } });
+    expect(screen.getByText(/Preview is for/i)).toBeTruthy();
+    expect(
+      (screen.getByRole("button", { name: /Publish IG Story Now/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: /Schedule Story/i }) as HTMLButtonElement).disabled,
+    ).toBe(true);
+  });
+
+  it("renders TracksSettingsTab System tab with honest Untested states, Setup Reminders, and live probe updates", async () => {
+    mockRunReadinessProbes.mockResolvedValue({
+      ok: false,
+      checkedAt: NOW.toISOString(),
+      results: [
+        {
+          id: "database",
+          label: "Database (Local PGlite)",
+          status: "verified",
+          summary: "Local PGlite responded and core studio tables are healthy.",
+          latencyMs: 4,
+          checkedAt: NOW.toISOString(),
+        },
+        {
+          id: "media_storage",
+          label: "Media Storage (Local NVMe)",
+          status: "verified",
+          summary: "Write, read-back, and delete round-trip succeeded on Local NVMe.",
+          latencyMs: 9,
+          checkedAt: NOW.toISOString(),
+        },
+        {
+          id: "gemini_ai",
+          label: "AI Director (gemini-2.5-flash)",
+          status: "failed",
+          summary: 'Gemini API rejected the key or model "gemini-2.5-flash".',
+          actionHint: "Verify GEMINI_API_KEY in your server environment.",
+          latencyMs: 120,
+          checkedAt: NOW.toISOString(),
+        },
+      ],
+    });
+
+    const onChangeSection = vi.fn();
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        hashtagPresets={[]}
+        connections={[]}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        storageStats={{
+          storageMode: "local_nvme",
+          dataDir: ".data",
+          totalBytes: 1024 * 1024 * 12,
+          byNamespace: {
+            raw: { files: 1, bytes: 4_000_000 },
+            vault: { files: 2, bytes: 5_000_000 },
+            rendered: { files: 1, bytes: 2_000_000 },
+            masters: { files: 1, bytes: 1_000_000 },
+            thumbs: { files: 3, bytes: 100_000 },
+            stories: { files: 1, bytes: 200_000 },
+          },
+        }}
+        diagnostics={{
+          ffmpegAvailable: true,
+          publicHttpsReady: false,
+          publicBaseUrl: "http://localhost:3000",
+          storageMode: "local_nvme",
+          geminiConfigured: true,
+          geminiModel: "gemini-2.5-flash",
+          cronSecretConfigured: false,
+          discordWebhookConfigured: false,
+        }}
+        setupReminders={[
+          {
+            id: "rem-analyze-tracks",
+            severity: "action",
+            title: "2 tracks not analyzed yet",
+            detail: "Run Audio Brain v2 so beat-sync knows every drop.",
+            targetTab: "settings",
+            targetSection: "catalog",
+            ctaLabel: "Analyze Catalog",
+          },
+        ]}
+        activeSection="system"
+        onChangeSection={onChangeSection}
+        onRefresh={async () => {}}
+      />,
+    );
+
+    // Before probing, Storage & Gemini must honestly say "Configured (Untested)" instead of falsely saying "Ready"
+    expect(screen.getAllByText("Configured (Untested)").length).toBeGreaterThanOrEqual(3);
+    expect(screen.getByText("B-Roll Vault")).toBeTruthy();
+    expect(screen.getByText("Promo Stories")).toBeTruthy();
+    expect(screen.getByText("2 tracks not analyzed yet")).toBeTruthy();
+
+    // Clicking a reminder CTA navigates to the right Settings section
+    fireEvent.click(screen.getByRole("button", { name: "Analyze Catalog" }));
+    expect(onChangeSection).toHaveBeenCalledWith("catalog");
+
+    // Clicking "Run Live Health Check" invokes server probe and displays Verified + Failed badges with fix hint
+    fireEvent.click(screen.getByRole("button", { name: /Run Live Health Check/i }));
+    await waitFor(() => {
+      expect(mockRunReadinessProbes).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Verified · 9ms")).toBeTruthy();
+      expect(screen.getByText("Failed")).toBeTruthy();
+      expect(screen.getByText(/Fix: Verify GEMINI_API_KEY/)).toBeTruthy();
+    });
+  });
+
+  it("lets users inspect stored media files, filter by category or unused status, and delete files individually", async () => {
+    mockListStoredMedia.mockResolvedValue({
+      items: [
+        {
+          key: "raw/1765123456789-ab12cd-wrong-video.mp4",
+          namespace: "raw",
+          fileName: "1765123456789-ab12cd-wrong-video.mp4",
+          displayName: "wrong-video.mp4",
+          sizeBytes: 12 * 1024 * 1024,
+          lastModifiedAt: NOW.toISOString(),
+          contentType: "video/mp4",
+          mediaKind: "video",
+          publicUrl: "/api/socials/media/raw/1765123456789-ab12cd-wrong-video.mp4",
+          thumbnailUrl: null,
+          references: [],
+          isOrphaned: true,
+        },
+        {
+          key: "rendered/1765123456790-ef34gh-phonky-drop.mp4",
+          namespace: "rendered",
+          fileName: "1765123456790-ef34gh-phonky-drop.mp4",
+          displayName: "phonky-drop.mp4",
+          sizeBytes: 8 * 1024 * 1024,
+          lastModifiedAt: new Date(NOW.getTime() - 3600_000).toISOString(),
+          contentType: "video/mp4",
+          mediaKind: "video",
+          publicUrl: "/api/socials/media/rendered/1765123456790-ef34gh-phonky-drop.mp4",
+          thumbnailUrl: "/api/socials/media/thumbs/phonky-drop.jpg",
+          references: [
+            {
+              kind: "post_video",
+              entityId: "post-1",
+              label: "PHONKYZAAG Drop",
+              detail: "Post Video · Ready / Scheduled",
+            },
+          ],
+          isOrphaned: false,
+        },
+      ],
+      stats: {
+        storageMode: "local_nvme",
+        dataDir: ".data",
+        totalBytes: 20 * 1024 * 1024,
+        byNamespace: {
+          raw: { files: 1, bytes: 12 * 1024 * 1024 },
+          vault: { files: 0, bytes: 0 },
+          rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+          masters: { files: 0, bytes: 0 },
+          thumbs: { files: 0, bytes: 0 },
+          stories: { files: 0, bytes: 0 },
+          socials: { files: 0, bytes: 0 },
+        },
+      },
+      orphanedCount: 1,
+      orphanedBytes: 12 * 1024 * 1024,
+    });
+
+    mockDeleteStoredMedia.mockResolvedValue({
+      ok: true,
+      deletedKeys: ["raw/1765123456789-ab12cd-wrong-video.mp4"],
+      bytesFreed: 12 * 1024 * 1024,
+      unlinkedCount: 0,
+      stats: {
+        storageMode: "local_nvme",
+        dataDir: ".data",
+        totalBytes: 8 * 1024 * 1024,
+        byNamespace: {
+          raw: { files: 0, bytes: 0 },
+          vault: { files: 0, bytes: 0 },
+          rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+          masters: { files: 0, bytes: 0 },
+          thumbs: { files: 0, bytes: 0 },
+          stories: { files: 0, bytes: 0 },
+          socials: { files: 0, bytes: 0 },
+        },
+      },
+    });
+
+    const onRefresh = vi.fn().mockResolvedValue(undefined);
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        hashtagPresets={[]}
+        connections={[]}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        storageStats={{
+          storageMode: "local_nvme",
+          dataDir: ".data",
+          totalBytes: 20 * 1024 * 1024,
+          byNamespace: {
+            raw: { files: 1, bytes: 12 * 1024 * 1024 },
+            vault: { files: 0, bytes: 0 },
+            rendered: { files: 1, bytes: 8 * 1024 * 1024 },
+            masters: { files: 0, bytes: 0 },
+            thumbs: { files: 0, bytes: 0 },
+            stories: { files: 0, bytes: 0 },
+          },
+        }}
+        activeSection="system"
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // Wait for stored files inventory to appear
+    await waitFor(() => {
+      expect(screen.getByText("wrong-video.mp4")).toBeTruthy();
+      expect(screen.getByText("phonky-drop.mp4")).toBeTruthy();
+    });
+    expect(screen.getByText("Unused")).toBeTruthy();
+    expect(screen.getByText(/Post Video · Ready \/ Scheduled: PHONKYZAAG Drop/)).toBeTruthy();
+
+    // Filter to Unused files only -> hides linked render
+    fireEvent.click(screen.getByRole("button", { name: "Unused (1)" }));
+    expect(screen.getByText("wrong-video.mp4")).toBeTruthy();
+    expect(screen.queryByText("phonky-drop.mp4")).toBeNull();
+
+    // Delete the wrong video individually even though it was uploaded today
+    fireEvent.click(screen.getByRole("button", { name: "Delete wrong-video.mp4" }));
+    await waitFor(() => {
+      expect(screen.getByText('Delete "wrong-video.mp4"?')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete Permanently" }));
+
+    await waitFor(() => {
+      expect(mockDeleteStoredMedia).toHaveBeenCalledWith({
+        data: { storageKeys: ["raw/1765123456789-ab12cd-wrong-video.mp4"] },
+      });
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByText("wrong-video.mp4")).toBeNull();
+  });
+
+  it("renders SafeZoneOverlay platform guides and WaveformTrimScrubber drop markers", () => {
+    const { rerender } = render(<SafeZoneOverlay mode="instagram_reels" />);
+    expect(screen.getByText("1:1 Grid Crop")).toBeTruthy();
+    expect(screen.getByText("IG Reels Top UI")).toBeTruthy();
+
+    rerender(<SafeZoneOverlay mode="tiktok" />);
+    expect(screen.getByText("TikTok Top UI")).toBeTruthy();
+
+    rerender(<SafeZoneOverlay mode="youtube_shorts" />);
+    expect(screen.getByText("YT Shorts Top UI")).toBeTruthy();
+
+    const onSnapDrop = vi.fn();
+    const onChangeOffset = vi.fn();
+    render(
+      <WaveformTrimScrubber
+        analysis={{
+          version: 2,
+          durationSec: 120,
+          sampleRate: 22050,
+          bpm: 200,
+          beatConfidence: 0.9,
+          firstBeatSec: 0,
+          beatsSec: [],
+          barsSec: [],
+          drops: [
+            {
+              id: "d1",
+              kind: "drop",
+              label: "Main Zaag Drop",
+              startSec: 38,
+              endSec: 56,
+              dropImpactSec: 42,
+              peakEnergy: 1,
+            },
+          ],
+          energyEnvelope: [0.2, 0.4, 0.9, 1.0, 0.8],
+          envelopeStepSec: 24,
+          analyzedAt: NOW.toISOString(),
+        }}
+        startSec={38}
+        durationSec={18}
+        offsetSec={38}
+        onChangeStartSec={() => {}}
+        onChangeDurationSec={() => {}}
+        onChangeOffsetSec={onChangeOffset}
+        onSnapDrop={onSnapDrop}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "+100ms" }));
+    expect(onChangeOffset).toHaveBeenCalledWith(38.1);
+
+    fireEvent.click(screen.getByTitle(/Snap to Main Zaag Drop/i));
+    expect(onSnapDrop).toHaveBeenCalledWith(38.5);
+  });
+
+  it("auto-enables newly connected TikTok & YouTube Shorts even when legacy localStorage only had Instagram selected", async () => {
+    window.localStorage.setItem(
+      "lil-sbd:studio-drop-prefs:v1",
+      JSON.stringify({ selectedPlatforms: ["instagram_reels"] }),
+    );
+
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[]}
+        rawClips={[]}
+        brollClips={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        connections={[
+          {
+            id: "c-ig",
+            platform: "instagram_reels",
+            accountName: "@lilsbd",
+            externalAccountId: "ig-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: {},
+            updatedAt: NOW,
+          },
+          {
+            id: "c-tt",
+            platform: "tiktok",
+            accountName: "@lilsbd",
+            externalAccountId: "tt-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: { tiktokPostMode: "inbox" },
+            updatedAt: NOW,
+          },
+          {
+            id: "c-yt",
+            platform: "youtube_shorts",
+            accountName: "LIL SBD",
+            externalAccountId: "yt-1",
+            hasRefreshToken: true,
+            tokenExpiresAt: null,
+            tokenHealth: "healthy",
+            daysUntilExpiry: null,
+            metadata: { youtubePrivacy: "public" },
+            updatedAt: NOW,
+          },
+        ]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    await waitFor(() => {
+      const igBtn = screen.getByRole("button", { name: /^IG Reel$/i });
+      const ttBtn = screen.getByRole("button", { name: /^TikTok$/i });
+      const ytBtn = screen.getByRole("button", { name: /^YT Short$/i });
+      expect(igBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(ttBtn.getAttribute("aria-pressed")).toBe("true");
+      expect(ytBtn.getAttribute("aria-pressed")).toBe("true");
+    });
+
+    window.localStorage.removeItem("lil-sbd:studio-drop-prefs:v1");
+  });
+
+  it("places immediately-published posts on their postedAt date on the calendar instead of a stale future scheduledFor slot", () => {
+    const today = new Date();
+    const todayMidday = new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 12, 0, 0),
+    );
+    const futureDay = new Date(todayMidday.getTime() + 3 * 86_400_000);
+    // Keep both dates inside the current displayed month (if near end of month, pick 3 days ago as postedAt and today as scheduledFor)
+    const inSameMonth = futureDay.getUTCMonth() === todayMidday.getUTCMonth();
+    const postedDate = inSameMonth
+      ? todayMidday
+      : new Date(todayMidday.getTime() - 3 * 86_400_000);
+    const staleScheduledDate = inSameMonth ? futureDay : todayMidday;
+
+    const postedPost: SocialPostRecord = {
+      id: "post-pub-now",
+      userId: "u1",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "Live Immediately Clip",
+      status: "posted",
+      reviewStatus: "published",
+      editMode: "multi_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: staleScheduledDate,
+      postedAt: postedDate,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/live.mp4",
+      videoFileName: "live.mp4",
+      videoSizeBytes: 5_000_000,
+      thumbnailUrl: null,
+      autoPublish: false,
+      platformDeliveries: {
+        instagram_reels: { status: "published", updatedAt: postedDate.toISOString() },
+        tiktok: { status: "inbox_ready", updatedAt: postedDate.toISOString() },
+        youtube_shorts: { status: "published", updatedAt: postedDate.toISOString() },
+      },
+      editRecipe: null,
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Live now",
+      captionFr: "Live now",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: true,
+        audioSynced: true,
+        linkInBioUpdated: true,
+      },
+      publishedUrl: "https://www.instagram.com/reel/live/",
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: postedDate,
+      updatedAt: postedDate,
+    };
+
+    render(
+      <AutopilotQueueTab
+        profile={MOCK_PROFILE}
+        posts={[postedPost]}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        recentJobs={[]}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    const postedDayLabel = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric",
+    }).format(postedDate);
+    const staleDayLabel = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      day: "numeric",
+    }).format(staleScheduledDate);
+
+    // Calendar cell for postedAt has 1 post; stale future scheduledFor cell has 0 posts
+    expect(
+      screen.getByRole("button", { name: new RegExp(`${postedDayLabel} — 1 post`, "i") }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: new RegExp(`${staleDayLabel} — 1 post`, "i") }),
+    ).toBeNull();
+  });
+});

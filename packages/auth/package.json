@@ -1,0 +1,26 @@
+{
+  "name": "@lilsbd/auth",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@lilsbd/db": "workspace:*",
+    "better-auth": "^1.7.18"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "@types/react": "^19.3.0",
+    "react": "^19.2.6",
+    "typescript": "^6.0.3"
+  }
+}

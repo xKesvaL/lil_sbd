@@ -1,0 +1,27 @@
+{
+  "name": "@lilsbd/catalog",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./songs": "./src/songs.ts",
+    "./providers": "./src/providers.ts",
+    "./urls": "./src/urls.ts",
+    "./icons/youtube-music": "./src/icons/icon-brand-youtube-music.tsx"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@tabler/icons-react": "^3.44.0"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "react": "^19.2.6",
+    "typescript": "^6.0.3"
+  }
+}

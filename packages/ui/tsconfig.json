@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "include": ["src/**/*.ts", "src/**/*.tsx"],
+  "compilerOptions": {
+    "paths": {
+      "@lilsbd/ui/components/*": ["./src/components/ui/*"],
+      "@lilsbd/ui/lib/*": ["./src/lib/*"],
+      "@lilsbd/ui/hooks/*": ["./src/hooks/*"]
+    }
+  }
+}

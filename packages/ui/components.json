@@ -1,0 +1,28 @@
+{
+  "$schema": "https://ui.shadcn.com/schema.json",
+  "style": "base-maia",
+  "rsc": false,
+  "tsx": true,
+  "tailwind": {
+    "config": "tailwind.config.js",
+    "css": "src/styles.css",
+    "baseColor": "zinc",
+    "cssVariables": true,
+    "prefix": ""
+  },
+  "iconLibrary": "tabler",
+  "rtl": false,
+  "menuColor": "default",
+  "menuAccent": "bold",
+  "aliases": {
+    "components": "@lilsbd/ui/components",
+    "utils": "@lilsbd/ui/lib/utils",
+    "ui": "@lilsbd/ui/components",
+    "lib": "@lilsbd/ui/lib",
+    "hooks": "@lilsbd/ui/hooks"
+  },
+  "registries": {
+    "@react-bits": "https://reactbits.dev/r/{name}.json",
+    "@audiocn": "https://audiocn.dev/r/{name}.json"
+  }
+}

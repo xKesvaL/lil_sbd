@@ -1,0 +1,62 @@
+{
+  "$schema": "https://turbo.build/schema.json",
+  "globalDependencies": [".env"],
+  "globalPassThroughEnv": [
+    "DATABASE_URL",
+    "SOCIAL_DATA_DIR",
+    "BETTER_AUTH_SECRET",
+    "BETTER_AUTH_URL",
+    "AUTH_COOKIE_DOMAIN",
+    "AUTH_TRUSTED_ORIGINS",
+    "PUBLIC_APP_URL",
+    "PUBLIC_SITE_URL",
+    "VITE_PUBLIC_SITE_URL",
+    "VITE_POSTHOG_KEY",
+    "VITE_POSTHOG_HOST",
+    "CRON_SECRET",
+    "ADMIN_EMAIL",
+    "PUBLIC_SIGNUP_ENABLED",
+    "GEMINI_API_KEY",
+    "GEMINI_MODEL",
+    "S3_ENDPOINT",
+    "S3_BUCKET",
+    "S3_REGION",
+    "S3_ACCESS_KEY_ID",
+    "S3_SECRET_ACCESS_KEY",
+    "S3_PUBLIC_URL",
+    "META_APP_ID",
+    "META_APP_SECRET",
+    "TIKTOK_CLIENT_KEY",
+    "TIKTOK_CLIENT_SECRET",
+    "GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET",
+    "GITHUB_CLIENT_ID",
+    "GITHUB_CLIENT_SECRET",
+    "DISCORD_CLIENT_ID",
+    "DISCORD_CLIENT_SECRET",
+    "NITRO_PRESET",
+    "PORT",
+    "HOST"
+  ],
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": [".output/**", "dist/**", ".content-collections/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "test": {
+      "dependsOn": ["^build"],
+      "outputs": []
+    },
+    "typecheck": {
+      "dependsOn": ["^typecheck"],
+      "outputs": []
+    },
+    "lint": {
+      "outputs": []
+    }
+  }
+}

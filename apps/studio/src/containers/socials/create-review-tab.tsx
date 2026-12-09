@@ -1,0 +1,4194 @@
+import {
+  IconAlertTriangle,
+  IconArrowRight,
+  IconArrowsShuffle,
+  IconBolt,
+  IconBookmarkPlus,
+  IconCalendarClock,
+  IconCamera,
+  IconCheck,
+  IconChevronDown,
+  IconDeviceFloppy,
+  IconDisc,
+  IconEdit,
+  IconFrame,
+  IconKeyboard,
+  IconLoader2,
+  IconPalette,
+  IconPhoto,
+  IconPlus,
+  IconRefresh,
+  IconRocket,
+  IconShieldCheck,
+  IconSparkles,
+  IconTrash,
+  IconUpload,
+  IconVideo,
+  IconWand,
+  IconWaveSine,
+  IconX,
+} from "@tabler/icons-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { toast } from "sonner";
+import { Badge } from "@lilsbd/ui/components/badge";
+import { Button } from "@lilsbd/ui/components/button";
+import { Switch } from "@lilsbd/ui/components/switch";
+import type {
+  ArtistCatalogItemRecord,
+  ArtistProfileRecord,
+  BackgroundJobRecord,
+  ColorGradePreset,
+  EditPreset,
+  HashtagPresetRecord,
+  PlatformCopyVariants,
+  PublishablePlatform,
+  SocialBrollClipRecord,
+  SocialPostRecord,
+  SocialRawClipRecord,
+  TrackAudioAnalysis,
+} from "@lilsbd/db/schema";
+import { cn } from "@lilsbd/ui/lib/utils";
+import {
+  approveAllReviewPostsServerFn,
+  approveReviewPostServerFn,
+  createAutoEditPostServerFn,
+  createAutopilotDraftServerFn,
+  createContentPackServerFn,
+  deleteSocialPostServerFn,
+  previewSyncRawClipsServerFn,
+  publishPostNowServerFn,
+  rerenderPostServerFn,
+  rerollPostCopyServerFn,
+  rerollPostEditServerFn,
+  saveRawClipToVaultServerFn,
+  updateReviewPostServerFn,
+} from "#/server/socials";
+import {
+  COLOR_GRADE_LIST,
+  COLOR_GRADE_META,
+  formatStudioDateTime,
+  formatStudioInputDateTime,
+  getStudioTimeZone,
+  parseStudioDateTimeLocalToIso,
+  PLATFORM_META,
+  PUBLISHABLE_PLATFORMS,
+  type ReleasesSection,
+  type SafeSocialConnection,
+  type SettingsSection,
+} from "./social-constants";
+import {
+  CoverFramePicker,
+  SafeZoneOverlay,
+  type SafeZoneMode,
+  WaveformTrimScrubber,
+} from "./review-visual-tools";
+import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
+import { PreEditSyncStudio, type StagedSyncClip } from "./pre-edit-sync-studio";
+import {
+  InAppCameraStudio,
+  type PackCountOption,
+  type RecordedTakePayload,
+  type StudioOutputBehavior,
+} from "./in-app-camera-studio";
+import {
+  isUploadAbortError,
+  type UploadController,
+  type UploadProgressEvent,
+  uploadMediaWithOptimization,
+} from "#/lib/chunked-uploader";
+import {
+  formatUploadBytes,
+  MAX_VIDEO_DURATION_SEC,
+  MAX_VIDEO_INGEST_BYTES,
+} from "#/lib/upload-policy";
+
+interface RawUploadApiResult {
+  storageKey: string;
+  fileName?: string;
+  sizeBytes?: number;
+  durationSec?: number;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+}
+
+interface DirectUploadApiResult {
+  storageKey?: string;
+  videoUrl: string;
+  videoFileName?: string;
+  videoSizeBytes?: number;
+}
+
+interface CreateReviewTabProps {
+  profile: ArtistProfileRecord;
+  catalog: ArtistCatalogItemRecord[];
+  posts: SocialPostRecord[];
+  rawClips: SocialRawClipRecord[];
+  brollClips?: SocialBrollClipRecord[];
+  connections: SafeSocialConnection[];
+  hashtagPresets: HashtagPresetRecord[];
+  recentJobs: BackgroundJobRecord[];
+  nextAvailableSlot: string;
+  geminiStatus?: { configured: boolean; model: string };
+  initialQuickAction?: "record" | "upload";
+  onClearQuickAction?: () => void;
+  onRefresh: () => Promise<void>;
+  onNavigateTab: (
+    tab: "queue" | "vault" | "releases" | "settings",
+    section?: SettingsSection | ReleasesSection,
+  ) => void;
+}
+
+const PRESET_LABELS: Record<EditPreset, { label: string; hint: string }> = {
+  subtle: { label: "Subtle", hint: "Clean bar punch-zooms, gentle handheld drift & soft vignette" },
+  punchy: {
+    label: "Punchy",
+    hint: "Half-bar drop zooms, real kick shakes, Dutch-tilt hits & drop flash",
+  },
+  hard: {
+    label: "Hard",
+    hint: "Kinetic zooms, virtual lens punch-ins, Dutch-tilt kicks, shakes & lighting pump",
+  },
+};
+
+function formatSlot(dateLike?: Date | string | null, timeZone?: string | null): string {
+  if (!dateLike) return "Auto-slot pending";
+  const formatted = formatStudioDateTime(dateLike, timeZone);
+  return formatted === "Unscheduled" ? "Auto-slot pending" : formatted;
+}
+
+function formatSec(sec?: number | null): string {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return "0:00";
+  const s = Math.max(0, Math.round(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+interface ActiveReviewCardActions {
+  togglePlay: () => void;
+  approve: () => void;
+  rerollCopy: () => void;
+  rerollEdit: () => void;
+  openDiscard: () => void;
+  saveIfDirty: () => Promise<void>;
+}
+
+function parseHashtagDraft(raw: string): string[] {
+  return raw
+    .split(/[\s,]+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => (t.startsWith("#") ? t : `#${t}`));
+}
+
+function ReviewInboxCard({
+  post,
+  studioTz,
+  postRawClips,
+  brollClips,
+  vaultStorageKeys,
+  catalog,
+  connections,
+  hashtagPresets,
+  activeJob,
+  lastFailedJob,
+  isActiveCard,
+  scrollOnFocus,
+  onFocusCard,
+  registerCardActions,
+  onDirtyChange,
+  onOpenRecordForPost,
+  onAttachUploadForPost,
+  onAttachVaultClipForPost,
+  onNavigateTab,
+  onRefresh,
+}: {
+  post: SocialPostRecord;
+  studioTz: string;
+  postRawClips: SocialRawClipRecord[];
+  brollClips: SocialBrollClipRecord[];
+  vaultStorageKeys: Set<string>;
+  catalog: ArtistCatalogItemRecord[];
+  connections: SafeSocialConnection[];
+  hashtagPresets: HashtagPresetRecord[];
+  activeJob?: BackgroundJobRecord;
+  lastFailedJob?: BackgroundJobRecord;
+  isActiveCard: boolean;
+  scrollOnFocus: boolean;
+  onFocusCard: () => void;
+  registerCardActions: (postId: string, actions: ActiveReviewCardActions | null) => void;
+  onDirtyChange: (postId: string, dirty: boolean) => void;
+  onOpenRecordForPost: (post: SocialPostRecord) => void;
+  onAttachUploadForPost: (post: SocialPostRecord, file: File) => Promise<void>;
+  onAttachVaultClipForPost: (post: SocialPostRecord, clip: SocialBrollClipRecord) => Promise<void>;
+  onNavigateTab: (
+    tab: "queue" | "vault" | "releases" | "settings",
+    section?: SettingsSection | ReleasesSection,
+  ) => void;
+  onRefresh: () => Promise<void>;
+}) {
+  const idPrefix = useId();
+  const isStoryPost = (post.platforms ?? []).includes("instagram_story");
+  const initialCaption = post.captionEn || post.captionFr || "";
+  const initialHashtags = post.hashtags ?? [];
+  const initialPlatforms: PublishablePlatform[] = (() => {
+    const valid = (post.platforms ?? []).filter((p): p is PublishablePlatform =>
+      PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform),
+    );
+    return valid.length > 0 ? valid : ["youtube_shorts", "instagram_reels", "tiktok"];
+  })();
+
+  const [title, setTitle] = useState(post.title);
+  const [caption, setCaption] = useState(initialCaption);
+  const [hashtags, setHashtags] = useState<string[]>(initialHashtags);
+  const [platformCopy, setPlatformCopy] = useState<PlatformCopyVariants>(post.platformCopy ?? {});
+  const [igTagsDraft, setIgTagsDraft] = useState(
+    (post.platformCopy?.instagram_reels?.hashtags ?? []).join(" "),
+  );
+  const [ttTagsDraft, setTtTagsDraft] = useState(
+    (post.platformCopy?.tiktok?.hashtags ?? []).join(" "),
+  );
+  const [copyTab, setCopyTab] = useState<"all" | "youtube_shorts" | "instagram_reels" | "tiktok">(
+    "all",
+  );
+  const [autoFirstComment, setAutoFirstComment] = useState<boolean>(post.autoFirstComment ?? true);
+  const [firstCommentText, setFirstCommentText] = useState<string>(post.firstCommentText ?? "");
+  const [customTag, setCustomTag] = useState("");
+  const [showInlineTags, setShowInlineTags] = useState(false);
+  const [platforms, setPlatforms] = useState<PublishablePlatform[]>(initialPlatforms);
+  const [catalogItemId, setCatalogItemId] = useState(post.catalogItemId ?? "");
+  const [scheduledForLocal, setScheduledForLocal] = useState(() =>
+    formatStudioInputDateTime(post.scheduledFor, studioTz),
+  );
+
+  // Track last server snapshot so background polling NEVER wipes unsaved user typing
+  const serverCopySnapshot = JSON.stringify({
+    title: post.title,
+    caption: initialCaption,
+    hashtags: initialHashtags,
+    platformCopy: post.platformCopy ?? {},
+  });
+  const lastServerSnapshotRef = useRef(serverCopySnapshot);
+  const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const attachFileInputRef = useRef<HTMLInputElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+
+  const primaryClip = postRawClips[0] ?? null;
+  const [editPreset, setEditPreset] = useState<EditPreset>(post.editRecipe?.preset ?? "punchy");
+  const [colorGrade, setColorGrade] = useState<ColorGradePreset>(
+    post.editRecipe?.colorGrade ?? "clean_natural",
+  );
+  const [safeZoneMode, setSafeZoneMode] = useState<SafeZoneMode>("off");
+  const [showCoverPicker, setShowCoverPicker] = useState(false);
+  const [tweakOffsetSec, setTweakOffsetSec] = useState<string>(
+    primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined
+      ? primaryClip.detectedOffsetSec.toFixed(2)
+      : "",
+  );
+  const [tweakClipOffsets, setTweakClipOffsets] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const c of postRawClips) {
+      map[c.id] =
+        c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+          ? c.detectedOffsetSec.toFixed(2)
+          : "0.00";
+    }
+    return map;
+  });
+  const [tweakStartSec, setTweakStartSec] = useState<string>(
+    post.editRecipe ? post.editRecipe.masterStartSec.toFixed(1) : "",
+  );
+  const [tweakDurationSec, setTweakDurationSec] = useState<string>(
+    post.editRecipe
+      ? Math.max(
+          4,
+          Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec),
+        ).toString()
+      : "18",
+  );
+  const [burnHookOverlay, setBurnHookOverlay] = useState<boolean>(
+    post.editRecipe?.burnHookOverlay ?? false,
+  );
+  const [hookOverlayText, setHookOverlayText] = useState<string>(
+    post.editRecipe?.hookOverlayText || post.onScreenHookEn || "",
+  );
+
+  const [showTweak, setShowTweak] = useState(false);
+  const [showVaultAttach, setShowVaultAttach] = useState(false);
+  const [isAttachingFootage, setIsAttachingFootage] = useState(false);
+  const [isApproving, setIsApproving] = useState(false);
+  const [isPublishing, setIsPublishing] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isRerendering, setIsRerendering] = useState(false);
+  const [isRerollingCopy, setIsRerollingCopy] = useState(false);
+  const [isSavingToVault, setIsSavingToVault] = useState(false);
+  const [isDiscarding, setIsDiscarding] = useState(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
+  const [confirmRerollAction, setConfirmRerollAction] = useState<"copy" | "edit" | null>(null);
+
+  const serverOffsetStr =
+    primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined
+      ? primaryClip.detectedOffsetSec.toFixed(2)
+      : "";
+  const serverStartStr = post.editRecipe ? post.editRecipe.masterStartSec.toFixed(1) : "";
+  const serverDurStr = post.editRecipe
+    ? Math.max(4, Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)).toString()
+    : "18";
+  const serverBurnHook = post.editRecipe?.burnHookOverlay ?? false;
+  const serverHookText = post.editRecipe?.hookOverlayText || post.onScreenHookEn || "";
+
+  const isCopyDirty =
+    title !== post.title ||
+    caption !== initialCaption ||
+    JSON.stringify(hashtags) !== JSON.stringify(initialHashtags) ||
+    JSON.stringify(platformCopy) !== JSON.stringify(post.platformCopy ?? {}) ||
+    autoFirstComment !== (post.autoFirstComment ?? true) ||
+    firstCommentText !== (post.firstCommentText ?? "") ||
+    JSON.stringify([...platforms].sort()) !== JSON.stringify([...initialPlatforms].sort()) ||
+    catalogItemId !== (post.catalogItemId ?? "") ||
+    scheduledForLocal !== formatStudioInputDateTime(post.scheduledFor, studioTz);
+
+  const hasPendingRenderTweaks = Boolean(
+    primaryClip &&
+      (tweakOffsetSec !== serverOffsetStr ||
+        tweakStartSec !== serverStartStr ||
+        tweakDurationSec !== serverDurStr ||
+        burnHookOverlay !== serverBurnHook ||
+        (burnHookOverlay && hookOverlayText !== serverHookText)),
+  );
+
+  const isDirty = isCopyDirty;
+
+  useRegisterStudioDirty(
+    `review-card-${post.id}`,
+    isCopyDirty || hasPendingRenderTweaks,
+    `Review draft "${title || post.title}"`,
+  );
+
+  useEffect(() => {
+    onDirtyChange(post.id, isCopyDirty || hasPendingRenderTweaks);
+    return () => onDirtyChange(post.id, false);
+  }, [post.id, isCopyDirty, hasPendingRenderTweaks, onDirtyChange]);
+
+  // Sync only when server copy genuinely changes (e.g. AI Director or Re-roll finished)
+  useEffect(() => {
+    if (serverCopySnapshot !== lastServerSnapshotRef.current) {
+      lastServerSnapshotRef.current = serverCopySnapshot;
+      setTitle(post.title);
+      setCaption(post.captionEn || post.captionFr || "");
+      setHashtags(post.hashtags ?? []);
+      setPlatformCopy(post.platformCopy ?? {});
+      setIgTagsDraft((post.platformCopy?.instagram_reels?.hashtags ?? []).join(" "));
+      setTtTagsDraft((post.platformCopy?.tiktok?.hashtags ?? []).join(" "));
+    }
+  }, [serverCopySnapshot, post.title, post.captionEn, post.captionFr, post.hashtags, post.platformCopy]);
+
+  useEffect(() => {
+    if (post.editRecipe) {
+      setEditPreset(post.editRecipe.preset);
+      if (post.editRecipe.colorGrade) {
+        setColorGrade(post.editRecipe.colorGrade);
+      }
+      setTweakStartSec(post.editRecipe.masterStartSec.toFixed(1));
+      setTweakDurationSec(
+        Math.max(
+          4,
+          Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec),
+        ).toString(),
+      );
+      setBurnHookOverlay(post.editRecipe.burnHookOverlay);
+      if (post.editRecipe.hookOverlayText) {
+        setHookOverlayText(post.editRecipe.hookOverlayText);
+      }
+    }
+  }, [post.editRecipe]);
+
+  const clipOffsetsSignature = postRawClips
+    .map((c) => `${c.id}:${c.detectedOffsetSec ?? ""}`)
+    .join("|");
+
+  useEffect(() => {
+    if (primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined) {
+      setTweakOffsetSec(primaryClip.detectedOffsetSec.toFixed(2));
+    }
+    const nextMap: Record<string, string> = {};
+    for (const c of postRawClips) {
+      nextMap[c.id] =
+        c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+          ? c.detectedOffsetSec.toFixed(2)
+          : "0.00";
+    }
+    setTweakClipOffsets(nextMap);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [primaryClip?.detectedOffsetSec, clipOffsetsSignature]);
+
+  const track = catalog.find((c) => c.id === catalogItemId) ?? null;
+  const connectedPlatforms = new Set(connections.map((c) => c.platform));
+  const linkedSelectedTargets = platforms.filter((p) => connectedPlatforms.has(p));
+  const pendingLinkedTargets = linkedSelectedTargets.filter((p) => {
+    const st = post.platformDeliveries?.[p]?.status;
+    return st !== "published" && st !== "inbox_ready";
+  });
+  const publishTargets =
+    pendingLinkedTargets.length > 0 ? pendingLinkedTargets : linkedSelectedTargets;
+  const deliveryEntries = platforms
+    .map((p) => ({ platform: p, delivery: post.platformDeliveries?.[p] }))
+    .filter(
+      (entry): entry is { platform: PublishablePlatform; delivery: NonNullable<typeof entry.delivery> } =>
+        Boolean(entry.delivery && entry.delivery.status !== "idle" && entry.delivery.status !== "scheduled"),
+    );
+  const failedDeliveryEntries = deliveryEntries.filter((e) => e.delivery.status === "failed");
+  const hasPartialPublish =
+    deliveryEntries.some((e) => e.delivery.status === "published" || e.delivery.status === "inbox_ready") &&
+    pendingLinkedTargets.length > 0;
+  const isProcessing = post.reviewStatus === "processing" || Boolean(activeJob);
+  const isFailed = post.reviewStatus === "failed";
+  const needsFootage = !isStoryPost && !post.videoUrl && !isProcessing && !isFailed;
+  const onlyTikTokSelected =
+    platforms.length > 0 &&
+    !platforms.includes("instagram_reels") &&
+    !platforms.includes("youtube_shorts");
+
+  const togglePlatform = (p: PublishablePlatform) => {
+    setPlatforms((prev) =>
+      prev.includes(p)
+        ? prev.length > 1
+          ? prev.filter((x) => x !== p)
+          : prev
+        : [...prev, p],
+    );
+  };
+
+  const addTags = () => {
+    const raw = customTag.trim();
+    if (!raw) return;
+    const parsed = raw
+      .split(/[\s,]+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .map((t) => (t.startsWith("#") ? t : `#${t}`));
+    setHashtags((prev) => Array.from(new Set([...prev, ...parsed])));
+    setCustomTag("");
+  };
+
+  const saveChanges = async (silent = false) => {
+    setIsSaving(true);
+    try {
+      await updateReviewPostServerFn({
+        data: {
+          postId: post.id,
+          title,
+          caption,
+          onScreenHook: hookOverlayText,
+          hashtags,
+          platformCopy,
+          autoFirstComment,
+          firstCommentText,
+          platforms,
+          catalogItemId: catalogItemId || null,
+          scheduledFor: scheduledForLocal
+            ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+            : null,
+        },
+      });
+      if (!silent) {
+        await onRefresh();
+        toast.success("Saved changes");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save changes");
+      throw err;
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleRerender = async (
+    overridePreset?: EditPreset,
+    overrideColorGrade?: ColorGradePreset,
+  ) => {
+    setIsRerendering(true);
+    try {
+      const targetPreset = overridePreset ?? editPreset;
+      const targetColorGrade = overrideColorGrade ?? colorGrade;
+      setEditPreset(targetPreset);
+      setColorGrade(targetColorGrade);
+      const parsedOffset = tweakOffsetSec.trim() !== "" ? Number(tweakOffsetSec) : undefined;
+      const parsedStart = tweakStartSec.trim() !== "" ? Number(tweakStartSec) : undefined;
+      const parsedDuration =
+        tweakDurationSec.trim() !== "" ? Number(tweakDurationSec) : undefined;
+
+      const overrideClipOffsets: Record<string, number> = {};
+      if (postRawClips.length > 1) {
+        for (const c of postRawClips) {
+          const rawVal = tweakClipOffsets[c.id];
+          if (rawVal !== undefined && rawVal.trim() !== "") {
+            const num = Number(rawVal);
+            if (Number.isFinite(num) && num >= 0) {
+              overrideClipOffsets[c.id] = num;
+            }
+          }
+        }
+      }
+
+      await rerenderPostServerFn({
+        data: {
+          postId: post.id,
+          preset: targetPreset,
+          colorGrade: targetColorGrade,
+          ...(parsedOffset !== undefined && Number.isFinite(parsedOffset)
+            ? { overrideOffsetSec: parsedOffset }
+            : {}),
+          ...(Object.keys(overrideClipOffsets).length > 0 ? { overrideClipOffsets } : {}),
+          ...(parsedStart !== undefined && Number.isFinite(parsedStart)
+            ? { overrideMasterStartSec: parsedStart }
+            : {}),
+          ...(parsedDuration !== undefined && Number.isFinite(parsedDuration)
+            ? { overrideDurationSec: Math.max(4, Math.min(45, parsedDuration)) }
+            : {}),
+          burnHookOverlay,
+          hookOverlayText,
+        },
+      });
+      await onRefresh();
+      toast.success(
+        overrideColorGrade
+          ? `Re-rendering with "${COLOR_GRADE_META[targetColorGrade].label}" look...`
+          : `Re-rendering with "${PRESET_LABELS[targetPreset].label}" preset...`,
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not start re-render");
+    } finally {
+      setIsRerendering(false);
+    }
+  };
+
+  const handleApprove = async () => {
+    setIsApproving(true);
+    try {
+      await saveChanges(true);
+      const res = await approveReviewPostServerFn({
+        data: {
+          postId: post.id,
+          scheduledFor: scheduledForLocal
+            ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+            : null,
+        },
+      });
+      await onRefresh();
+      toast.success(`Approved! Auto-scheduled for ${formatSlot(res.scheduledFor, studioTz)}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not approve post");
+    } finally {
+      setIsApproving(false);
+    }
+  };
+
+  const handlePublishNow = async () => {
+    if (linkedSelectedTargets.length === 0) {
+      toast.error("Connect at least one selected channel in Tracks & Settings first.");
+      setConfirmPublishOpen(false);
+      return;
+    }
+
+    setIsPublishing(true);
+    try {
+      await saveChanges(true);
+      const res = await publishPostNowServerFn({
+        data: { postId: post.id, platforms: publishTargets },
+      });
+      await onRefresh();
+      setConfirmPublishOpen(false);
+      if (res.allSucceeded) {
+        const liveLabels = publishTargets.map((p) => PLATFORM_META[p].shortLabel).join(", ");
+        toast.success(`Published "${title}" to ${liveLabels}!`);
+      } else if (res.anySucceeded) {
+        const succeededLabels = publishTargets
+          .filter((p) => {
+            const st = res.deliveries[p]?.status;
+            return st === "published" || st === "inbox_ready";
+          })
+          .map((p) => PLATFORM_META[p].shortLabel);
+        const failedDetails = publishTargets
+          .filter((p) => res.deliveries[p]?.status === "failed")
+          .map((p) => `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error || "Failed"}`);
+        toast.warning(
+          `Published to ${succeededLabels.join(", ")}, but failed on ${failedDetails.join(" • ")}`,
+          { duration: 9000 },
+        );
+      } else {
+        const failedDetails = publishTargets
+          .map((p) =>
+            res.deliveries[p]?.error
+              ? `${PLATFORM_META[p].shortLabel}: ${res.deliveries[p]?.error}`
+              : null,
+          )
+          .filter(Boolean);
+        toast.error(failedDetails.join(" • ") || "Publishing failed", { duration: 8000 });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Publish failed");
+    } finally {
+      setIsPublishing(false);
+    }
+  };
+
+  const handleDiscard = async () => {
+    setIsDiscarding(true);
+    try {
+      await deleteSocialPostServerFn({ data: { id: post.id } });
+      await onRefresh();
+      setConfirmDiscardOpen(false);
+      toast.success("Discarded draft");
+    } catch {
+      toast.error("Could not delete draft");
+    } finally {
+      setIsDiscarding(false);
+    }
+  };
+
+  const executeRerollCopy = async () => {
+    const prevSnapshot = {
+      title,
+      caption,
+      hashtags: [...hashtags],
+      platformCopy: structuredClone(platformCopy),
+      onScreenHook: hookOverlayText,
+    };
+    setIsRerollingCopy(true);
+    try {
+      const res = await rerollPostCopyServerFn({ data: { postId: post.id } });
+      await onRefresh();
+      toast.success(
+        res.source === "gemini"
+          ? "Generated fresh copy with AI Director"
+          : "Generated fresh copy variation",
+        {
+          action: {
+            label: "Undo",
+            onClick: () => {
+              void updateReviewPostServerFn({
+                data: {
+                  postId: post.id,
+                  title: prevSnapshot.title,
+                  caption: prevSnapshot.caption,
+                  hashtags: prevSnapshot.hashtags,
+                  platformCopy: prevSnapshot.platformCopy,
+                  onScreenHook: prevSnapshot.onScreenHook,
+                },
+              }).then(() => {
+                void onRefresh();
+                toast.success("Restored previous copy");
+              });
+            },
+          },
+        },
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not re-roll copy");
+    } finally {
+      setIsRerollingCopy(false);
+    }
+  };
+
+  const handleRerollCopy = () => {
+    if (isCopyDirty) {
+      setConfirmRerollAction("copy");
+      return;
+    }
+    void executeRerollCopy();
+  };
+
+  const executeRerollEdit = async () => {
+    setIsRerendering(true);
+    try {
+      await rerollPostEditServerFn({ data: { postId: post.id } });
+      await onRefresh();
+      toast.success("Picking an alternate cut & re-rendering...");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not re-roll edit");
+    } finally {
+      setIsRerendering(false);
+    }
+  };
+
+  const handleRerollEdit = () => {
+    if (isCopyDirty || hasPendingRenderTweaks) {
+      setConfirmRerollAction("edit");
+      return;
+    }
+    void executeRerollEdit();
+  };
+
+  const handleShuffleMultiTakeCuts = async () => {
+    setIsRerendering(true);
+    try {
+      await rerenderPostServerFn({
+        data: {
+          postId: post.id,
+          preset: post.editRecipe?.preset ?? editPreset,
+          variationSeed: Math.floor(Math.random() * 1000) + 1,
+        },
+      });
+      await onRefresh();
+      toast.success("Shuffling multi-take angle cuts & re-rendering...");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not shuffle cuts");
+    } finally {
+      setIsRerendering(false);
+    }
+  };
+
+  const handleSavePrimaryToVault = async () => {
+    if (!primaryClip) return;
+    setIsSavingToVault(true);
+    try {
+      const res = await saveRawClipToVaultServerFn({
+        data: {
+          rawClipId: primaryClip.id,
+          label: title.trim() || undefined,
+          tags: ["performance"],
+          energyLevel: "high",
+        },
+      });
+      await onRefresh();
+      toast.success(
+        res.alreadyExisted
+          ? "Clip is already saved & protected in your B-Roll Vault."
+          : "Saved clip to B-Roll Vault (exempt from auto-cleanup).",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not save clip to Vault");
+    } finally {
+      setIsSavingToVault(false);
+    }
+  };
+
+  const primarySavedInVault = primaryClip ? vaultStorageKeys.has(primaryClip.storageKey) : false;
+  const vaultSourceKind = post.editRecipe?.vaultSource?.kind;
+
+  const isMultiTake = postRawClips.length > 1 || post.editMode === "multi_take";
+  const cutCount = post.editRecipe?.segments?.length ?? 0;
+
+  const syncPct =
+    primaryClip?.syncConfidence !== null && primaryClip?.syncConfidence !== undefined
+      ? Math.round(primaryClip.syncConfidence * 100)
+      : null;
+
+  // Register card actions in parent Map ref keyed by post.id (no registration race)
+  const actionsRef = useRef<ActiveReviewCardActions | null>(null);
+  actionsRef.current = {
+    togglePlay: () => {
+      const vid = videoRef.current;
+      if (!vid) return;
+      if (vid.paused) {
+        void vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+    },
+    approve: () => {
+      if (!isProcessing && !isApproving && !isPublishing && post.videoUrl) {
+        void handleApprove();
+      }
+    },
+    rerollCopy: () => {
+      if (!isProcessing && !isRerollingCopy) {
+        handleRerollCopy();
+      }
+    },
+    rerollEdit: () => {
+      if (primaryClip && !isProcessing && !isRerendering) {
+        handleRerollEdit();
+      }
+    },
+    openDiscard: () => {
+      setConfirmDiscardOpen(true);
+    },
+    saveIfDirty: async () => {
+      if (isCopyDirty) {
+        await saveChanges(true);
+      }
+    },
+  };
+
+  useEffect(() => {
+    registerCardActions(post.id, {
+      togglePlay: () => actionsRef.current?.togglePlay(),
+      approve: () => actionsRef.current?.approve(),
+      rerollCopy: () => actionsRef.current?.rerollCopy(),
+      rerollEdit: () => actionsRef.current?.rerollEdit(),
+      openDiscard: () => actionsRef.current?.openDiscard(),
+      saveIfDirty: () => actionsRef.current?.saveIfDirty() ?? Promise.resolve(),
+    });
+    return () => registerCardActions(post.id, null);
+  }, [post.id, registerCardActions]);
+
+  useEffect(() => {
+    if (isActiveCard && scrollOnFocus && cardRef.current) {
+      cardRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [isActiveCard, scrollOnFocus]);
+
+  return (
+    <div
+      ref={cardRef}
+      onClick={onFocusCard}
+      className={cn(
+        "grid gap-5 border bg-card/55 p-4 backdrop-blur-md transition-colors md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]",
+        isActiveCard
+          ? "border-violet-400/75 ring-1 ring-violet-400/35"
+          : "border-border/75 hover:border-border",
+      )}
+    >
+      {/* Left: Vertical 9:16 Video Preview + Safe-Zone Guide (locked 1:1 to exact 9:16 frame) */}
+      <div className="flex flex-col gap-2">
+        <div className="relative overflow-hidden border border-border/80 bg-black">
+          {isStoryPost && post.thumbnailUrl ? (
+            <div className="relative mx-auto aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] overflow-hidden">
+              <img
+                src={post.thumbnailUrl}
+                alt={post.title}
+                className="size-full object-cover"
+              />
+            </div>
+          ) : post.videoUrl && !isProcessing ? (
+            <div className="relative mx-auto aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] overflow-hidden">
+              <video
+                ref={videoRef}
+                key={post.videoUrl}
+                src={post.videoUrl}
+                poster={post.thumbnailUrl ?? undefined}
+                controls
+                playsInline
+                loop
+                preload="metadata"
+                className="size-full object-cover"
+              />
+              <SafeZoneOverlay mode={safeZoneMode} />
+            </div>
+          ) : (
+            <div className="mx-auto flex aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] flex-col items-center justify-center gap-2.5 px-4 text-center text-xs text-muted-foreground">
+              {isFailed ? (
+                <>
+                  <IconAlertTriangle className="size-8 text-rose-400" />
+                  <p className="font-semibold text-rose-300">Auto-edit failed</p>
+                  {lastFailedJob?.error ? (
+                    <p className="line-clamp-3 text-xs text-rose-200/80">
+                      {lastFailedJob.error}
+                    </p>
+                  ) : null}
+                  {primaryClip ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isRerendering}
+                      onClick={() => void handleRerender()}
+                    >
+                      <IconRefresh className="size-3.5" />
+                      <span>Retry Render</span>
+                    </Button>
+                  ) : null}
+                </>
+              ) : needsFootage ? (
+                <div className="flex w-full flex-col items-center gap-2.5 text-center">
+                  <div className="flex size-10 items-center justify-center border border-amber-500/45 bg-amber-500/15 text-amber-300">
+                    <IconVideo className="size-5" />
+                  </div>
+                  <p className="font-semibold text-foreground">Footage Needed — Rollout Slot</p>
+                  {post.audioTimestamp ? (
+                    <p className="font-mono text-xs text-violet-300">{post.audioTimestamp}</p>
+                  ) : null}
+                  {post.shotList && post.shotList.length > 0 ? (
+                    <ul className="w-full space-y-1 border border-border/60 bg-background/60 p-2 text-left text-[0.7rem] text-muted-foreground">
+                      {post.shotList.slice(0, 3).map((s) => (
+                        <li key={s.id} className="line-clamp-2">
+                          • {s.text}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  <input
+                    ref={attachFileInputRef}
+                    type="file"
+                    accept="video/mp4,video/quicktime,video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = "";
+                      if (!f) return;
+                      setIsAttachingFootage(true);
+                      void onAttachUploadForPost(post, f).finally(() =>
+                        setIsAttachingFootage(false),
+                      );
+                    }}
+                  />
+                  <div className="flex w-full flex-col gap-1.5 pt-1">
+                    {track && (track.masterAudioPath || track.audioPreviewUrl) ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={isAttachingFootage}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenRecordForPost(post);
+                        }}
+                        className="w-full"
+                      >
+                        <IconCamera className="size-3.5" />
+                        <span>Record Take</span>
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={isAttachingFootage}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        attachFileInputRef.current?.click();
+                      }}
+                      className="w-full"
+                    >
+                      {isAttachingFootage ? (
+                        <IconLoader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <IconUpload className="size-3.5" />
+                      )}
+                      <span>Upload Clip</span>
+                    </Button>
+                    {brollClips.length > 0 ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={isAttachingFootage}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShowVaultAttach((v) => !v);
+                        }}
+                        className="w-full text-violet-300"
+                      >
+                        <span>{showVaultAttach ? "Hide Vault Clips" : "Pick from Vault"}</span>
+                      </Button>
+                    ) : null}
+                    {showVaultAttach && brollClips.length > 0 ? (
+                      <div className="max-h-28 w-full space-y-1 overflow-y-auto border border-border/70 bg-background/85 p-1.5 text-left">
+                        {brollClips.slice(0, 8).map((clip) => (
+                          <button
+                            key={clip.id}
+                            type="button"
+                            disabled={isAttachingFootage}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setIsAttachingFootage(true);
+                              setShowVaultAttach(false);
+                              void onAttachVaultClipForPost(post, clip).finally(() =>
+                                setIsAttachingFootage(false),
+                              );
+                            }}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 px-2 py-1 text-left text-xs text-foreground hover:bg-primary/20"
+                          >
+                            <span className="truncate">{clip.label}</span>
+                            <span className="shrink-0 font-mono text-[0.65rem] text-muted-foreground">
+                              {clip.durationSec ? `${Math.round(clip.durationSec)}s` : ""}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <IconLoader2 className="size-8 animate-spin text-violet-300" />
+                  <p className="font-semibold text-foreground">
+                    {activeJob?.stageLabel || "Preparing auto-edit..."}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    Syncing audio &amp; rendering beat-synced 1080×1920 video
+                  </p>
+                </>
+              )}
+            </div>
+          )}
+
+          {activeJob ? (
+            <div className="absolute inset-x-0 bottom-0 bg-background/92 p-2.5 backdrop-blur-md">
+              <div className="flex items-center justify-between text-[0.68rem]">
+                <span className="truncate font-semibold text-foreground">
+                  {activeJob.stageLabel}
+                </span>
+                <span className="ml-2 shrink-0 font-mono font-semibold text-violet-300">
+                  {activeJob.progress}%
+                </span>
+              </div>
+              <div className="mt-1 h-1.5 w-full overflow-hidden bg-muted">
+                <div
+                  className="h-full bg-primary transition-all duration-300"
+                  style={{ width: `${Math.max(6, activeJob.progress)}%` }}
+                />
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Safe-Zone Guide Toggle Strip */}
+        {post.videoUrl && !isProcessing ? (
+          <div className="flex items-center justify-between gap-1 border border-border/60 bg-background/60 px-2 py-1">
+            <span className="inline-flex items-center gap-1 text-[0.62rem] font-semibold uppercase tracking-wider text-muted-foreground">
+              <IconFrame className="size-3 text-violet-300" />
+              <span>Safe Zone</span>
+            </span>
+            <div className="inline-flex items-center gap-0.5 text-[0.62rem]">
+              {(
+                [
+                  { id: "off", label: "Off" },
+                  { id: "instagram_reels", label: "IG" },
+                  { id: "tiktok", label: "TT" },
+                  { id: "youtube_shorts", label: "YT" },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSafeZoneMode(opt.id);
+                  }}
+                  className={cn(
+                    "cursor-pointer px-1.5 py-0.5 font-semibold transition-colors",
+                    safeZoneMode === opt.id
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        <div className="flex items-center justify-between gap-2 text-[0.68rem] text-muted-foreground">
+          <span className="truncate" title={post.videoFileName || primaryClip?.fileName || ""}>
+            {post.videoFileName || primaryClip?.fileName || "Uploaded clip"}
+          </span>
+          {post.videoSizeBytes ? (
+            <span className="shrink-0 font-mono">{formatBytes(post.videoSizeBytes)}</span>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Right: Quick Review Controls & 1-Tap Approve */}
+      <div className="flex min-w-0 flex-col justify-between gap-4">
+        <div className="space-y-3.5">
+          {/* Header Badges (consolidated + separated Discard action) */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge className="border-amber-500/40 bg-amber-500/15 text-xs text-amber-200">
+                  <IconCalendarClock className="mr-1 size-3" />
+                  Slot:{" "}
+                  {formatSlot(
+                    scheduledForLocal
+                      ? parseStudioDateTimeLocalToIso(scheduledForLocal, studioTz)
+                      : post.scheduledFor,
+                    studioTz,
+                  )}
+                </Badge>
+                {track ? (
+                  <Badge variant="outline" className="text-xs">
+                    <IconDisc className="mr-1 size-3 text-violet-300" />
+                    {track.title} ({track.bpm ?? 200} BPM)
+                  </Badge>
+                ) : null}
+                {vaultSourceKind ? (
+                  <Badge className="border-fuchsia-400/45 bg-fuchsia-500/15 text-xs text-fuchsia-200">
+                    {vaultSourceKind === "evergreen_recycle" ? "Recycled Cut" : "B-Roll Vault"}
+                  </Badge>
+                ) : null}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {post.videoUrl && !isProcessing ? (
+                  <Button
+                    size="sm"
+                    variant={showCoverPicker ? "secondary" : "ghost"}
+                    onClick={() => setShowCoverPicker((v) => !v)}
+                    title="Pick sharp cover frame for Instagram Reels & Shorts"
+                  >
+                    <IconPhoto className="size-3.5 text-violet-300" />
+                    <span>Cover</span>
+                  </Button>
+                ) : null}
+                <Button size="sm" variant="ghost" onClick={() => setShowTweak((v) => !v)}>
+                  <IconEdit className="size-3.5" />
+                  <span>{showTweak ? "Hide Tweak" : "Tweak"}</span>
+                </Button>
+                <span aria-hidden="true" className="h-4 w-px bg-border/70" />
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  onClick={() => setConfirmDiscardOpen(true)}
+                  aria-label="Discard draft"
+                  title="Discard draft (Shift+D)"
+                  className="hover:bg-destructive/15"
+                >
+                  <IconTrash className="size-4 text-destructive" />
+                </Button>
+              </div>
+            </div>
+
+            {/* Compact 1-Line Technical Subtitle */}
+            {(primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined) ||
+            isMultiTake ||
+            post.editRecipe ? (
+              <p className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-muted-foreground">
+                {primaryClip && primaryClip.detectedOffsetSec !== null ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 font-medium",
+                      (syncPct ?? 0) >= 35 ? "text-emerald-300" : "text-amber-200",
+                    )}
+                  >
+                    <IconWaveSine className="size-3.5" />
+                    {(syncPct ?? 0) >= 35
+                      ? `Synced @ ${formatSec(primaryClip.detectedOffsetSec)} (${syncPct}%)`
+                      : `Drop-Snap @ ${formatSec(primaryClip.detectedOffsetSec)}`}
+                  </span>
+                ) : null}
+                {isMultiTake ? (
+                  <span className="inline-flex items-center gap-1 text-violet-200">
+                    <IconArrowsShuffle className="size-3.5" />
+                    {postRawClips.length} Angles{cutCount > 1 ? ` · ${cutCount} Cuts` : ""}
+                  </span>
+                ) : null}
+                {post.editRecipe ? (
+                  <span className="inline-flex items-center gap-1 text-violet-200">
+                    <IconBolt className="size-3.5" />
+                    {PRESET_LABELS[post.editRecipe.preset]?.label ?? post.editRecipe.preset} ·{" "}
+                    {Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)}s
+                  </span>
+                ) : null}
+              </p>
+            ) : null}
+          </div>
+
+          {/* 1-Click Preset & AI Re-Roll Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-border/55 bg-background/60 px-3 py-2 text-xs">
+            {primaryClip ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                    <IconWand className="size-3.5 text-violet-300" />
+                    <span>Beat FX</span>
+                  </span>
+                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+                    {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
+                      const active = (post.editRecipe?.preset ?? editPreset) === p;
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          disabled={isProcessing || isRerendering}
+                          onClick={() => void handleRerender(p)}
+                          title={PRESET_LABELS[p].hint}
+                          className={cn(
+                            "cursor-pointer px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {PRESET_LABELS[p].label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                    <IconPalette className="size-3.5 text-violet-300" />
+                    <span>Look</span>
+                  </span>
+                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
+                    {COLOR_GRADE_LIST.map((g) => {
+                      const active = (post.editRecipe?.colorGrade ?? colorGrade) === g;
+                      return (
+                        <button
+                          key={g}
+                          type="button"
+                          disabled={isProcessing || isRerendering}
+                          onClick={() => void handleRerender(undefined, g)}
+                          title={COLOR_GRADE_META[g].hint}
+                          className={cn(
+                            "inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                            active
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <span
+                            className={cn("size-1.5 rounded-full", COLOR_GRADE_META[g].swatchClass)}
+                          />
+                          <span>{COLOR_GRADE_META[g].shortLabel}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <span className="text-[0.7rem] font-medium text-muted-foreground">
+                Direct Upload
+              </span>
+            )}
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isProcessing || isRerollingCopy}
+                onClick={() => void handleRerollCopy()}
+              >
+                {isRerollingCopy ? (
+                  <IconLoader2 className="size-3 animate-spin" />
+                ) : (
+                  <IconSparkles className="size-3 text-violet-300" />
+                )}
+                <span>Re-roll Copy</span>
+              </Button>
+              {isMultiTake ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isProcessing || isRerendering}
+                  onClick={() => void handleShuffleMultiTakeCuts()}
+                >
+                  <IconArrowsShuffle className="size-3 text-violet-300" />
+                  <span>Shuffle Cuts</span>
+                </Button>
+              ) : null}
+              {primaryClip ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isProcessing || isRerendering}
+                  onClick={() => void handleRerollEdit()}
+                >
+                  <IconRefresh className={cn("size-3", isRerendering && "animate-spin")} />
+                  <span>Re-roll Edit</span>
+                </Button>
+              ) : null}
+              {primaryClip && !primarySavedInVault ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isSavingToVault}
+                  onClick={() => void handleSavePrimaryToVault()}
+                  title="Promote this raw take into your reusable B-Roll Vault (exempt from retention cleanup)"
+                >
+                  {isSavingToVault ? (
+                    <IconLoader2 className="size-3 animate-spin" />
+                  ) : (
+                    <IconBookmarkPlus className="size-3 text-violet-300" />
+                  )}
+                  <span>Save to Vault</span>
+                </Button>
+              ) : primaryClip && primarySavedInVault ? (
+                <span className="inline-flex items-center gap-1 border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[0.66rem] font-medium text-emerald-300">
+                  <IconCheck className="size-3" />
+                  <span>In Vault</span>
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {isMultiTake && postRawClips.length > 1 ? (
+            <div className="flex flex-wrap items-center gap-1.5 text-[0.68rem]">
+              {postRawClips.map((c, idx) => {
+                const pct =
+                  c.syncConfidence !== null && c.syncConfidence !== undefined
+                    ? Math.round(c.syncConfidence * 100)
+                    : null;
+                return (
+                  <span
+                    key={c.id}
+                    className="border border-border/60 bg-background/60 px-2 py-0.5 text-muted-foreground"
+                  >
+                    Take {idx + 1}
+                    {c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+                      ? ` @ ${formatSec(c.detectedOffsetSec)}${pct !== null ? ` (${pct}%)` : ""}`
+                      : " (syncing...)"}
+                  </span>
+                );
+              })}
+            </div>
+          ) : null}
+
+          {post.editRecipe?.autopilotEvaluation?.requested &&
+          !post.editRecipe.autopilotEvaluation.approved &&
+          post.editRecipe.autopilotEvaluation.holdReason ? (
+            <div className="flex items-start gap-2 border border-amber-500/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-100">
+              <IconAlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-300" />
+              <div>
+                <span className="font-semibold text-amber-200">
+                  Held by Autopilot safety check:{" "}
+                </span>
+                <span>{post.editRecipe.autopilotEvaluation.holdReason}</span>
+              </div>
+            </div>
+          ) : null}
+
+          {post.editRecipe?.aiDirector?.directorNotes ? (
+            <div className="flex items-start gap-2 border-l-2 border-violet-400/70 bg-primary/10 px-3 py-2 text-xs text-muted-foreground">
+              <IconSparkles className="mt-0.5 size-3.5 shrink-0 text-violet-300" />
+              <div>
+                <span className="font-semibold text-foreground">
+                  {post.editRecipe.aiDirector.source === "gemini"
+                    ? "AI Director"
+                    : "DSP Director"}
+                  :{" "}
+                </span>
+                <span>{post.editRecipe.aiDirector.directorNotes}</span>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Optional Per-Platform Copy Tabs (All / YT / IG / TikTok) */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex border border-border/75 bg-background/60 p-0.5 text-[0.68rem]">
+                {(
+                  [
+                    { id: "all", label: "All (Shared)" },
+                    {
+                      id: "youtube_shorts",
+                      label: "YT Shorts",
+                      hasCustom: Boolean(
+                        platformCopy.youtube_shorts?.title || platformCopy.youtube_shorts?.description,
+                      ),
+                    },
+                    {
+                      id: "instagram_reels",
+                      label: "IG Reels",
+                      hasCustom: Boolean(platformCopy.instagram_reels?.caption),
+                    },
+                    {
+                      id: "tiktok",
+                      label: "TikTok",
+                      hasCustom: Boolean(platformCopy.tiktok?.caption),
+                    },
+                  ] as const
+                ).map((tab) => {
+                  const active = copyTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setCopyTab(tab.id)}
+                      className={cn(
+                        "inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 font-semibold transition-colors",
+                        active
+                          ? "bg-primary/25 text-violet-100"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <span>{tab.label}</span>
+                      {"hasCustom" in tab && tab.hasCustom ? (
+                        <span className="size-1.5 rounded-full bg-violet-400" />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {copyTab !== "all" ? (
+                <span className="text-[0.64rem] text-muted-foreground">
+                  Tailored override (falls back to Shared if empty)
+                </span>
+              ) : null}
+            </div>
+
+            {copyTab === "all" ? (
+              <>
+                {/* Title */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-title`}
+                      className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Title
+                    </label>
+                    <span
+                      className={cn(
+                        "font-mono text-[0.65rem]",
+                        title.length > 100
+                          ? "text-rose-300"
+                          : title.length > 85
+                            ? "text-amber-300"
+                            : "text-muted-foreground/80",
+                      )}
+                    >
+                      {title.length}/100
+                    </span>
+                  </div>
+                  <input
+                    id={`${idPrefix}-title`}
+                    type="text"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                    placeholder="Video / YouTube Shorts title..."
+                    className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+                  />
+                </div>
+
+                {/* Caption */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-caption`}
+                      className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Caption
+                    </label>
+                    <span className="font-mono text-[0.65rem] text-muted-foreground/80">
+                      {caption.length} chars
+                    </span>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-caption`}
+                    rows={3}
+                    value={caption}
+                    onChange={(e) => setCaption(e.target.value)}
+                    placeholder="Direct, human caption..."
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+                  />
+                </div>
+              </>
+            ) : copyTab === "youtube_shorts" ? (
+              <>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-yt-title`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      YouTube Shorts Title (searchable)
+                    </label>
+                    <span className="font-mono text-xs text-muted-foreground/80">
+                      {(platformCopy.youtube_shorts?.title ?? "").length}/100
+                    </span>
+                  </div>
+                  <input
+                    id={`${idPrefix}-yt-title`}
+                    type="text"
+                    maxLength={100}
+                    value={platformCopy.youtube_shorts?.title ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        youtube_shorts: {
+                          ...prev.youtube_shorts,
+                          title: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={title || "LIL SBD - Track Name (200 BPM Uptempo)"}
+                    className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-yt-desc`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      YouTube Shorts Description
+                    </label>
+                    <span
+                      className={cn(
+                        "font-mono text-xs",
+                        (platformCopy.youtube_shorts?.description ?? "").length > 820
+                          ? "text-amber-300"
+                          : "text-muted-foreground/80",
+                      )}
+                    >
+                      {(platformCopy.youtube_shorts?.description ?? "").length}/900
+                    </span>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-yt-desc`}
+                    rows={3}
+                    maxLength={900}
+                    value={platformCopy.youtube_shorts?.description ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        youtube_shorts: {
+                          ...prev.youtube_shorts,
+                          description: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </>
+            ) : copyTab === "instagram_reels" ? (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-ig-caption`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      Instagram Reels Caption
+                    </label>
+                    <span
+                      className={cn(
+                        "font-mono text-xs",
+                        (platformCopy.instagram_reels?.caption ?? "").length > 540
+                          ? "text-amber-300"
+                          : "text-muted-foreground/80",
+                      )}
+                    >
+                      {(platformCopy.instagram_reels?.caption ?? "").length}/600
+                    </span>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-ig-caption`}
+                    rows={3}
+                    maxLength={600}
+                    value={platformCopy.instagram_reels?.caption ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        instagram_reels: {
+                          ...prev.instagram_reels,
+                          caption: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-ig-tags`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      IG Hashtags (space-separated)
+                    </label>
+                    <span className="font-mono text-xs text-muted-foreground/80">
+                      {(platformCopy.instagram_reels?.hashtags ?? []).length} tags (3–6 ideal)
+                    </span>
+                  </div>
+                  <input
+                    id={`${idPrefix}-ig-tags`}
+                    type="text"
+                    value={igTagsDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setIgTagsDraft(raw);
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        instagram_reels: {
+                          ...prev.instagram_reels,
+                          hashtags: parseHashtagDraft(raw),
+                        },
+                      }));
+                    }}
+                    onBlur={() => {
+                      const normalized = parseHashtagDraft(igTagsDraft);
+                      setIgTagsDraft(normalized.join(" "));
+                    }}
+                    placeholder={hashtags.join(" ")}
+                    className="h-8 w-full border border-border/75 bg-background/80 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-tt-caption`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      TikTok Caption
+                    </label>
+                    <span
+                      className={cn(
+                        "font-mono text-xs",
+                        (platformCopy.tiktok?.caption ?? "").length > 360
+                          ? "text-amber-300"
+                          : "text-muted-foreground/80",
+                      )}
+                    >
+                      {(platformCopy.tiktok?.caption ?? "").length}/400
+                    </span>
+                  </div>
+                  <textarea
+                    id={`${idPrefix}-tt-caption`}
+                    rows={3}
+                    maxLength={400}
+                    value={platformCopy.tiktok?.caption ?? ""}
+                    onChange={(e) =>
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        tiktok: {
+                          ...prev.tiktok,
+                          caption: e.target.value,
+                        },
+                      }))
+                    }
+                    placeholder={caption}
+                    className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor={`${idPrefix}-tt-tags`}
+                      className="text-xs font-semibold uppercase tracking-wider text-muted-foreground"
+                    >
+                      TikTok Hashtags (space-separated)
+                    </label>
+                    <span className="font-mono text-xs text-muted-foreground/80">
+                      {(platformCopy.tiktok?.hashtags ?? []).length} tags (3–5 ideal)
+                    </span>
+                  </div>
+                  <input
+                    id={`${idPrefix}-tt-tags`}
+                    type="text"
+                    value={ttTagsDraft}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setTtTagsDraft(raw);
+                      setPlatformCopy((prev) => ({
+                        ...prev,
+                        tiktok: {
+                          ...prev.tiktok,
+                          hashtags: parseHashtagDraft(raw),
+                        },
+                      }));
+                    }}
+                    onBlur={() => {
+                      const normalized = parseHashtagDraft(ttTagsDraft);
+                      setTtTagsDraft(normalized.join(" "));
+                    }}
+                    placeholder={hashtags.slice(0, 4).join(" ")}
+                    className="h-8 w-full border border-border/75 bg-background/80 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Auto First Comment Toggle (YT Shorts & IG Reels) */}
+          <div
+            className={cn(
+              "flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-background/55 px-2.5 py-2 text-xs",
+              onlyTikTokSelected && "opacity-65",
+            )}
+          >
+            <label
+              htmlFor={`${idPrefix}-first-comment`}
+              className="inline-flex cursor-pointer items-center gap-2 text-foreground"
+            >
+              <Switch
+                id={`${idPrefix}-first-comment`}
+                size="sm"
+                checked={autoFirstComment}
+                onCheckedChange={setAutoFirstComment}
+              />
+              <span className="font-medium">Auto First Comment</span>
+              <span className="text-xs text-muted-foreground">
+                {onlyTikTokSelected
+                  ? "(Skipped — only TikTok selected)"
+                  : "(YT Shorts & IG Reels — Track ID + link)"}
+              </span>
+            </label>
+            {autoFirstComment && !onlyTikTokSelected ? (
+              <div className="flex min-w-52 flex-1 items-center gap-2">
+                <input
+                  type="text"
+                  aria-label="Custom Auto First Comment"
+                  value={firstCommentText}
+                  onChange={(e) => setFirstCommentText(e.target.value)}
+                  placeholder={
+                    track
+                      ? `Auto: Track ID: ${track.title} (${track.bpm ?? 200} BPM) — lilsbd.com/listen/${track.slug}`
+                      : "Auto: Track ID + smart link (optional custom override)"
+                  }
+                  maxLength={400}
+                  className="h-8 flex-1 border border-border/70 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
+                <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                  {firstCommentText.length}/400
+                </span>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Target Platform Toggles */}
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="block text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                Publish To
+              </span>
+              {linkedSelectedTargets.length === 0 && !isStoryPost ? (
+                <button
+                  type="button"
+                  onClick={() => onNavigateTab("settings", "channels")}
+                  className="inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-amber-300 hover:underline"
+                >
+                  <IconAlertTriangle className="size-3.5" />
+                  <span>No connected channels selected — Connect in Settings →</span>
+                </button>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {PUBLISHABLE_PLATFORMS.map((p) => {
+                const meta = PLATFORM_META[p];
+                const active = platforms.includes(p);
+                const isLinked = connectedPlatforms.has(p);
+                const deliv = post.platformDeliveries?.[p];
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => togglePlatform(p)}
+                    title={
+                      deliv?.error
+                        ? `${meta.label} — Failed: ${deliv.error}`
+                        : deliv?.status === "published" || deliv?.status === "inbox_ready"
+                          ? `${meta.label} — Already delivered`
+                          : isLinked
+                            ? `${meta.label} — Connected`
+                            : `${meta.label} — Not connected yet (link in Settings)`
+                    }
+                    className={cn(
+                      "inline-flex h-8 cursor-pointer items-center gap-1.5 border px-2.5 text-xs font-medium transition-colors",
+                      active
+                        ? meta.badgeClass
+                        : "border-border/65 bg-background/50 text-muted-foreground hover:border-border hover:text-foreground",
+                    )}
+                  >
+                    {active ? <IconCheck className="size-3 shrink-0" /> : null}
+                    <meta.Icon className="size-3.5 shrink-0" />
+                    <span>{meta.shortLabel}</span>
+                    {deliv?.status === "failed" ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-rose-400"
+                        title={deliv.error || "Publish failed"}
+                      />
+                    ) : deliv?.status === "published" || deliv?.status === "inbox_ready" ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-emerald-400"
+                        title={deliv.status === "inbox_ready" ? "Sent to TikTok Inbox" : "Published live"}
+                      />
+                    ) : !isLinked ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                        title="Account not connected yet"
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+            {failedDeliveryEntries.length > 0 ? (
+              <div className="space-y-1 border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-xs text-rose-200">
+                <p className="font-semibold">
+                  {hasPartialPublish
+                    ? "Partial publish — some channels failed (already-live channels won't be double-posted):"
+                    : "Publish error:"}
+                </p>
+                {failedDeliveryEntries.map(({ platform, delivery }) => (
+                  <p key={platform} className="text-rose-100/90">
+                    <span className="font-semibold">{PLATFORM_META[platform].label}:</span>{" "}
+                    {delivery.error || "Publishing failed"}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Hashtags Preview + Lightweight Inline Tag Editor */}
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {hashtags.map((tag) => (
+                <span
+                  key={tag}
+                  className="inline-flex items-center gap-1 border border-border/65 bg-background/65 px-2 py-0.5 text-xs text-muted-foreground"
+                >
+                  <span>{tag}</span>
+                  <button
+                    type="button"
+                    onClick={() => setHashtags((prev) => prev.filter((t) => t !== tag))}
+                    aria-label={`Remove ${tag}`}
+                    className="cursor-pointer p-0.5 transition-colors hover:text-foreground"
+                  >
+                    <IconX className="size-3" />
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                aria-expanded={showInlineTags}
+                onClick={() => {
+                  setShowInlineTags((v) => !v);
+                  setTimeout(() => tagInputRef.current?.focus(), 40);
+                }}
+                className="inline-flex min-h-7 cursor-pointer items-center gap-1 border border-dashed border-border/70 px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:border-violet-400/60 hover:text-foreground"
+              >
+                <IconPlus className="size-3" />
+                <span>
+                  {showInlineTags
+                    ? "Done"
+                    : hashtags.length === 0
+                      ? "Add hashtags"
+                      : "Add"}
+                </span>
+              </button>
+            </div>
+
+            {showInlineTags ? (
+              <div className="flex flex-wrap items-center gap-1.5 border border-border/65 bg-background/65 p-2">
+                <input
+                  ref={tagInputRef}
+                  type="text"
+                  aria-label="Add hashtags"
+                  value={customTag}
+                  onChange={(e) => setCustomTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addTags();
+                    }
+                  }}
+                  placeholder="Add #hashtags (press Enter)..."
+                  className="h-8 min-w-36 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
+                <Button type="button" size="sm" variant="outline" onClick={addTags}>
+                  Add Tags
+                </Button>
+                {hashtagPresets.slice(0, 3).map((preset) => (
+                  <Button
+                    key={preset.id}
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setHashtags((prev) => Array.from(new Set([...prev, ...preset.tags])))
+                    }
+                  >
+                    + {preset.name}
+                  </Button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Collapsible Cover Frame Picker */}
+          {showCoverPicker && post.videoUrl && !isProcessing ? (
+            <div className="border border-violet-400/35 bg-background/80 p-3.5">
+              <CoverFramePicker
+                postId={post.id}
+                currentThumbnailUrl={post.thumbnailUrl}
+                currentCoverOffsetSec={post.editRecipe?.coverOffsetSec}
+                initialCoverTitleText={post.editRecipe?.coverTitleText}
+                candidates={post.editRecipe?.coverCandidates ?? []}
+                getVideoCurrentTime={() => videoRef.current?.currentTime ?? null}
+                onRefresh={onRefresh}
+              />
+            </div>
+          ) : null}
+
+          {/* Collapsible Quick Tweak Section */}
+          {showTweak ? (
+            <div className="space-y-3.5 border border-violet-400/35 bg-background/80 p-3.5">
+              {primaryClip ? (
+                <div className="space-y-3 border-b border-border/55 pb-3.5">
+                  <p className="text-[0.7rem] font-bold uppercase tracking-wider text-violet-300">
+                    Visual Waveform Trim, Sync &amp; Re-Render
+                  </p>
+
+                  {track?.audioAnalysis ? (
+                    <WaveformTrimScrubber
+                      analysis={track.audioAnalysis}
+                      startSec={Number(tweakStartSec) || post.editRecipe?.masterStartSec || 0}
+                      durationSec={Number(tweakDurationSec) || 16}
+                      offsetSec={
+                        tweakOffsetSec.trim() !== "" && Number.isFinite(Number(tweakOffsetSec))
+                          ? Number(tweakOffsetSec)
+                          : null
+                      }
+                      initialOffsetSec={primaryClip.detectedOffsetSec ?? null}
+                      onChangeStartSec={(next) => setTweakStartSec(next.toFixed(1))}
+                      onChangeDurationSec={(next) => setTweakDurationSec(String(next))}
+                      onChangeOffsetSec={(next) => setTweakOffsetSec(next.toFixed(2))}
+                      onSnapDrop={(dropStart) => {
+                        setTweakStartSec(dropStart.toFixed(1));
+                        setTweakOffsetSec(dropStart.toFixed(2));
+                      }}
+                    />
+                  ) : null}
+
+                  <div className="grid gap-2.5 sm:grid-cols-3">
+                    <div>
+                      <label
+                        htmlFor={`${idPrefix}-offset`}
+                        className="block text-xs font-semibold text-muted-foreground"
+                      >
+                        {postRawClips.length > 1 ? "Angle 1 Sync (sec)" : "Sync Offset (sec)"}
+                      </label>
+                      <input
+                        id={`${idPrefix}-offset`}
+                        type="number"
+                        step="0.05"
+                        value={tweakOffsetSec}
+                        onChange={(e) => {
+                          setTweakOffsetSec(e.target.value);
+                          if (primaryClip) {
+                            setTweakClipOffsets((prev) => ({
+                              ...prev,
+                              [primaryClip.id]: e.target.value,
+                            }));
+                          }
+                        }}
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                      <p className="mt-0.5 text-[0.68rem] text-muted-foreground">
+                        Raw clip → master track alignment
+                      </p>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${idPrefix}-start`}
+                        className="block text-xs font-semibold text-muted-foreground"
+                      >
+                        Clip Start (sec)
+                      </label>
+                      <input
+                        id={`${idPrefix}-start`}
+                        type="number"
+                        step="0.5"
+                        value={tweakStartSec}
+                        onChange={(e) => setTweakStartSec(e.target.value)}
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                      <p className="mt-0.5 text-[0.68rem] text-muted-foreground">
+                        Track section start
+                      </p>
+                    </div>
+                    <div>
+                      <label
+                        htmlFor={`${idPrefix}-duration`}
+                        className="block text-xs font-semibold text-muted-foreground"
+                      >
+                        Length (4–45 sec)
+                      </label>
+                      <input
+                        id={`${idPrefix}-duration`}
+                        type="number"
+                        min={4}
+                        max={45}
+                        value={tweakDurationSec}
+                        onChange={(e) => setTweakDurationSec(e.target.value)}
+                        className="mt-1 h-8 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                      <p className="mt-0.5 text-[0.68rem] text-muted-foreground">
+                        Final vertical cut duration
+                      </p>
+                    </div>
+                  </div>
+
+                  {postRawClips.length > 1 ? (
+                    <div className="space-y-2 border border-border/60 bg-background/45 p-2.5">
+                      <p className="text-[0.7rem] font-semibold text-muted-foreground">
+                        Per-Angle Sync Offsets (adjust any low-volume angle &amp; Re-Render)
+                      </p>
+                      <div className="grid gap-2 sm:grid-cols-2">
+                        {postRawClips.map((clip, idx) => {
+                          const valStr =
+                            tweakClipOffsets[clip.id] ??
+                            (clip.detectedOffsetSec !== null && clip.detectedOffsetSec !== undefined
+                              ? clip.detectedOffsetSec.toFixed(2)
+                              : "0.00");
+                          const confPct =
+                            clip.syncConfidence !== null && clip.syncConfidence !== undefined
+                              ? Math.round(clip.syncConfidence * 100)
+                              : null;
+                          const setClipVal = (nextStr: string) => {
+                            setTweakClipOffsets((prev) => ({ ...prev, [clip.id]: nextStr }));
+                            if (idx === 0) setTweakOffsetSec(nextStr);
+                          };
+                          return (
+                            <div
+                              key={clip.id}
+                              className="flex flex-wrap items-center justify-between gap-1.5 border border-border/50 bg-card/50 px-2 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold text-foreground">
+                                  Angle {idx + 1}
+                                </span>
+                                {confPct !== null ? (
+                                  <span
+                                    className={cn(
+                                      "ml-1.5 font-mono text-[0.65rem]",
+                                      confPct < 35 ? "text-amber-300" : "text-emerald-300",
+                                    )}
+                                  >
+                                    ({confPct}%)
+                                  </span>
+                                ) : null}
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = Number(valStr) || 0;
+                                    setClipVal(Math.max(0, cur - 0.1).toFixed(2));
+                                  }}
+                                  className="h-6 cursor-pointer border border-border/75 bg-background/70 px-1.5 font-mono text-[0.65rem] hover:border-violet-400"
+                                >
+                                  -.1
+                                </button>
+                                <input
+                                  type="number"
+                                  aria-label={`Angle ${idx + 1} sync offset seconds`}
+                                  step="0.05"
+                                  value={valStr}
+                                  onChange={(e) => setClipVal(e.target.value)}
+                                  className="h-6 w-16 border border-border/75 bg-background px-1.5 font-mono text-[0.7rem] text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const cur = Number(valStr) || 0;
+                                    setClipVal((cur + 0.1).toFixed(2));
+                                  }}
+                                  className="h-6 cursor-pointer border border-border/75 bg-background/70 px-1.5 font-mono text-[0.65rem] hover:border-violet-400"
+                                >
+                                  +.1
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {track?.audioAnalysis?.drops?.length ? (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-muted-foreground">Snap to drop (3.5s buildup):</span>
+                      {track.audioAnalysis.drops.map((d, idx) => {
+                        const leadIn = Math.max(0, Number((d.dropImpactSec - 3.5).toFixed(1)));
+                        return (
+                          <button
+                            key={d.id || idx}
+                            type="button"
+                            onClick={() => {
+                              setTweakOffsetSec(leadIn.toFixed(2));
+                              setTweakStartSec(leadIn.toFixed(1));
+                            }}
+                            className="min-h-7 cursor-pointer border border-violet-400/40 bg-primary/15 px-2 py-0.5 text-xs text-violet-200 transition-colors hover:bg-primary/30"
+                          >
+                            {d.label} ({formatSec(d.dropImpactSec)})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {hasPendingRenderTweaks ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/45 bg-amber-500/12 px-3 py-2 text-xs text-amber-100">
+                      <span>Re-render required to apply trim, sync, or hook overlay changes.</span>
+                      <Button
+                        type="button"
+                        size="xs"
+                        disabled={isProcessing || isRerendering}
+                        onClick={() => void handleRerender()}
+                      >
+                        {isRerendering ? (
+                          <IconLoader2 className="size-3.5 animate-spin" />
+                        ) : (
+                          <IconRefresh className="size-3.5" />
+                        )}
+                        <span>Apply &amp; Re-Render</span>
+                      </Button>
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <label
+                      htmlFor={`${idPrefix}-burn-hook`}
+                      className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground"
+                    >
+                      <Switch
+                        id={`${idPrefix}-burn-hook`}
+                        size="sm"
+                        checked={burnHookOverlay}
+                        onCheckedChange={(checked) => setBurnHookOverlay(checked)}
+                      />
+                      <span>Burn hook text</span>
+                    </label>
+                    {burnHookOverlay ? (
+                      <input
+                        type="text"
+                        aria-label="On-screen hook text"
+                        value={hookOverlayText}
+                        onChange={(e) => setHookOverlayText(e.target.value)}
+                        placeholder="On-screen safe-zone hook text..."
+                        className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                      />
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="xs"
+                      disabled={isProcessing || isRerendering}
+                      onClick={() => void handleRerender()}
+                    >
+                      {isRerendering ? (
+                        <IconLoader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <IconRefresh className="size-3.5" />
+                      )}
+                      <span>Re-Render Video</span>
+                    </Button>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor={`${idPrefix}-slot`}
+                    className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  >
+                    Override Auto-Slot
+                  </label>
+                  <input
+                    id={`${idPrefix}-slot`}
+                    type="datetime-local"
+                    value={scheduledForLocal}
+                    onChange={(e) => setScheduledForLocal(e.target.value)}
+                    className="mt-1 h-9 w-full border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor={`${idPrefix}-track`}
+                    className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  >
+                    Linked Track
+                  </label>
+                  <StudioSelect
+                    id={`${idPrefix}-track`}
+                    value={catalogItemId}
+                    onChange={(e) => setCatalogItemId(e.target.value)}
+                    wrapperClassName="mt-1"
+                    className="bg-card/60"
+                  >
+                    <option value="">No track linked</option>
+                    {catalog.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.title} ({item.bpm ?? 200} BPM)
+                      </option>
+                    ))}
+                  </StudioSelect>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  ref={tagInputRef}
+                  type="text"
+                  aria-label="Add hashtags"
+                  value={customTag}
+                  onChange={(e) => setCustomTag(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      addTags();
+                    }
+                  }}
+                  placeholder="Add #hashtags (press Enter)..."
+                  className="h-8 min-w-36 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                />
+                <Button type="button" size="xs" variant="outline" onClick={addTags}>
+                  Add Tags
+                </Button>
+                {hashtagPresets.slice(0, 3).map((preset) => (
+                  <Button
+                    key={preset.id}
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      setHashtags((prev) => Array.from(new Set([...prev, ...preset.tags])))
+                    }
+                  >
+                    + {preset.name}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Bottom Action Bar */}
+        <div className="space-y-2 border-t border-border/55 pt-3">
+          {hasPendingRenderTweaks ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-200">
+              <span>Un-rendered Quick Tweak changes won&apos;t appear in the video until you re-render.</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isProcessing || isRerendering}
+                onClick={() => void handleRerender()}
+              >
+                Re-Render First
+              </Button>
+            </div>
+          ) : null}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {isStoryPost ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onNavigateTab("releases", "stories")}
+                >
+                  <span>Open Promo Story Studio</span>
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={isProcessing || isPublishing || isApproving || !post.videoUrl}
+                  onClick={() => {
+                    if (linkedSelectedTargets.length === 0) {
+                      toast.error("Connect at least one selected channel in Settings first.", {
+                        action: {
+                          label: "Open Channels",
+                          onClick: () => onNavigateTab("settings", "channels"),
+                        },
+                      });
+                      return;
+                    }
+                    setConfirmPublishOpen(true);
+                  }}
+                >
+                  {isPublishing ? (
+                    <IconLoader2 className="size-4 animate-spin" />
+                  ) : (
+                    <IconRocket className="size-4" />
+                  )}
+                  <span>
+                    {isPublishing
+                      ? "Publishing..."
+                      : hasPartialPublish
+                        ? "Publish Remaining"
+                        : "Publish Now"}
+                  </span>
+                </Button>
+              )}
+
+              {isDirty ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={isSaving}
+                  onClick={() => void saveChanges(false)}
+                  className="text-violet-300 hover:text-violet-200"
+                >
+                  {isSaving ? (
+                    <IconLoader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <IconDeviceFloppy className="size-3.5" />
+                  )}
+                  <span>{isSaving ? "Saving..." : "Save Draft"}</span>
+                </Button>
+              ) : null}
+            </div>
+
+            {!isStoryPost ? (
+              <Button
+                size="sm"
+                className="shadow-lg shadow-primary/20"
+                disabled={isProcessing || isApproving || isPublishing || !post.videoUrl}
+                onClick={handleApprove}
+              >
+                {isApproving ? (
+                  <IconLoader2 className="size-4 animate-spin" />
+                ) : (
+                  <IconCheck className="size-4" />
+                )}
+                <span>{isApproving ? "Scheduling..." : "Approve for Autopilot"}</span>
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      </div>
+
+      <ConfirmActionDialog
+        open={confirmRerollAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirmRerollAction(null);
+        }}
+        title={
+          confirmRerollAction === "copy"
+            ? "Replace unsaved copy changes?"
+            : "Re-roll edit and discard unsaved tweaks?"
+        }
+        description={
+          confirmRerollAction === "copy"
+            ? "You have unsaved title, caption, or hashtag edits. Generating fresh AI copy will overwrite them (you can still Undo right after)."
+            : "Re-rolling the edit will pick a new cut and overwrite your unsaved copy or Quick Tweak changes."
+        }
+        confirmLabel={confirmRerollAction === "copy" ? "Re-roll Copy" : "Re-roll Edit"}
+        cancelLabel="Keep My Edits"
+        variant="default"
+        isPending={isRerollingCopy || isRerendering}
+        onConfirm={async () => {
+          const action = confirmRerollAction;
+          setConfirmRerollAction(null);
+          if (action === "copy") await executeRerollCopy();
+          else if (action === "edit") await executeRerollEdit();
+        }}
+      />
+
+      <ConfirmActionDialog
+        open={confirmDiscardOpen}
+        onOpenChange={setConfirmDiscardOpen}
+        title="Discard this draft?"
+        description={`"${title || "Untitled draft"}" and its rendered preview will be permanently removed from your Review Inbox.`}
+        confirmLabel="Discard Draft"
+        variant="destructive"
+        isPending={isDiscarding}
+        onConfirm={handleDiscard}
+      />
+
+      <ConfirmActionDialog
+        open={confirmPublishOpen}
+        onOpenChange={setConfirmPublishOpen}
+        title={hasPartialPublish ? "Publish remaining channels now?" : "Publish live right now?"}
+        description={`This will immediately upload "${title || "this video"}" to ${publishTargets
+          .map((p) => PLATFORM_META[p].label)
+          .join(", ")} without waiting for a scheduled slot.`}
+        confirmLabel={hasPartialPublish ? "Publish Remaining" : "Publish Now"}
+        variant="default"
+        isPending={isPublishing}
+        onConfirm={handlePublishNow}
+      />
+    </div>
+  );
+}
+
+const DROP_PREFS_STORAGE_KEY = "lil-sbd:studio-drop-prefs:v1";
+
+interface SavedDropPrefs {
+  selectedTrackId?: string;
+  ingestMode?: "auto_edit" | "record" | "direct_upload";
+  multiFileBehavior?: StudioOutputBehavior;
+  packCount?: PackCountOption;
+  selectedPreset?: EditPreset;
+  selectedPlatforms?: PublishablePlatform[];
+  /** Connected platforms at the time preferences were last saved, so newly linked channels auto-enable */
+  knownConnectedPlatforms?: PublishablePlatform[];
+  fullAutopilot?: boolean;
+  verifySyncBeforeEdit?: boolean;
+}
+
+const PACK_COUNT_OPTIONS: PackCountOption[] = ["auto", 2, 4, 6, 8];
+
+function loadSavedDropPrefs(): SavedDropPrefs {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(DROP_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    return JSON.parse(raw) as SavedDropPrefs;
+  } catch {
+    return {};
+  }
+}
+
+export function CreateReviewTab({
+  profile,
+  catalog,
+  posts,
+  rawClips,
+  brollClips = [],
+  connections,
+  hashtagPresets,
+  recentJobs,
+  nextAvailableSlot,
+  geminiStatus,
+  initialQuickAction,
+  onClearQuickAction,
+  onRefresh,
+  onNavigateTab,
+}: CreateReviewTabProps) {
+  const studioTz = getStudioTimeZone(profile.timezone);
+  const vaultStorageKeys = new Set(brollClips.map((c) => c.storageKey));
+  const dropZoneId = useId();
+  const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
+  const [ingestMode, setIngestMode] = useState<"auto_edit" | "record" | "direct_upload">(() =>
+    catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl) ? "auto_edit" : "direct_upload",
+  );
+  const [cameraStudioOpen, setCameraStudioOpen] = useState(false);
+  const [recordingForPost, setRecordingForPost] = useState<SocialPostRecord | null>(null);
+  const [multiFileBehavior, setMultiFileBehavior] = useState<StudioOutputBehavior>("mashup");
+  const [packCount, setPackCount] = useState<PackCountOption>("auto");
+  const [confirmApproveAllOpen, setConfirmApproveAllOpen] = useState(false);
+  const [isApprovingAll, setIsApprovingAll] = useState(false);
+  const [selectedPreset, setSelectedPreset] = useState<EditPreset>(
+    profile.defaultEditPreset || "punchy",
+  );
+  const [fullAutopilot, setFullAutopilot] = useState<boolean>(Boolean(profile.fullAutopilot));
+  const [verifySyncBeforeEdit, setVerifySyncBeforeEdit] = useState<boolean>(false);
+  const [stagedSyncSession, setStagedSyncSession] = useState<{
+    track: ArtistCatalogItemRecord;
+    trackAnalysis: TrackAudioAnalysis;
+    behavior: StudioOutputBehavior;
+    clips: StagedSyncClip[];
+  } | null>(null);
+  const [isSubmittingStagedSync, setIsSubmittingStagedSync] = useState(false);
+  const [selectedPlatforms, setSelectedPlatforms] = useState<PublishablePlatform[]>(() => {
+    const connected = connections.map((c) => c.platform);
+    if (connected.length > 0) return connected;
+    const fromProfile = (profile.targetPlatforms ?? []).filter((p): p is PublishablePlatform =>
+      PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform),
+    );
+    return fromProfile.length > 0 ? fromProfile : ["youtube_shorts", "instagram_reels", "tiktok"];
+  });
+
+  const [showMobileOptions, setShowMobileOptions] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
+  const [uploadCountText, setUploadCountText] = useState("");
+  const [uploadStageSubtext, setUploadStageSubtext] = useState("");
+  const [canSkipDeviceOpt, setCanSkipDeviceOpt] = useState(false);
+  const [activeReviewIdx, setActiveReviewIdx] = useState(0);
+  const [scrollOnFocus, setScrollOnFocus] = useState(false);
+  const [dirtyCardIds, setDirtyCardIds] = useState<string[]>([]);
+  const cardActionsMapRef = useRef<Map<string, ActiveReviewCardActions>>(new Map());
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadControllerRef = useRef<UploadController | null>(null);
+  const submittedTakeIdsRef = useRef<Set<string>>(new Set());
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const prefsHydratedRef = useRef(false);
+  const quickActionHandledRef = useRef<string | undefined>(undefined);
+
+  const registerCardActions = useCallback(
+    (postId: string, actions: ActiveReviewCardActions | null) => {
+      if (actions) cardActionsMapRef.current.set(postId, actions);
+      else cardActionsMapRef.current.delete(postId);
+    },
+    [],
+  );
+
+  const handleCardDirtyChange = useCallback((postId: string, dirty: boolean) => {
+    setDirtyCardIds((prev) => {
+      const exists = prev.includes(postId);
+      if (dirty && !exists) return [...prev, postId];
+      if (!dirty && exists) return prev.filter((id) => id !== postId);
+      return prev;
+    });
+  }, []);
+
+  // Hydrate saved drop zone preferences FIRST, then apply ?quick=record|upload without overwriting it
+  useEffect(() => {
+    const saved = loadSavedDropPrefs();
+    let resolvedTrackId = selectedTrackId;
+    if (saved.selectedTrackId && catalog.some((c) => c.id === saved.selectedTrackId)) {
+      resolvedTrackId = saved.selectedTrackId;
+      setSelectedTrackId(saved.selectedTrackId);
+    }
+    if (
+      !initialQuickAction &&
+      (saved.ingestMode === "auto_edit" ||
+        saved.ingestMode === "record" ||
+        saved.ingestMode === "direct_upload")
+    ) {
+      setIngestMode(saved.ingestMode);
+    }
+    if (
+      saved.multiFileBehavior === "mashup" ||
+      saved.multiFileBehavior === "pack" ||
+      saved.multiFileBehavior === "separate"
+    ) {
+      setMultiFileBehavior(saved.multiFileBehavior);
+    }
+    if (
+      saved.packCount === "auto" ||
+      saved.packCount === 2 ||
+      saved.packCount === 4 ||
+      saved.packCount === 6 ||
+      saved.packCount === 8
+    ) {
+      setPackCount(saved.packCount);
+    }
+    if (
+      saved.selectedPreset === "subtle" ||
+      saved.selectedPreset === "punchy" ||
+      saved.selectedPreset === "hard"
+    ) {
+      setSelectedPreset(saved.selectedPreset);
+    }
+    if (typeof saved.fullAutopilot === "boolean") {
+      setFullAutopilot(saved.fullAutopilot);
+    }
+    if (typeof saved.verifySyncBeforeEdit === "boolean") {
+      setVerifySyncBeforeEdit(saved.verifySyncBeforeEdit);
+    }
+    const savedPlatforms = saved.selectedPlatforms?.filter((p): p is PublishablePlatform =>
+      PUBLISHABLE_PLATFORMS.includes(p),
+    );
+    const currentConnected = connections
+      .map((c) => c.platform)
+      .filter((p): p is PublishablePlatform => PUBLISHABLE_PLATFORMS.includes(p));
+    if (savedPlatforms && savedPlatforms.length > 0) {
+      // Auto-include any channel connected AFTER preferences were saved (and also upgrade
+      // legacy localStorage snapshots that didn't record knownConnectedPlatforms).
+      const prevKnown = Array.isArray(saved.knownConnectedPlatforms)
+        ? new Set(saved.knownConnectedPlatforms)
+        : null;
+      const newlyConnected = prevKnown
+        ? currentConnected.filter((p) => !prevKnown.has(p))
+        : currentConnected;
+      const merged = Array.from(new Set([...savedPlatforms, ...newlyConnected]));
+      setSelectedPlatforms(merged);
+    } else if (currentConnected.length > 0) {
+      setSelectedPlatforms(currentConnected);
+    }
+    prefsHydratedRef.current = true;
+
+    if (initialQuickAction && quickActionHandledRef.current !== initialQuickAction) {
+      quickActionHandledRef.current = initialQuickAction;
+      if (initialQuickAction === "record") {
+        setIngestMode("record");
+        const currentTrack = catalog.find((c) => c.id === resolvedTrackId);
+        const firstAudioTrack = catalog.find((c) => c.masterAudioPath || c.audioPreviewUrl);
+        if (currentTrack && (currentTrack.masterAudioPath || currentTrack.audioPreviewUrl)) {
+          setCameraStudioOpen(true);
+        } else if (firstAudioTrack) {
+          setSelectedTrackId(firstAudioTrack.id);
+          setCameraStudioOpen(true);
+        } else {
+          toast.error("Add or sync a track with master audio first to use Camera Studio.", {
+            action: {
+              label: "Open Track Catalog",
+              onClick: () => onNavigateTab("releases", "tracks"),
+            },
+          });
+        }
+      } else if (initialQuickAction === "upload") {
+        setIngestMode("auto_edit");
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+      onClearQuickAction?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialQuickAction, catalog]);
+
+  // Persist Drop Zone preferences after initial client hydration
+  useEffect(() => {
+    if (!prefsHydratedRef.current || typeof window === "undefined") return;
+    try {
+      const knownConnectedPlatforms = connections
+        .map((c) => c.platform)
+        .filter((p): p is PublishablePlatform => PUBLISHABLE_PLATFORMS.includes(p));
+      const prefs: SavedDropPrefs = {
+        selectedTrackId,
+        ingestMode,
+        multiFileBehavior,
+        packCount,
+        selectedPreset,
+        selectedPlatforms,
+        knownConnectedPlatforms,
+        fullAutopilot,
+        verifySyncBeforeEdit,
+      };
+      window.localStorage.setItem(DROP_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+  }, [
+    selectedTrackId,
+    ingestMode,
+    multiFileBehavior,
+    packCount,
+    selectedPreset,
+    selectedPlatforms,
+    connections,
+    fullAutopilot,
+    verifySyncBeforeEdit,
+  ]);
+
+  const reviewPosts = posts.filter(
+    (p) =>
+      p.status !== "posted" &&
+      (p.reviewStatus === "needs_review" ||
+        p.reviewStatus === "processing" ||
+        p.reviewStatus === "failed"),
+  );
+
+  // Clamp active rapid-triage index whenever review list length changes
+  const clampedReviewIdx =
+    reviewPosts.length > 0 ? Math.min(activeReviewIdx, reviewPosts.length - 1) : 0;
+
+  // Rapid Review Triage keyboard shortcuts (ignored inside interactive controls & open dialogs)
+  useEffect(() => {
+    if (reviewPosts.length === 0 || cameraStudioOpen || confirmApproveAllOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector("[role='alertdialog'], [role='dialog']")) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target?.closest(
+          "button, a, video, input, textarea, select, [contenteditable='true'], [role='button'], [role='switch'], [role='tab'], [role='slider']",
+        )
+      ) {
+        return;
+      }
+
+      const activePost = reviewPosts[clampedReviewIdx];
+      const activeActions = activePost ? cardActionsMapRef.current.get(activePost.id) : undefined;
+      const key = e.key.toLowerCase();
+      if (key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        setScrollOnFocus(true);
+        setActiveReviewIdx((prev) => Math.min(reviewPosts.length - 1, prev + 1));
+      } else if (key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setScrollOnFocus(true);
+        setActiveReviewIdx((prev) => Math.max(0, prev - 1));
+      } else if (e.key === " ") {
+        e.preventDefault();
+        activeActions?.togglePlay();
+      } else if (key === "a") {
+        e.preventDefault();
+        activeActions?.approve();
+      } else if (key === "r") {
+        e.preventDefault();
+        activeActions?.rerollCopy();
+      } else if (key === "e") {
+        e.preventDefault();
+        activeActions?.rerollEdit();
+      } else if (key === "d" && e.shiftKey) {
+        e.preventDefault();
+        activeActions?.openDiscard();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [reviewPosts, clampedReviewIdx, cameraStudioOpen, confirmApproveAllOpen]);
+
+  // Live poll every 2.5s ONLY while an auto-edit render job is actively running/queued
+  const hasActiveRender =
+    reviewPosts.some((p) => p.reviewStatus === "processing") ||
+    recentJobs.some(
+      (j) => j.jobType === "render_video" && (j.status === "queued" || j.status === "running"),
+    );
+
+  useEffect(() => {
+    if (!hasActiveRender) return;
+    const timer = setInterval(() => {
+      void onRefresh();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [hasActiveRender, onRefresh]);
+
+  const selectedTrack = catalog.find((c) => c.id === selectedTrackId) ?? null;
+  const trackHasMasterAudio = Boolean(
+    selectedTrack?.masterAudioPath || selectedTrack?.audioPreviewUrl,
+  );
+  const needsMasterAudio = ingestMode === "auto_edit" || ingestMode === "record";
+  const autoEditBlockedByTrack = needsMasterAudio && !trackHasMasterAudio;
+
+  const activeRecordTrack =
+    (recordingForPost?.catalogItemId
+      ? catalog.find((c) => c.id === recordingForPost.catalogItemId)
+      : null) ?? selectedTrack;
+
+  const handleSubmitRecordedTakes = async (
+    takes: RecordedTakePayload[],
+    options: {
+      behavior: StudioOutputBehavior;
+      packCount: PackCountOption;
+      trimMode: "exact" | "ai";
+    },
+  ) => {
+    const targetTrack = activeRecordTrack;
+    if (!targetTrack || !(targetTrack.masterAudioPath || targetTrack.audioPreviewUrl)) {
+      throw new Error("Select a track with master audio first.");
+    }
+    if (takes.length === 0) return;
+
+    const pendingTakes = takes.filter((t) => !t.id || !submittedTakeIdsRef.current.has(t.id));
+    if (pendingTakes.length === 0) {
+      await onRefresh();
+      return;
+    }
+
+    setIsUploading(true);
+    let createdCount = 0;
+    try {
+      const uploaded: Array<{
+        takeId?: string;
+        storageKey: string;
+        fileName: string;
+        sizeBytes: number;
+        durationSec: number;
+        width?: number | null;
+        height?: number | null;
+        fps?: number | null;
+        detectedOffsetSec: number;
+        syncConfidence: number;
+        exactWindow: boolean;
+      }> = [];
+
+      const handleProgressUpdate = (prefix: string) => (ev: UploadProgressEvent) => {
+        setUploadProgressPct(ev.stagePct);
+        setUploadCountText(prefix ? `${prefix}: ${ev.label}` : ev.label);
+        setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
+        if (ev.stage === "optimizing_device") {
+          setUploadStageSubtext("Optimizing video on your device for faster upload...");
+        } else if (ev.stage === "optimizing_server") {
+          setUploadStageSubtext("Optimizing video on server before queuing render...");
+        } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
+          setUploadStageSubtext(
+            `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
+          );
+        } else {
+          setUploadStageSubtext("");
+        }
+      };
+
+      for (let i = 0; i < pendingTakes.length; i++) {
+        const take = pendingTakes[i]!;
+        const prefix =
+          pendingTakes.length > 1
+            ? `Recorded take ${i + 1}/${pendingTakes.length}`
+            : "Recorded take";
+        setUploadProgressPct(0);
+        setUploadCountText(`${prefix}: preparing...`);
+        const file = new File([take.blob], take.fileName, {
+          type: take.blob.type || "video/webm",
+        });
+        const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+          file,
+          purpose: "raw",
+          clientDurationSec: take.durationSec,
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onProgress: handleProgressUpdate(prefix),
+        });
+        if (!json?.storageKey) {
+          throw new Error(`Failed to upload take ${i + 1}`);
+        }
+        uploaded.push({
+          takeId: take.id,
+          storageKey: json.storageKey,
+          fileName: json.fileName || take.fileName,
+          sizeBytes: json.sizeBytes ?? file.size,
+          durationSec:
+            json.durationSec && json.durationSec > 0 ? json.durationSec : take.durationSec,
+          width: json.width ?? take.width ?? null,
+          height: json.height ?? take.height ?? null,
+          fps: json.fps ?? null,
+          detectedOffsetSec: take.detectedOffsetSec,
+          syncConfidence: 1,
+          exactWindow: take.exactWindow,
+        });
+      }
+
+      // Attaching recorded takes directly into an existing rollout draft
+      if (recordingForPost) {
+        const minOffset = Math.min(...uploaded.map((u) => u.detectedOffsetSec));
+        const minDur = Math.min(...uploaded.map((u) => u.durationSec));
+        const preserveExact =
+          options.trimMode === "exact" &&
+          uploaded.every((u) => u.exactWindow) &&
+          minDur >= 4 &&
+          minDur <= 24;
+        await createAutoEditPostServerFn({
+          data: {
+            catalogItemId: targetTrack.id,
+            existingPostId: recordingForPost.id,
+            rawClips: uploaded.map(({ exactWindow: _ew, takeId: _tid, ...clip }) => clip),
+            preset: selectedPreset,
+            platforms: selectedPlatforms,
+            fullAutopilot: false,
+            ...(preserveExact
+              ? {
+                  overrideMasterStartSec: minOffset,
+                  overrideDurationSec: Math.max(4, Math.min(24, Number(minDur.toFixed(2)))),
+                }
+              : {}),
+          },
+        });
+        for (const u of uploaded) {
+          if (u.takeId) submittedTakeIdsRef.current.add(u.takeId);
+        }
+        createdCount++;
+        setRecordingForPost(null);
+        await onRefresh();
+        toast.success(`Attached footage and queued render for "${recordingForPost.title}".`);
+        return;
+      }
+
+      if (options.behavior === "pack") {
+        const res = await createContentPackServerFn({
+          data: {
+            catalogItemId: targetTrack.id,
+            rawClips: uploaded.map(({ exactWindow: _ew, takeId: _tid, ...clip }) => clip),
+            packCount: options.packCount,
+            preset: selectedPreset,
+            platforms: selectedPlatforms,
+            fullAutopilot,
+          },
+        });
+        for (const u of uploaded) {
+          if (u.takeId) submittedTakeIdsRef.current.add(u.takeId);
+        }
+        createdCount += res.count;
+        await onRefresh();
+        toast.success(
+          `Queued Content Pack: ${res.count} distinct videos from ${uploaded.length} pre-synced take${uploaded.length > 1 ? "s" : ""} of ${targetTrack.title}.`,
+        );
+        return;
+      }
+
+      const useMashup = uploaded.length >= 2 && options.behavior === "mashup";
+      if (useMashup) {
+        const minOffset = Math.min(...uploaded.map((u) => u.detectedOffsetSec));
+        const minDur = Math.min(...uploaded.map((u) => u.durationSec));
+        const preserveExact =
+          options.trimMode === "exact" &&
+          uploaded.every((u) => u.exactWindow) &&
+          minDur >= 4 &&
+          minDur <= 24;
+
+        await createAutoEditPostServerFn({
+          data: {
+            catalogItemId: targetTrack.id,
+            rawClips: uploaded.map(({ exactWindow: _ew, takeId: _tid, ...clip }) => clip),
+            preset: selectedPreset,
+            platforms: selectedPlatforms,
+            fullAutopilot,
+            ...(preserveExact
+              ? {
+                  overrideMasterStartSec: minOffset,
+                  overrideDurationSec: Math.max(4, Math.min(24, Number(minDur.toFixed(2)))),
+                }
+              : {}),
+          },
+        });
+        for (const u of uploaded) {
+          if (u.takeId) submittedTakeIdsRef.current.add(u.takeId);
+        }
+        createdCount++;
+        await onRefresh();
+        toast.success(
+          `Queued ${uploaded.length}-angle pre-synced mashup (${PRESET_LABELS[selectedPreset].label}) for ${targetTrack.title}.`,
+        );
+      } else {
+        for (const u of uploaded) {
+          const preserveExact =
+            options.trimMode === "exact" && u.exactWindow && u.durationSec >= 4 && u.durationSec <= 24;
+          const { exactWindow: _ew, takeId, ...clip } = u;
+          await createAutoEditPostServerFn({
+            data: {
+              catalogItemId: targetTrack.id,
+              rawClips: [clip],
+              preset: selectedPreset,
+              platforms: selectedPlatforms,
+              fullAutopilot,
+              ...(preserveExact
+                ? {
+                    overrideMasterStartSec: u.detectedOffsetSec,
+                    overrideDurationSec: Math.max(4, Math.min(24, Number(u.durationSec.toFixed(2)))),
+                  }
+                : {}),
+            },
+          });
+          if (takeId) submittedTakeIdsRef.current.add(takeId);
+          createdCount++;
+        }
+        await onRefresh();
+        toast.success(
+          uploaded.length > 1
+            ? `Queued ${uploaded.length} pre-synced clips for ${targetTrack.title}.`
+            : `Queued clock-synced ${PRESET_LABELS[selectedPreset].label} edit for ${targetTrack.title}.`,
+        );
+      }
+    } finally {
+      uploadControllerRef.current = null;
+      if (createdCount > 0) {
+        await onRefresh().catch(() => {});
+      }
+      setIsUploading(false);
+      setUploadProgressPct(null);
+      setUploadCountText("");
+      setUploadStageSubtext("");
+      setCanSkipDeviceOpt(false);
+    }
+  };
+
+  const handleAttachUploadForPost = async (targetPost: SocialPostRecord, file: File) => {
+    if (file.size > MAX_VIDEO_INGEST_BYTES) {
+      toast.error(
+        `"${file.name}" is ${formatUploadBytes(file.size)} (max ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} per clip).`,
+      );
+      return;
+    }
+    const targetTrack =
+      (targetPost.catalogItemId ? catalog.find((c) => c.id === targetPost.catalogItemId) : null) ??
+      catalog.find((c) => c.masterAudioPath || c.audioPreviewUrl);
+    if (!targetTrack) {
+      toast.error("Link a track with master audio to auto-edit this rollout slot.");
+      return;
+    }
+    const toastId = toast.loading(`Preparing "${file.name}"...`);
+    try {
+      const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+        file,
+        purpose: "raw",
+        onProgress: (ev) => {
+          toast.loading(`${file.name} — ${ev.label}`, { id: toastId });
+        },
+      });
+      if (!json?.storageKey) {
+        throw new Error(`Could not upload ${file.name}`);
+      }
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          existingPostId: targetPost.id,
+          rawClips: [
+            {
+              storageKey: json.storageKey,
+              fileName: json.fileName || file.name,
+              sizeBytes: json.sizeBytes ?? file.size,
+              durationSec: json.durationSec ?? null,
+              width: json.width ?? null,
+              height: json.height ?? null,
+              fps: json.fps ?? null,
+            },
+          ],
+          preset: selectedPreset,
+          fullAutopilot: false,
+        },
+      });
+      await onRefresh();
+      toast.success(`Attached clip & queued render for "${targetPost.title}".`, { id: toastId });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Could not upload ${file.name}`, {
+        id: toastId,
+      });
+    }
+  };
+
+  const handleAttachVaultClipForPost = async (
+    targetPost: SocialPostRecord,
+    clip: SocialBrollClipRecord,
+  ) => {
+    const targetTrack =
+      (targetPost.catalogItemId ? catalog.find((c) => c.id === targetPost.catalogItemId) : null) ??
+      catalog.find((c) => c.masterAudioPath || c.audioPreviewUrl);
+    if (!targetTrack) {
+      toast.error("Link a track with master audio to attach Vault footage.");
+      return;
+    }
+    await createAutoEditPostServerFn({
+      data: {
+        catalogItemId: targetTrack.id,
+        existingPostId: targetPost.id,
+        rawClips: [
+          {
+            storageKey: clip.storageKey,
+            fileName: clip.fileName,
+            sizeBytes: clip.sizeBytes,
+            durationSec: clip.durationSec ?? null,
+            width: clip.width ?? null,
+            height: clip.height ?? null,
+            fps: clip.fps ?? null,
+          },
+        ],
+        preset: selectedPreset,
+        fullAutopilot: false,
+      },
+    });
+    await onRefresh();
+    toast.success(`Attached "${clip.label}" from Vault & queued render.`);
+  };
+
+  const handleApproveAllReady = async () => {
+    setIsApprovingAll(true);
+    try {
+      // Save any locally dirty Review cards before bulk approving
+      for (const dirtyId of dirtyCardIds) {
+        const actions = cardActionsMapRef.current.get(dirtyId);
+        if (actions) {
+          await actions.saveIfDirty();
+        }
+      }
+      const res = await approveAllReviewPostsServerFn();
+      await onRefresh();
+      setConfirmApproveAllOpen(false);
+      toast.success(
+        res.approvedCount > 0
+          ? `Approved & scheduled ${res.approvedCount} post(s) into Autopilot Queue.`
+          : "No finished drafts ready to approve.",
+      );
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not approve posts");
+    } finally {
+      setIsApprovingAll(false);
+    }
+  };
+
+  const togglePlatform = (p: PublishablePlatform) => {
+    setSelectedPlatforms((prev) =>
+      prev.includes(p)
+        ? prev.length > 1
+          ? prev.filter((item) => item !== p)
+          : prev
+        : [...prev, p],
+    );
+  };
+
+  const submitSyncedAutoEditClips = async (
+    targetTrack: ArtistCatalogItemRecord,
+    behavior: StudioOutputBehavior,
+    clips: StagedSyncClip[],
+  ): Promise<number> => {
+    const rawClipPayloads = clips.map((c) => ({
+      storageKey: c.storageKey,
+      fileName: c.fileName,
+      sizeBytes: c.sizeBytes,
+      durationSec: c.durationSec ?? null,
+      width: c.width ?? null,
+      height: c.height ?? null,
+      fps: c.fps ?? null,
+      detectedOffsetSec: c.detectedOffsetSec,
+      syncConfidence: c.syncConfidence,
+    }));
+
+    if (behavior === "pack" && rawClipPayloads.length <= 6) {
+      const res = await createContentPackServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: rawClipPayloads,
+          packCount,
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      toast.success(
+        `Queued Content Pack: ${res.count} distinct videos from ${rawClipPayloads.length} synced clip${rawClipPayloads.length > 1 ? "s" : ""} of ${targetTrack.title}.`,
+      );
+      return res.count;
+    }
+
+    if (behavior === "mashup" && rawClipPayloads.length >= 2 && rawClipPayloads.length <= 6) {
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: rawClipPayloads,
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      toast.success(
+        fullAutopilot
+          ? `Queued ${rawClipPayloads.length}-angle mashup on Full Autopilot.`
+          : `Queued ${rawClipPayloads.length}-angle beat-cut mashup (${PRESET_LABELS[selectedPreset].label}) for ${targetTrack.title}.`,
+      );
+      return 1;
+    }
+
+    let created = 0;
+    for (const clip of rawClipPayloads) {
+      await createAutoEditPostServerFn({
+        data: {
+          catalogItemId: targetTrack.id,
+          rawClips: [clip],
+          preset: selectedPreset,
+          platforms: selectedPlatforms,
+          fullAutopilot,
+        },
+      });
+      created++;
+    }
+    toast.success(
+      fullAutopilot
+        ? `Queued ${created} clip(s) on Full Autopilot.`
+        : `Queued ${PRESET_LABELS[selectedPreset].label} edit for ${created} synced clip(s).`,
+    );
+    return created;
+  };
+
+  const handleConfirmStagedSync = async () => {
+    if (!stagedSyncSession) return;
+    setIsSubmittingStagedSync(true);
+    try {
+      await submitSyncedAutoEditClips(
+        stagedSyncSession.track,
+        stagedSyncSession.behavior,
+        stagedSyncSession.clips,
+      );
+      setStagedSyncSession(null);
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not queue synced edit");
+    } finally {
+      setIsSubmittingStagedSync(false);
+    }
+  };
+
+  const handleFilesSelected = async (files: FileList | File[]) => {
+    const videoFiles = Array.from(files).filter(
+      (f) => f.type.startsWith("video/") || /\.(mp4|mov|m4v|webm)$/i.test(f.name),
+    );
+    if (videoFiles.length === 0) {
+      toast.error("Drop or select an .MP4 or .MOV video file.");
+      return;
+    }
+
+    const useAutoEdit = ingestMode === "auto_edit" && selectedTrack && trackHasMasterAudio;
+    if (ingestMode === "auto_edit" && !useAutoEdit) {
+      toast.error("Pick a track with master audio first (or switch to Direct Upload).");
+      return;
+    }
+
+    // Client-side file size & batch-limit validation before starting uploads
+    const oversized = videoFiles.find((f) => f.size > MAX_VIDEO_INGEST_BYTES);
+    if (oversized) {
+      toast.error(
+        `"${oversized.name}" is ${formatUploadBytes(oversized.size)} (max ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} per clip). Trim it under ${MAX_VIDEO_DURATION_SEC / 60} minutes before uploading.`,
+      );
+      return;
+    }
+    if (
+      useAutoEdit &&
+      (multiFileBehavior === "pack" || multiFileBehavior === "mashup") &&
+      videoFiles.length > 6
+    ) {
+      toast.error(
+        `${multiFileBehavior === "pack" ? "Content Pack" : "Mashup"} supports up to 6 clips at once (you selected ${videoFiles.length}). Switch Output Mode to Separate or select 6 or fewer clips.`,
+      );
+      return;
+    }
+
+    const abortController = new AbortController();
+    uploadAbortRef.current = abortController;
+    setIsUploading(true);
+    setUploadProgressPct(0);
+    setUploadStageSubtext("");
+    setCanSkipDeviceOpt(false);
+    let createdCount = 0;
+    const isContentPack = useAutoEdit && multiFileBehavior === "pack" && videoFiles.length <= 6;
+    const isMultiTakeMashup =
+      useAutoEdit &&
+      videoFiles.length >= 2 &&
+      videoFiles.length <= 6 &&
+      multiFileBehavior === "mashup";
+
+    const bindProgress = (prefix: string) => (ev: UploadProgressEvent) => {
+      setUploadProgressPct(ev.stagePct);
+      setUploadCountText(prefix ? `${prefix} — ${ev.label}` : ev.label);
+      setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
+      if (ev.stage === "optimizing_device") {
+        setUploadStageSubtext("Optimizing video on your device for faster upload...");
+      } else if (ev.stage === "optimizing_server") {
+        setUploadStageSubtext("Optimizing video on server before queuing render...");
+      } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
+        setUploadStageSubtext(
+          `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
+        );
+      } else {
+        setUploadStageSubtext("");
+      }
+    };
+
+    try {
+      if (useAutoEdit && selectedTrack) {
+        const uploadedTakes: Array<{
+          storageKey: string;
+          fileName: string;
+          sizeBytes: number;
+          durationSec: number | null;
+          width?: number | null;
+          height?: number | null;
+          fps?: number | null;
+        }> = [];
+
+        for (let i = 0; i < videoFiles.length; i++) {
+          const file = videoFiles[i]!;
+          const prefix =
+            videoFiles.length > 1
+              ? `Take ${i + 1}/${videoFiles.length}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${file.name}`
+              : file.name;
+          setUploadProgressPct(0);
+          setUploadCountText(`${prefix} — Checking video...`);
+          const json = await uploadMediaWithOptimization<RawUploadApiResult>({
+            file,
+            purpose: "raw",
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: bindProgress(prefix),
+          });
+          if (!json?.storageKey) {
+            throw new Error(`Failed to upload clip ${file.name}`);
+          }
+          uploadedTakes.push({
+            storageKey: json.storageKey,
+            fileName: json.fileName || file.name,
+            sizeBytes: json.sizeBytes ?? file.size,
+            durationSec: json.durationSec ?? null,
+            width: json.width ?? null,
+            height: json.height ?? null,
+            fps: json.fps ?? null,
+          });
+        }
+
+        // Pre-edit acoustic sync check across uploaded takes BEFORE starting renders
+        setUploadProgressPct(100);
+        setUploadCountText(
+          uploadedTakes.length > 1
+            ? `Checking acoustic sync across ${uploadedTakes.length} angles...`
+            : `Checking acoustic sync to ${selectedTrack.title}...`,
+        );
+        setUploadStageSubtext("Detecting beat alignment so low-volume angles can be synced first...");
+
+        const syncCheck = await previewSyncRawClipsServerFn({
+          data: {
+            catalogItemId: selectedTrack.id,
+            clips: uploadedTakes.map((t) => ({
+              storageKey: t.storageKey,
+              durationSec: t.durationSec,
+            })),
+          },
+        });
+
+        const stagedClips: StagedSyncClip[] = uploadedTakes.map((t, idx) => {
+          const s = syncCheck.results[idx];
+          return {
+            ...t,
+            detectedOffsetSec: s?.offsetSec ?? 0,
+            syncConfidence: s?.confidence ?? 0.15,
+            method: s?.method ?? "drop_snap_fallback",
+            audioRmsDb: s?.audioRmsDb ?? -60,
+            needsManualSync: s?.needsManualSync ?? true,
+          };
+        });
+
+        const lowAudioAngles = stagedClips
+          .map((c, idx) => (c.needsManualSync ? `Angle ${idx + 1}` : null))
+          .filter((v): v is string => Boolean(v));
+
+        if (verifySyncBeforeEdit || lowAudioAngles.length > 0) {
+          setStagedSyncSession({
+            track: selectedTrack,
+            trackAnalysis: syncCheck.trackAnalysis,
+            behavior: multiFileBehavior,
+            clips: stagedClips,
+          });
+          toast.info(
+            lowAudioAngles.length > 0
+              ? `${lowAudioAngles.join(", ")} had low music audio — sync it to ${selectedTrack.title} below before starting the edit.`
+              : `Sync preview ready — verify alignment below, then start your edit.`,
+          );
+          return;
+        }
+
+        createdCount += await submitSyncedAutoEditClips(
+          selectedTrack,
+          multiFileBehavior,
+          stagedClips,
+        );
+        return;
+      }
+
+      for (let i = 0; i < videoFiles.length; i++) {
+        const file = videoFiles[i]!;
+        const prefix =
+          videoFiles.length > 1
+            ? `${i + 1}/${videoFiles.length} ${file.name}`
+            : file.name;
+        setUploadProgressPct(0);
+        setUploadCountText(`${prefix} — Checking video...`);
+
+        const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
+          file,
+          purpose: "direct",
+          signal: abortController.signal,
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onProgress: bindProgress(prefix),
+        });
+        if (!json?.videoUrl) {
+          throw new Error(`Failed to upload ${file.name}`);
+        }
+
+        await createAutopilotDraftServerFn({
+          data: {
+            catalogItemId: selectedTrackId || null,
+            videoUrl: json.videoUrl,
+            videoFileName: json.videoFileName || file.name,
+            videoSizeBytes: json.videoSizeBytes ?? file.size,
+            platforms: selectedPlatforms,
+            editMode: "manual",
+          },
+        });
+        createdCount++;
+      }
+
+      toast.success(`Added ${createdCount} clip(s) to Review Inbox.`);
+    } catch (err) {
+      if (isUploadAbortError(err)) {
+        toast.info(
+          createdCount > 0
+            ? `Upload cancelled (${createdCount} clip${createdCount > 1 ? "s" : ""} already queued).`
+            : "Upload cancelled.",
+        );
+      } else {
+        toast.error(err instanceof Error ? err.message : "Upload failed");
+      }
+    } finally {
+      uploadAbortRef.current = null;
+      uploadControllerRef.current = null;
+      if (createdCount > 0) {
+        await onRefresh().catch(() => {});
+      }
+      setIsUploading(false);
+      setUploadProgressPct(null);
+      setUploadCountText("");
+      setUploadStageSubtext("");
+      setCanSkipDeviceOpt(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* ====================================================================
+          1. FAST DROP ZONE (AUTO-EDIT OR DIRECT UPLOAD)
+          ==================================================================== */}
+      <section className="space-y-4 border border-border/80 bg-card/55 p-4 backdrop-blur-md sm:p-5">
+        {/* Header Row: Context + Distinct Mode Controls */}
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+                <IconCalendarClock className="size-3.5 text-violet-300" />
+                <span>Next slot:</span>
+                <strong className="text-foreground">
+                  {formatSlot(nextAvailableSlot, studioTz)}
+                </strong>
+              </span>
+              {geminiStatus ? (
+                <>
+                  <span className="text-border">•</span>
+                  <span
+                    title={
+                      geminiStatus.configured
+                        ? `Active AI model: ${geminiStatus.model}`
+                        : "Set GEMINI_API_KEY in .env to enable AI Director"
+                    }
+                    className={cn(
+                      "inline-flex items-center gap-1.5 text-[0.7rem] font-medium",
+                      geminiStatus.configured ? "text-emerald-300" : "text-muted-foreground",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "size-1.5 rounded-full",
+                        geminiStatus.configured ? "bg-emerald-400" : "bg-slate-500",
+                      )}
+                    />
+                    <span>{geminiStatus.configured ? "AI Director Ready" : "DSP Mode"}</span>
+                  </span>
+                </>
+              ) : null}
+            </div>
+
+            <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
+              {ingestMode === "record"
+                ? "Record Synced Clip In-App"
+                : ingestMode === "auto_edit"
+                  ? "Auto-Sync & Edit Raw Clips"
+                  : "Direct Upload Edited Clips"}
+            </h2>
+            <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+              {ingestMode === "record"
+                ? "Plays your track directly at full speaker loudness while capturing video-only takes with exact clock-locked sync — no room-mic detection errors."
+                : ingestMode === "auto_edit"
+                  ? `Matches room audio to your master track, swaps clean audio (${profile.audioHeadroomDb ?? -1.5} dB trim), and renders beat-synced zooms & shakes.`
+                  : "Uploads your finished vertical videos directly into Review Inbox without re-encoding."}
+            </p>
+          </div>
+
+          {/* Right Controls: Ingest Mode Switcher + Separate Auto-Approve Toggle */}
+          <div className="flex w-full flex-wrap items-center gap-2.5 lg:w-auto">
+            <div
+              role="group"
+              aria-label="Upload mode"
+              className="flex w-full flex-wrap items-center border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
+            >
+              <button
+                type="button"
+                aria-pressed={ingestMode === "auto_edit"}
+                onClick={() => setIngestMode("auto_edit")}
+                className={cn(
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                  ingestMode === "auto_edit"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconWand className="size-3.5" />
+                <span>Auto-Edit</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={ingestMode === "record"}
+                onClick={() => setIngestMode("record")}
+                className={cn(
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                  ingestMode === "record"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconCamera className="size-3.5" />
+                <span>Record</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={ingestMode === "direct_upload"}
+                onClick={() => setIngestMode("direct_upload")}
+                className={cn(
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                  ingestMode === "direct_upload"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconVideo className="size-3.5" />
+                <span>Direct Upload</span>
+              </button>
+            </div>
+
+            {ingestMode === "auto_edit" ? (
+              <label
+                htmlFor={`${dropZoneId}-sync-first`}
+                title="Always open the interactive Pre-Edit Sync Studio after uploading (it also opens automatically whenever any angle has low/quiet music audio)"
+                className={cn(
+                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
+                  verifySyncBeforeEdit
+                    ? "border-violet-400/55 bg-primary/18 text-violet-100"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconWaveSine
+                  className={cn(
+                    "size-3.5",
+                    verifySyncBeforeEdit ? "text-violet-300" : "text-muted-foreground",
+                  )}
+                />
+                <span>Sync First</span>
+                <Switch
+                  id={`${dropZoneId}-sync-first`}
+                  size="sm"
+                  checked={verifySyncBeforeEdit}
+                  onCheckedChange={(checked) => setVerifySyncBeforeEdit(checked)}
+                />
+              </label>
+            ) : null}
+
+            {needsMasterAudio ? (
+              <label
+                htmlFor={`${dropZoneId}-autopilot`}
+                title={
+                  fullAutopilot
+                    ? "Auto-Approve ON: skips Review and auto-schedules when sync ≥ 35% and AI succeeds; holds in Review otherwise"
+                    : "Review First: every rendered edit lands in Review Inbox for approval"
+                }
+                className={cn(
+                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
+                  fullAutopilot
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {fullAutopilot ? (
+                  <IconRocket className="size-3.5 text-emerald-300" />
+                ) : (
+                  <IconShieldCheck className="size-3.5 text-muted-foreground" />
+                )}
+                <span>{fullAutopilot ? "Full Autopilot" : "Review First"}</span>
+                <Switch
+                  id={`${dropZoneId}-autopilot`}
+                  size="sm"
+                  checked={fullAutopilot}
+                  onCheckedChange={(checked) => setFullAutopilot(checked)}
+                />
+              </label>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Track + FX Preset + Multi-Clip + Channels Row (Uniform h-9 Baseline) */}
+        <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-end">
+          {/* Track Selector */}
+          <div className="min-w-[220px] flex-1 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor={`${dropZoneId}-track`}
+                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+              >
+                Track / Demo {needsMasterAudio ? "(Required)" : "(Optional)"}
+              </label>
+              {needsMasterAudio ? (
+                <button
+                  type="button"
+                  aria-expanded={showMobileOptions}
+                  aria-controls={`${dropZoneId}-mobile-options`}
+                  onClick={() => setShowMobileOptions((v) => !v)}
+                  className="inline-flex min-h-7 cursor-pointer items-center gap-1 text-xs font-semibold text-violet-300 hover:underline sm:hidden"
+                >
+                  <span>
+                    {showMobileOptions
+                      ? "Hide FX options"
+                      : `${PRESET_LABELS[selectedPreset].label} · ${multiFileBehavior === "pack" ? "Pack" : multiFileBehavior === "separate" ? "Separate" : "1 Edit"}`}
+                  </span>
+                  <IconChevronDown
+                    className={cn("size-3.5 transition-transform", showMobileOptions && "rotate-180")}
+                  />
+                </button>
+              ) : null}
+            </div>
+            <div className="flex items-center gap-2">
+              <StudioSelect
+                id={`${dropZoneId}-track`}
+                value={selectedTrackId}
+                onChange={(e) => setSelectedTrackId(e.target.value)}
+                className="font-semibold"
+              >
+                <option value="">No track linked</option>
+                {catalog.map((item) => {
+                  const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
+                  return (
+                    <option key={item.id} value={item.id}>
+                      {item.title} ({item.bpm ?? 200} BPM)
+                      {item.audioAnalysis
+                        ? " — Analyzed"
+                        : !hasAudio
+                          ? " — No audio"
+                          : ""}
+                    </option>
+                  );
+                })}
+              </StudioSelect>
+              {catalog.length === 0 ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onNavigateTab("releases", "tracks")}
+                >
+                  Sync Tracks
+                </Button>
+              ) : null}
+            </div>
+          </div>
+
+          {needsMasterAudio ? (
+            <div
+              id={`${dropZoneId}-mobile-options`}
+              className={cn(
+                "flex-wrap items-end gap-3 sm:col-span-2 sm:flex lg:col-span-1",
+                showMobileOptions ? "flex" : "hidden sm:flex",
+              )}
+            >
+              {/* Beat FX Preset */}
+              <div className="space-y-1.5">
+                <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Beat FX Preset
+                </span>
+                <div
+                  role="group"
+                  aria-label="Beat FX Preset"
+                  className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
+                >
+                  {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => (
+                    <button
+                      key={p}
+                      type="button"
+                      aria-pressed={selectedPreset === p}
+                      title={PRESET_LABELS[p].hint}
+                      onClick={() => setSelectedPreset(p)}
+                      className={cn(
+                        "h-full cursor-pointer px-3 text-xs font-semibold transition-colors",
+                        selectedPreset === p
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {PRESET_LABELS[p].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Output Mode (Single Edit / Content Pack / Separate) */}
+              <div className="space-y-1.5">
+                <span
+                  className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                  title="Choose 1 edit/mashup, a multi-video Content Pack across drops & highlights, or separate posts per clip"
+                >
+                  Output Mode
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    role="group"
+                    aria-label="Output mode"
+                    className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "mashup"}
+                      onClick={() => setMultiFileBehavior("mashup")}
+                      title="1 clip = Single-Take edit; 2–6 clips = 1 Beat-Cut Mashup video"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "mashup"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      1 Edit / Mashup
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "pack"}
+                      onClick={() => setMultiFileBehavior("pack")}
+                      title="Mine 1–6 full-song takes into multiple distinct videos across drops & kick switches"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "pack"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Content Pack
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={multiFileBehavior === "separate"}
+                      onClick={() => setMultiFileBehavior("separate")}
+                      title="Create one separate single-take post per uploaded video"
+                      className={cn(
+                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
+                        multiFileBehavior === "separate"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Separate
+                    </button>
+                  </div>
+
+                  {multiFileBehavior === "pack" ? (
+                    <div
+                      role="group"
+                      aria-label="Content Pack video count"
+                      className="inline-flex h-9 items-center border border-violet-400/50 bg-background/80 p-0.5"
+                    >
+                      {PACK_COUNT_OPTIONS.map((cnt) => (
+                        <button
+                          key={String(cnt)}
+                          type="button"
+                          aria-pressed={packCount === cnt}
+                          onClick={() => setPackCount(cnt)}
+                          title={
+                            cnt === "auto"
+                              ? "Auto-pick count from detected drops & highlights (2–8 videos)"
+                              : `Generate ${cnt} distinct videos`
+                          }
+                          className={cn(
+                            "h-full cursor-pointer px-2 text-xs font-semibold transition-colors",
+                            packCount === cnt
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {cnt === "auto" ? "Auto" : cnt}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {/* Target Channels (Always Visible on Mobile & Desktop) */}
+          <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
+            <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+              Target Channels
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {PUBLISHABLE_PLATFORMS.map((p) => {
+                const meta = PLATFORM_META[p];
+                const active = selectedPlatforms.includes(p);
+                const isLinked = connections.some((c) => c.platform === p);
+                return (
+                  <button
+                    key={p}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => togglePlatform(p)}
+                    title={
+                      isLinked
+                        ? `${meta.label} (${active ? "Selected" : "Click to include"} • Connected)`
+                        : `${meta.label} (${active ? "Selected" : "Click to include"} • Not connected yet)`
+                    }
+                    className={cn(
+                      "inline-flex h-9 cursor-pointer items-center gap-1.5 border px-3 text-xs font-semibold transition-colors",
+                      active
+                        ? meta.badgeClass
+                        : "border-border/75 bg-background/60 text-muted-foreground hover:border-border hover:text-foreground",
+                    )}
+                  >
+                    {active ? <IconCheck className="size-3.5 shrink-0" /> : null}
+                    <meta.Icon className="size-3.5 shrink-0" />
+                    <span>{meta.shortLabel}</span>
+                    {!isLinked ? (
+                      <span
+                        className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                        title="Not connected in Channels settings"
+                      />
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Inline Warning when Auto-Edit / Record lacks master audio */}
+        {autoEditBlockedByTrack ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+            <div className="flex items-center gap-2">
+              <IconAlertTriangle className="size-4 shrink-0 text-amber-300" />
+              <span>
+                {ingestMode === "record"
+                  ? "In-App Recording needs a track with master audio so you can dance along in sync."
+                  : "Auto-Edit needs a track with master audio for acoustic sync."}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => onNavigateTab("releases", "tracks")}
+              >
+                Manage Tracks
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                onClick={() => setIngestMode("direct_upload")}
+              >
+                Use Direct Upload
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {ingestMode === "record" ? (
+          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
+            {isUploading ? (
+              <>
+                <IconLoader2 className="size-8 animate-spin text-violet-300" />
+                <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
+                {uploadProgressPct !== null ? (
+                  <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
+                    />
+                  </div>
+                ) : null}
+                <p className="text-xs text-muted-foreground">
+                  {uploadStageSubtext ||
+                    "Uploading pre-synced take(s) & queuing beat-synced FFmpeg render..."}
+                </p>
+              </>
+            ) : (
+              <>
+                <div className="flex size-12 items-center justify-center border border-rose-500/45 bg-rose-500/15 text-rose-300">
+                  <IconCamera className="size-6" />
+                </div>
+                <div className="space-y-1">
+                  <p className="text-sm font-bold text-foreground">
+                    {selectedTrack && trackHasMasterAudio
+                      ? `Ready to film with ${selectedTrack.title}`
+                      : "Select a track with audio above to start filming"}
+                  </p>
+                  <p className="max-w-lg text-xs text-muted-foreground">
+                    Pick any drop or timestamp on the waveform, set a countdown with 2s music
+                    lead-in, and capture 1–6 synced angles straight into Auto-Edit.
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="lg"
+                  disabled={!selectedTrack || !trackHasMasterAudio}
+                  onClick={() => setCameraStudioOpen(true)}
+                  className="mt-1 bg-rose-600 px-6 font-bold text-white hover:bg-rose-500 border-rose-500"
+                >
+                  <IconCamera className="size-4.5" />
+                  <span>Open Camera Studio</span>
+                </Button>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* Drag & Drop / Mobile Tap Target */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="video/mp4,video/quicktime,video/*"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) void handleFilesSelected(e.target.files);
+              }}
+            />
+            <div
+              role="button"
+              tabIndex={autoEditBlockedByTrack ? -1 : 0}
+              aria-disabled={isUploading || autoEditBlockedByTrack}
+              onClick={() => {
+                if (!isUploading && !autoEditBlockedByTrack) fileInputRef.current?.click();
+              }}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === " ") && !isUploading && !autoEditBlockedByTrack) {
+                  e.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!autoEditBlockedByTrack) setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (!isUploading && !autoEditBlockedByTrack && e.dataTransfer.files?.length) {
+                  void handleFilesSelected(e.dataTransfer.files);
+                }
+              }}
+              className={cn(
+                "flex flex-col items-center justify-center gap-2 border border-dashed px-4 py-8 text-center transition-all focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none",
+                autoEditBlockedByTrack
+                  ? "cursor-not-allowed border-border/50 bg-background/35 opacity-60"
+                  : isDragging
+                    ? "cursor-pointer border-violet-400 bg-primary/18"
+                    : "cursor-pointer border-border/80 bg-background/55 hover:border-violet-400/65 hover:bg-background/80",
+                isUploading && "cursor-wait opacity-90",
+              )}
+            >
+              {isUploading ? (
+                <>
+                  <IconLoader2 className="size-8 animate-spin text-violet-300" />
+                  <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
+                  {uploadProgressPct !== null ? (
+                    <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
+                      <div
+                        className="h-full bg-primary transition-all duration-150"
+                        style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
+                      />
+                    </div>
+                  ) : null}
+                  <p className="text-xs text-muted-foreground">
+                    {uploadStageSubtext ||
+                      (ingestMode === "auto_edit"
+                        ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
+                        : "Uploading video & reserving next Autopilot slot...")}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {canSkipDeviceOpt ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          uploadControllerRef.current?.skipDeviceOptimization();
+                        }}
+                      >
+                        Skip &amp; upload raw
+                      </Button>
+                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        uploadControllerRef.current?.cancel();
+                        uploadAbortRef.current?.abort();
+                      }}
+                    >
+                      Cancel Upload
+                    </Button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="flex size-11 items-center justify-center border border-violet-400/35 bg-primary/18 text-violet-200">
+                    <IconUpload className="size-5" />
+                  </div>
+                  <p className="text-sm font-semibold text-foreground">
+                    {autoEditBlockedByTrack
+                      ? "Select a track with master audio above first"
+                      : ingestMode === "auto_edit"
+                        ? "Drop raw clip(s) here or click to browse"
+                        : "Drop edited vertical video(s) here or click to browse"}
+                  </p>
+                  <p className="max-w-lg text-xs text-muted-foreground">
+                    MP4 / MOV / WebM up to {MAX_VIDEO_DURATION_SEC / 60} min (auto-optimized) •{" "}
+                    {ingestMode === "auto_edit"
+                      ? selectedTrack && trackHasMasterAudio
+                        ? multiFileBehavior === "pack"
+                          ? `Drop 1–6 takes of ${selectedTrack.title} to generate ${packCount === "auto" ? "an Auto Content Pack (2–8 videos)" : `${packCount} distinct videos`} across drops & kick switches`
+                          : multiFileBehavior === "mashup"
+                            ? `1 clip for Single-Take, or 2–6 takes of ${selectedTrack.title} for a Beat-Cut Mashup`
+                            : `Auto-syncs each clip to ${selectedTrack.title} as separate posts`
+                        : "Pick a track with audio above or switch to Direct Upload"
+                      : "Adds directly to Review Inbox without re-encoding"}
+                  </p>
+                </>
+              )}
+            </div>
+          </>
+        )}
+      </section>
+
+      {stagedSyncSession ? (
+        <PreEditSyncStudio
+          track={stagedSyncSession.track}
+          trackAnalysis={stagedSyncSession.trackAnalysis}
+          clips={stagedSyncSession.clips}
+          outputModeLabel={
+            stagedSyncSession.behavior === "pack"
+              ? "Content Pack"
+              : stagedSyncSession.clips.length > 1 && stagedSyncSession.behavior === "mashup"
+                ? "Multi-Angle Mashup"
+                : "Auto-Edit"
+          }
+          isSubmitting={isSubmittingStagedSync}
+          onChangeClips={(nextClips) =>
+            setStagedSyncSession((prev) => (prev ? { ...prev, clips: nextClips } : null))
+          }
+          onConfirm={() => void handleConfirmStagedSync()}
+          onCancel={() => setStagedSyncSession(null)}
+        />
+      ) : null}
+
+      {/* ====================================================================
+          2. 1-TAP VERTICAL REVIEW INBOX
+          ==================================================================== */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-base font-bold text-foreground">
+              Review Inbox ({reviewPosts.length})
+            </h3>
+            <p className="text-xs text-muted-foreground">
+              Preview your finished beat-synced edit, adjust FX or copy if needed, and approve for
+              Autopilot.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {reviewPosts.length > 0 ? (
+              <span
+                title="Keyboard shortcuts for the highlighted Review card"
+                className="hidden items-center gap-1.5 border border-border/65 bg-background/60 px-2.5 py-1 text-[0.66rem] text-muted-foreground xl:inline-flex"
+              >
+                <IconKeyboard className="size-3.5 text-violet-300" />
+                <span>Space Play · A Approve · R Copy · E Edit · Shift+D Discard · J/K Nav</span>
+              </span>
+            ) : null}
+            {hasActiveRender ? (
+              <Badge className="border-violet-400/40 bg-primary/20 text-xs text-violet-200">
+                <IconLoader2 className="mr-1.5 size-3.5 animate-spin" />
+                Rendering in background...
+              </Badge>
+            ) : null}
+            {(() => {
+              const readyCount = reviewPosts.filter(
+                (p) => p.reviewStatus === "needs_review" && Boolean(p.videoUrl),
+              ).length;
+              if (readyCount < 2) return null;
+              return (
+                <Button
+                  type="button"
+                  size="xs"
+                  onClick={() => setConfirmApproveAllOpen(true)}
+                >
+                  <IconCheck className="size-3.5" />
+                  <span>Approve All Ready ({readyCount})</span>
+                </Button>
+              );
+            })()}
+          </div>
+        </div>
+
+        {reviewPosts.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-border/70 bg-card/30 px-4 py-10 text-center">
+            <div className="flex size-10 items-center justify-center border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
+              <IconCheck className="size-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-sm font-semibold text-foreground">Review Inbox is clear</p>
+              <p className="max-w-md text-xs text-muted-foreground">
+                Drop a clip above to create a new edit, or check your scheduled drops in the
+                Autopilot Queue.
+              </p>
+            </div>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => onNavigateTab("queue")}
+            >
+              <span>View Autopilot Queue</span>
+              <IconArrowRight className="size-3.5" />
+            </Button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {reviewPosts.map((post, idx) => {
+              const postClips = rawClips.filter((c) => c.postId === post.id);
+              const activeJob = recentJobs.find(
+                (j) =>
+                  j.postId === post.id && (j.status === "queued" || j.status === "running"),
+              );
+              const lastFailedJob = recentJobs.find(
+                (j) => j.postId === post.id && j.status === "failed",
+              );
+              return (
+                <ReviewInboxCard
+                  key={post.id}
+                  post={post}
+                  studioTz={studioTz}
+                  postRawClips={postClips}
+                  brollClips={brollClips}
+                  vaultStorageKeys={vaultStorageKeys}
+                  catalog={catalog}
+                  connections={connections}
+                  hashtagPresets={hashtagPresets}
+                  activeJob={activeJob}
+                  lastFailedJob={lastFailedJob}
+                  isActiveCard={idx === clampedReviewIdx}
+                  scrollOnFocus={scrollOnFocus}
+                  onFocusCard={() => {
+                    setScrollOnFocus(false);
+                    setActiveReviewIdx(idx);
+                  }}
+                  registerCardActions={registerCardActions}
+                  onDirtyChange={handleCardDirtyChange}
+                  onOpenRecordForPost={(targetPost) => {
+                    setRecordingForPost(targetPost);
+                    setCameraStudioOpen(true);
+                  }}
+                  onAttachUploadForPost={handleAttachUploadForPost}
+                  onAttachVaultClipForPost={handleAttachVaultClipForPost}
+                  onNavigateTab={onNavigateTab}
+                  onRefresh={onRefresh}
+                />
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {cameraStudioOpen &&
+      activeRecordTrack &&
+      (activeRecordTrack.masterAudioPath || activeRecordTrack.audioPreviewUrl) ? (
+        <InAppCameraStudio
+          track={activeRecordTrack}
+          preset={selectedPreset}
+          multiFileBehavior={multiFileBehavior}
+          packCount={packCount}
+          uploadStatusText={uploadCountText || null}
+          onSubmitTakes={handleSubmitRecordedTakes}
+          onClose={() => {
+            submittedTakeIdsRef.current.clear();
+            setRecordingForPost(null);
+            setCameraStudioOpen(false);
+          }}
+        />
+      ) : null}
+
+      <ConfirmActionDialog
+        open={confirmApproveAllOpen}
+        onOpenChange={setConfirmApproveAllOpen}
+        title="Approve all ready edits?"
+        description={
+          dirtyCardIds.length > 0
+            ? `${dirtyCardIds.length} card(s) have unsaved edits. Approving will save your copy edits first, then schedule every finished draft across upcoming Autopilot slots.`
+            : "Every finished draft in your Review Inbox will be approved and staggered across your upcoming Autopilot cadence slots."
+        }
+        confirmLabel={dirtyCardIds.length > 0 ? "Save & Approve All" : "Approve All"}
+        variant="default"
+        isPending={isApprovingAll}
+        onConfirm={handleApproveAllReady}
+      />
+    </div>
+  );
+}
