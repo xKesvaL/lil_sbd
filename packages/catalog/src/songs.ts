@@ -16,6 +16,22 @@ export type AudioPlayerTrack = {
 
 export const songs: Song[] = [
   {
+    slug: "dont-care",
+    title: "DON'T CARE",
+    artists: ["LIL SBD"],
+    releaseDate: new Date("2026-11-27"),
+    artworkUrl: "/covers/DONT-CARE.png",
+    urlWAV: "/songs/dont-care.wav",
+    urlMP3: "/songs/dont-care.mp3",
+    links: {
+      spotify: "https://open.spotify.com/track/3CffY1UUOUqa0QNeI8Cm8h",
+      soundcloud: "https://soundcloud.com/lil_sbd/dont-care",
+      youtubeMusic: "https://music.youtube.com/watch?v=fqWsyqjclMc",
+      appleMusic: "https://music.apple.com/us/song/dont-care/6836069087",
+      youtube: "https://www.youtube.com/watch?v=-GVCnijZfnI",
+    },
+  },
+  {
     slug: "intents-2k26-starz-tool",
     title: "INTENTS 2K26 STARZ TOOL",
     artists: ["LIL SBD"],

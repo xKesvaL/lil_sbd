@@ -320,8 +320,11 @@ function SocialAutopilotStudioLayout() {
     }
   };
 
+  const hasDirtyChanges = Boolean(dirtyGuard?.hasDirtyChanges);
   const blocker = useBlocker({
-    shouldBlockFn: () => Boolean(dirtyGuard?.hasDirtyChanges),
+    shouldBlockFn: () => hasDirtyChanges,
+    enableBeforeUnload: false,
+    disabled: !hasDirtyChanges,
     withResolver: true,
   });
 
