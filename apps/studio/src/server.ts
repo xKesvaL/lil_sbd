@@ -1,5 +1,8 @@
 import handler from "@tanstack/react-start/server-entry";
-import { ensureBackgroundWorkerRunning, stopBackgroundWorker } from "#/server/jobs.server";
+import {
+  ensureBackgroundWorkerRunning,
+  waitForWorkerDrain,
+} from "#/server/jobs.server";
 
 const globalForShutdown = globalThis as unknown as {
   __lilSbdShutdownHooksInstalled?: boolean;
@@ -9,7 +12,7 @@ function installShutdownHooks(): void {
   if (process.env.VITEST || globalForShutdown.__lilSbdShutdownHooksInstalled) return;
   globalForShutdown.__lilSbdShutdownHooksInstalled = true;
   const cleanup = () => {
-    stopBackgroundWorker();
+    void waitForWorkerDrain(15_000);
   };
   process.once("SIGTERM", cleanup);
   process.once("SIGINT", cleanup);

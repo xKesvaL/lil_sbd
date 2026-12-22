@@ -1,4 +1,4 @@
-import { and, eq, lte, ne } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import {
   type ArtistCatalogItemRecord,
@@ -24,6 +24,14 @@ import {
   isFreeDownloadBootleg,
   resolvePrimaryTrackLink,
 } from "./release-campaigns.server";
+import {
+  decryptOptionalSecret,
+  decryptSecret,
+  encryptOptionalSecret,
+  encryptSecret,
+  safeExternalFetchBuffer,
+  signMediaUrl,
+} from "./security.server";
 
 export const SOCIAL_UPLOADS_DIR = getLegacySocialsDir();
 
@@ -242,11 +250,22 @@ function getPublicBaseUrl(): string {
 }
 
 export function resolvePublicVideoUrl(videoUrl: string): string {
-  if (videoUrl.startsWith("http://") || videoUrl.startsWith("https://")) {
-    return videoUrl;
+  const resolved =
+    videoUrl.startsWith("http://") || videoUrl.startsWith("https://")
+      ? videoUrl
+      : `${getPublicBaseUrl()}${videoUrl.startsWith("/") ? "" : "/"}${videoUrl}`;
+
+  // Attach short-lived HMAC signature when handing internal `/api/socials/media/*` URLs
+  // to external platform ingestors (e.g. Meta Graph API) so the media route stays authenticated.
+  try {
+    const parsed = new URL(resolved);
+    if (parsed.pathname.startsWith("/api/socials/media/") && !parsed.searchParams.has("sig")) {
+      return signMediaUrl(resolved);
+    }
+  } catch {
+    // keep resolved as-is
   }
-  const base = getPublicBaseUrl();
-  return `${base}${videoUrl.startsWith("/") ? "" : "/"}${videoUrl}`;
+  return resolved;
 }
 
 async function loadVideoBuffer(videoUrl: string): Promise<Uint8Array> {
@@ -254,10 +273,10 @@ async function loadVideoBuffer(videoUrl: string): Promise<Uint8Array> {
   const base = getPublicBaseUrl();
   const mediaPrefix = `${base}/api/socials/media/`;
   if (trimmed.startsWith("/api/socials/media/")) {
-    return readMediaBuffer(trimmed);
+    return readMediaBuffer(trimmed.split("?")[0]!);
   }
   if (trimmed.startsWith(mediaPrefix)) {
-    return readMediaBuffer(trimmed.slice(base.length));
+    return readMediaBuffer(trimmed.slice(base.length).split("?")[0]!);
   }
   const ownStorageKey = tryNormalizeStorageKey(trimmed);
   if (ownStorageKey) {
@@ -265,12 +284,11 @@ async function loadVideoBuffer(videoUrl: string): Promise<Uint8Array> {
   }
 
   const resolvedUrl = resolvePublicVideoUrl(trimmed);
-  const res = await fetch(resolvedUrl);
-  if (!res.ok) {
-    throw new Error(`Could not fetch video from URL (${res.status}): ${resolvedUrl}`);
-  }
-  const ab = await res.arrayBuffer();
-  return new Uint8Array(ab);
+  const { buffer } = await safeExternalFetchBuffer(resolvedUrl, {
+    timeoutMs: 60_000,
+    maxBytes: 512 * 1024 * 1024,
+  });
+  return buffer;
 }
 
 // ============================================================================
@@ -336,7 +354,7 @@ async function publishToInstagramReels(
   }
 
   const igUserId = connection.externalAccountId.trim();
-  const accessToken = connection.accessToken.trim();
+  const accessToken = await ensureFreshMetaToken(connection);
 
   // Step 1: Create Reel Media Container (includes custom cover_url or thumb_offset)
   const createParams = buildInstagramReelCreateParams({
@@ -372,7 +390,10 @@ async function publishToInstagramReels(
   for (let attempt = 0; attempt < 15; attempt++) {
     await new Promise((r) => setTimeout(r, 3000));
     const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
     );
     const statusJson = (await statusRes.json()) as {
       status_code?: string;
@@ -425,7 +446,10 @@ async function publishToInstagramReels(
   let permalink = `https://www.instagram.com/`;
   try {
     const permRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(publishJson.id)}?fields=permalink&access_token=${encodeURIComponent(accessToken)}`,
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(publishJson.id)}?fields=permalink`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
     );
     const permJson = (await permRes.json()) as { permalink?: string };
     if (permJson.permalink) {
@@ -474,7 +498,7 @@ export async function publishImageToInstagramStory(
   }
 
   const igUserId = connection.externalAccountId.trim();
-  const accessToken = connection.accessToken.trim();
+  const accessToken = await ensureFreshMetaToken(connection);
 
   const createParams = buildInstagramStoryCreateParams({
     publicImageUrl,
@@ -508,7 +532,10 @@ export async function publishImageToInstagramStory(
   for (let attempt = 0; attempt < 10; attempt++) {
     await new Promise((r) => setTimeout(r, 1500));
     const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
     );
     const statusJson = (await statusRes.json()) as {
       status_code?: string;
@@ -562,6 +589,411 @@ export async function publishImageToInstagramStory(
   };
 }
 
+export async function publishVideoToInstagramStory(
+  videoUrl: string,
+  connection: SocialConnectionRecord,
+  options?: { pollIntervalMs?: number; maxAttempts?: number },
+): Promise<PlatformDeliveryState> {
+  if (!videoUrl?.trim()) {
+    throw new Error("Attach a 9:16 video (.mp4) before publishing a Video Story to Instagram.");
+  }
+
+  const publicVideoUrl = resolvePublicVideoUrl(videoUrl);
+  if (publicVideoUrl.includes("localhost") || publicVideoUrl.includes("127.0.0.1")) {
+    throw new Error(
+      "Instagram Graph API requires a public HTTPS URL to fetch the Story video. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
+    );
+  }
+
+  const igUserId = connection.externalAccountId.trim();
+  const accessToken = await ensureFreshMetaToken(connection);
+  const createParams = new URLSearchParams({
+    media_type: "STORIES",
+    video_url: publicVideoUrl,
+    access_token: accessToken,
+  });
+
+  const createRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: createParams.toString(),
+    },
+  );
+  const createJson = (await createRes.json()) as {
+    id?: string;
+    error?: { message?: string };
+  };
+  if (!createRes.ok || !createJson.id) {
+    throw new Error(
+      createJson.error?.message ||
+        `Instagram Video Story container creation failed (${createRes.status})`,
+    );
+  }
+
+  const creationId = createJson.id;
+  const pollIntervalMs = options?.pollIntervalMs ?? 3000;
+  const maxAttempts = options?.maxAttempts ?? 15;
+  let isReady = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+    const statusRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const statusJson = (await statusRes.json()) as { status_code?: string; status?: string };
+    if (statusJson.status_code === "FINISHED") {
+      isReady = true;
+      break;
+    }
+    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
+      throw new Error(
+        `Instagram Video Story processing failed: ${statusJson.status || statusJson.status_code}`,
+      );
+    }
+  }
+  if (!isReady) {
+    throw new Error("Instagram Video Story container is still processing. Retry shortly.");
+  }
+
+  const publishRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        creation_id: creationId,
+        access_token: accessToken,
+      }).toString(),
+    },
+  );
+  const publishJson = (await publishRes.json()) as {
+    id?: string;
+    error?: { message?: string };
+  };
+  if (!publishRes.ok || !publishJson.id) {
+    throw new Error(
+      publishJson.error?.message || `Instagram Video Story media_publish failed (${publishRes.status})`,
+    );
+  }
+
+  return {
+    status: "published",
+    externalPostId: publishJson.id,
+    externalUrl: "https://www.instagram.com/",
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export interface InstagramCarouselItemInput {
+  kind: "image" | "video";
+  url: string;
+}
+
+export async function publishCarouselToInstagram(
+  params: {
+    items: InstagramCarouselItemInput[];
+    caption: string;
+    connection: SocialConnectionRecord;
+  },
+  options?: { pollIntervalMs?: number; maxAttempts?: number },
+): Promise<PlatformDeliveryState> {
+  if (params.items.length < 2 || params.items.length > 10) {
+    throw new Error("Instagram Carousels require between 2 and 10 media items.");
+  }
+
+  const igUserId = params.connection.externalAccountId.trim();
+  const accessToken = await ensureFreshMetaToken(params.connection);
+  const childIds: string[] = [];
+
+  for (const item of params.items) {
+    const publicUrl = resolvePublicVideoUrl(item.url);
+    if (publicUrl.includes("localhost") || publicUrl.includes("127.0.0.1")) {
+      throw new Error("Instagram Carousel requires public HTTPS URLs for all media items.");
+    }
+    const childParams = new URLSearchParams({
+      is_carousel_item: "true",
+      access_token: accessToken,
+    });
+    if (item.kind === "video") {
+      childParams.set("media_type", "VIDEO");
+      childParams.set("video_url", publicUrl);
+    } else {
+      childParams.set("image_url", publicUrl);
+    }
+
+    const childRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: childParams.toString(),
+      },
+    );
+    const childJson = (await childRes.json()) as { id?: string; error?: { message?: string } };
+    if (!childRes.ok || !childJson.id) {
+      throw new Error(
+        childJson.error?.message || `Instagram Carousel child creation failed (${childRes.status})`,
+      );
+    }
+    childIds.push(childJson.id);
+  }
+
+  const parentParams = new URLSearchParams({
+    media_type: "CAROUSEL",
+    children: childIds.join(","),
+    caption: params.caption,
+    access_token: accessToken,
+  });
+  const parentRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: parentParams.toString(),
+    },
+  );
+  const parentJson = (await parentRes.json()) as { id?: string; error?: { message?: string } };
+  if (!parentRes.ok || !parentJson.id) {
+    throw new Error(
+      parentJson.error?.message || `Instagram Carousel container failed (${parentRes.status})`,
+    );
+  }
+
+  const pollIntervalMs = options?.pollIntervalMs ?? 2000;
+  const maxAttempts = options?.maxAttempts ?? 15;
+  let isReady = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+    const statusRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(parentJson.id)}?fields=status_code,status`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const statusJson = (await statusRes.json()) as { status_code?: string; status?: string };
+    if (statusJson.status_code === "FINISHED") {
+      isReady = true;
+      break;
+    }
+    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
+      throw new Error(
+        `Instagram Carousel processing failed: ${statusJson.status || statusJson.status_code}`,
+      );
+    }
+  }
+  if (!isReady) {
+    throw new Error("Instagram Carousel container is still processing. Retry shortly.");
+  }
+
+  const publishRes = await fetch(
+    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        creation_id: parentJson.id,
+        access_token: accessToken,
+      }).toString(),
+    },
+  );
+  const publishJson = (await publishRes.json()) as { id?: string; error?: { message?: string } };
+  if (!publishRes.ok || !publishJson.id) {
+    throw new Error(
+      publishJson.error?.message || `Instagram Carousel publish failed (${publishRes.status})`,
+    );
+  }
+
+  let permalink = "https://www.instagram.com/";
+  try {
+    const permRes = await fetch(
+      `https://graph.facebook.com/v21.0/${encodeURIComponent(publishJson.id)}?fields=permalink`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const permJson = (await permRes.json()) as { permalink?: string };
+    if (permJson.permalink) permalink = permJson.permalink;
+  } catch {
+    // Keep fallback URL
+  }
+
+  return {
+    status: "published",
+    externalPostId: publishJson.id,
+    externalUrl: permalink,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+// ============================================================================
+// 1c. Rate-Limit Telemetry & Meta Long-Lived Token Auto-Refresh
+// ============================================================================
+
+export interface RateLimitAdvice {
+  throttled: boolean;
+  retryAfterMs: number | null;
+  utilizationPercent: number | null;
+}
+
+/**
+ * Parses standard HTTP Retry-After + Meta x-app-usage / x-business-use-case-usage headers
+ * so publishers and worker queues can back off gracefully before hard 429 bans.
+ */
+export function parseRateLimitAdvice(headers: Headers, status = 200): RateLimitAdvice {
+  const retryAfterHeader = headers.get("retry-after");
+  let retryAfterMs: number | null = null;
+  if (retryAfterHeader) {
+    const secs = Number(retryAfterHeader);
+    if (Number.isFinite(secs) && secs >= 0) {
+      retryAfterMs = Math.round(secs * 1000);
+    } else {
+      const parsedDate = Date.parse(retryAfterHeader);
+      if (!Number.isNaN(parsedDate)) {
+        retryAfterMs = Math.max(0, parsedDate - Date.now());
+      }
+    }
+  }
+
+  let utilizationPercent: number | null = null;
+  const appUsageRaw = headers.get("x-app-usage");
+  if (appUsageRaw) {
+    try {
+      const parsed = JSON.parse(appUsageRaw) as {
+        call_count?: number;
+        total_cputime?: number;
+        total_time?: number;
+      };
+      const peak = Math.max(
+        parsed.call_count ?? 0,
+        parsed.total_cputime ?? 0,
+        parsed.total_time ?? 0,
+      );
+      utilizationPercent = Number.isFinite(peak) ? peak : null;
+    } catch {
+      // Ignore malformed usage header
+    }
+  }
+
+  const businessUsageRaw = headers.get("x-business-use-case-usage");
+  if (businessUsageRaw) {
+    try {
+      const parsed = JSON.parse(businessUsageRaw) as Record<
+        string,
+        Array<{ call_count?: number; total_cputime?: number; total_time?: number; estimated_time_to_regain_access?: number }>
+      >;
+      for (const entries of Object.values(parsed)) {
+        for (const entry of entries ?? []) {
+          const peak = Math.max(
+            entry.call_count ?? 0,
+            entry.total_cputime ?? 0,
+            entry.total_time ?? 0,
+          );
+          if (utilizationPercent === null || peak > utilizationPercent) {
+            utilizationPercent = peak;
+          }
+          if (
+            typeof entry.estimated_time_to_regain_access === "number" &&
+            entry.estimated_time_to_regain_access > 0
+          ) {
+            retryAfterMs = Math.max(
+              retryAfterMs ?? 0,
+              entry.estimated_time_to_regain_access * 60_000,
+            );
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed business usage header
+    }
+  }
+
+  const throttled =
+    status === 429 ||
+    (retryAfterMs !== null && retryAfterMs > 0) ||
+    (utilizationPercent !== null && utilizationPercent >= 85);
+
+  return { throttled, retryAfterMs, utilizationPercent };
+}
+
+/**
+ * Proactively exchanges a Meta long-lived token when within 14 days of expiry
+ * (Meta tokens last 60 days; refreshing before expiry avoids silent disconnects).
+ */
+export async function ensureFreshMetaToken(
+  connection: SocialConnectionRecord,
+  options?: { forceRefresh?: boolean },
+): Promise<string> {
+  const accessToken = decryptSecret(connection.accessToken);
+  const expiresAt = connection.tokenExpiresAt ? new Date(connection.tokenExpiresAt).getTime() : null;
+  const fourteenDaysMs = 14 * 24 * 60 * 60_000;
+  const isExpiringSoon = Boolean(expiresAt && expiresAt - Date.now() <= fourteenDaysMs);
+
+  if (!options?.forceRefresh && !isExpiringSoon) {
+    return accessToken;
+  }
+
+  const appId = process.env.META_APP_ID?.trim();
+  const appSecret = process.env.META_APP_SECRET?.trim();
+  if (!appId || !appSecret) {
+    return accessToken;
+  }
+
+  return withConnectionRefreshLock(`meta:${connection.id}`, async () => {
+    const params = new URLSearchParams({
+      grant_type: "fb_exchange_token",
+      client_id: appId,
+      client_secret: appSecret,
+      fb_exchange_token: accessToken,
+    });
+    const res = await fetch(
+      `https://graph.facebook.com/v21.0/oauth/access_token?${params.toString()}`,
+    );
+    const json = (await res.json()) as {
+      access_token?: string;
+      expires_in?: number;
+      error?: { message?: string };
+    };
+
+    if (res.ok && json.access_token) {
+      const freshAccess = json.access_token.trim();
+      const freshExpiresAt = json.expires_in
+        ? new Date(Date.now() + json.expires_in * 1000)
+        : new Date(Date.now() + 60 * 24 * 60 * 60_000);
+      const cleanMeta = { ...(connection.metadata ?? {}) };
+      delete cleanMeta.lastAuthError;
+      const encryptedAccess = encryptSecret(freshAccess);
+
+      connection.accessToken = encryptedAccess;
+      connection.tokenExpiresAt = freshExpiresAt;
+      connection.metadata = cleanMeta;
+
+      await db
+        .update(socialConnections)
+        .set({
+          accessToken: encryptedAccess,
+          tokenExpiresAt: freshExpiresAt,
+          metadata: cleanMeta,
+          updatedAt: new Date(),
+        })
+        .where(eq(socialConnections.id, connection.id));
+      return freshAccess;
+    }
+
+    // If token is still valid (not yet past expiresAt), continue using it instead of hard failing
+    if (expiresAt && expiresAt > Date.now()) {
+      return accessToken;
+    }
+
+    const msg =
+      json.error?.message ||
+      `Meta token refresh failed (${res.status}). Reconnect Instagram in Settings → Channels.`;
+    await persistConnectionAuthError(connection, msg);
+    throw new Error(msg);
+  });
+}
+
 // ============================================================================
 // 2. TikTok Publisher (Content Posting API v2 — Inbox Draft or Direct Post)
 // ============================================================================
@@ -590,12 +1022,28 @@ async function persistConnectionAuthError(
   }
 }
 
+// Per-connection in-flight mutex prevents concurrent rotating refresh token races (e.g. TikTok)
+const tokenRefreshLocks = new Map<string, Promise<string>>();
+
+function withConnectionRefreshLock(
+  connectionId: string,
+  fn: () => Promise<string>,
+): Promise<string> {
+  const existing = tokenRefreshLocks.get(connectionId);
+  if (existing) return existing;
+  const run = fn().finally(() => {
+    tokenRefreshLocks.delete(connectionId);
+  });
+  tokenRefreshLocks.set(connectionId, run);
+  return run;
+}
+
 async function ensureFreshTikTokToken(
   connection: SocialConnectionRecord,
   options?: { forceRefresh?: boolean },
 ): Promise<string> {
-  const accessToken = connection.accessToken.trim();
-  const refreshToken = connection.refreshToken?.trim() || null;
+  const accessToken = decryptSecret(connection.accessToken);
+  const refreshToken = decryptOptionalSecret(connection.refreshToken);
   const expiresAt = connection.tokenExpiresAt ? new Date(connection.tokenExpiresAt).getTime() : null;
   const now = Date.now();
   const isExpiredOrExpiring = Boolean(expiresAt && expiresAt - now <= 5 * 60_000);
@@ -604,80 +1052,204 @@ async function ensureFreshTikTokToken(
     return accessToken;
   }
 
-  if (!refreshToken) {
-    if (isExpiredOrExpiring || options?.forceRefresh) {
-      const msg =
-        "TikTok access token expired and no refresh token is saved. Reconnect TikTok in Settings → Channels.";
-      await persistConnectionAuthError(connection, msg);
-      throw new Error(msg);
+  return withConnectionRefreshLock(`tiktok:${connection.id}`, async () => {
+    // Re-read latest row from DB in case another concurrent call just rotated the token
+    const latestRows = await db
+      .select()
+      .from(socialConnections)
+      .where(eq(socialConnections.id, connection.id))
+      .limit(1);
+    const latest = latestRows[0] ?? connection;
+    const latestAccess = decryptSecret(latest.accessToken);
+    const latestRefresh = decryptOptionalSecret(latest.refreshToken) || refreshToken;
+    const latestExp = latest.tokenExpiresAt ? new Date(latest.tokenExpiresAt).getTime() : null;
+    if (!options?.forceRefresh && latestExp && latestExp - Date.now() > 5 * 60_000) {
+      connection.accessToken = latest.accessToken;
+      connection.refreshToken = latest.refreshToken;
+      connection.tokenExpiresAt = latest.tokenExpiresAt;
+      return latestAccess;
     }
-    return accessToken;
-  }
 
-  const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim();
-  const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim();
-  if (!clientKey || !clientSecret) {
-    if (isExpiredOrExpiring || options?.forceRefresh) {
-      const msg =
-        "TikTok access token expired and TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET are not configured on the server to refresh it.";
-      await persistConnectionAuthError(connection, msg);
-      throw new Error(msg);
+    if (!latestRefresh) {
+      if (isExpiredOrExpiring || options?.forceRefresh) {
+        const msg =
+          "TikTok access token expired and no refresh token is saved. Reconnect TikTok in Settings → Channels.";
+        await persistConnectionAuthError(connection, msg);
+        throw new Error(msg);
+      }
+      return latestAccess;
     }
-    return accessToken;
-  }
 
-  const body = new URLSearchParams({
-    client_key: clientKey,
-    client_secret: clientSecret,
-    grant_type: "refresh_token",
-    refresh_token: refreshToken,
+    const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim();
+    const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim();
+    if (!clientKey || !clientSecret) {
+      if (isExpiredOrExpiring || options?.forceRefresh) {
+        const msg =
+          "TikTok access token expired and TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET are not configured on the server to refresh it.";
+        await persistConnectionAuthError(connection, msg);
+        throw new Error(msg);
+      }
+      return latestAccess;
+    }
+
+    const body = new URLSearchParams({
+      client_key: clientKey,
+      client_secret: clientSecret,
+      grant_type: "refresh_token",
+      refresh_token: latestRefresh,
+    });
+
+    const res = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      error?: string;
+      error_description?: string;
+    };
+
+    if (res.ok && json.access_token) {
+      const freshAccess = json.access_token.trim();
+      const freshRefresh = json.refresh_token?.trim() || latestRefresh;
+      const freshExpiresAt = json.expires_in
+        ? new Date(Date.now() + json.expires_in * 1000)
+        : connection.tokenExpiresAt;
+      const cleanMeta = { ...(connection.metadata ?? {}) };
+      delete cleanMeta.lastAuthError;
+
+      const encryptedAccess = encryptSecret(freshAccess);
+      const encryptedRefresh = encryptOptionalSecret(freshRefresh);
+
+      connection.accessToken = encryptedAccess;
+      connection.refreshToken = encryptedRefresh;
+      connection.tokenExpiresAt = freshExpiresAt;
+      connection.metadata = cleanMeta;
+
+      await db
+        .update(socialConnections)
+        .set({
+          accessToken: encryptedAccess,
+          refreshToken: encryptedRefresh,
+          tokenExpiresAt: freshExpiresAt,
+          metadata: cleanMeta,
+          updatedAt: new Date(),
+        })
+        .where(eq(socialConnections.id, connection.id));
+      return freshAccess;
+    }
+
+    const detail = json.error_description || json.error || `HTTP ${res.status}`;
+    const msg = `TikTok token refresh failed (${detail}). Reconnect TikTok in Settings → Channels.`;
+    await persistConnectionAuthError(connection, msg);
+    throw new Error(msg);
   });
+}
 
-  const res = await fetch("https://open.tiktokapis.com/v2/oauth/token/", {
+export interface TikTokCreatorInfo {
+  creatorNickname?: string;
+  privacyLevelOptions: string[];
+  commentDisabled: boolean;
+  duetDisabled: boolean;
+  stitchDisabled: boolean;
+  maxVideoPostDurationSec?: number;
+}
+
+export async function queryTikTokCreatorInfo(accessToken: string): Promise<TikTokCreatorInfo> {
+  const res = await fetch("https://open.tiktokapis.com/v2/post/publish/creator_info/query/", {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json; charset=UTF-8",
+    },
+    body: JSON.stringify({}),
   });
-
   const json = (await res.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    error?: string;
-    error_description?: string;
+    data?: {
+      creator_nickname?: string;
+      privacy_level_options?: string[];
+      comment_disabled?: boolean;
+      duet_disabled?: boolean;
+      stitch_disabled?: boolean;
+      max_video_post_duration_sec?: number;
+    };
+    error?: { code?: string; message?: string };
   };
+  if (!res.ok || (json.error?.code && json.error.code !== "ok")) {
+    throw new Error(
+      json.error?.message ||
+        json.error?.code ||
+        `TikTok creator_info/query failed (${res.status})`,
+    );
+  }
+  return {
+    creatorNickname: json.data?.creator_nickname,
+    privacyLevelOptions: json.data?.privacy_level_options ?? ["SELF_ONLY"],
+    commentDisabled: Boolean(json.data?.comment_disabled),
+    duetDisabled: Boolean(json.data?.duet_disabled),
+    stitchDisabled: Boolean(json.data?.stitch_disabled),
+    maxVideoPostDurationSec: json.data?.max_video_post_duration_sec,
+  };
+}
 
-  if (res.ok && json.access_token) {
-    const freshAccess = json.access_token.trim();
-    const freshRefresh = json.refresh_token?.trim() || refreshToken;
-    const freshExpiresAt = json.expires_in
-      ? new Date(Date.now() + json.expires_in * 1000)
-      : connection.tokenExpiresAt;
-    const cleanMeta = { ...(connection.metadata ?? {}) };
-    delete cleanMeta.lastAuthError;
+export async function pollTikTokPublishStatus(
+  publishId: string,
+  accessToken: string,
+  options?: { pollIntervalMs?: number; maxAttempts?: number },
+): Promise<{ status: string; publicPostId?: string; failReason?: string }> {
+  const pollIntervalMs = options?.pollIntervalMs ?? 2500;
+  const maxAttempts = options?.maxAttempts ?? 12;
 
-    connection.accessToken = freshAccess;
-    connection.refreshToken = freshRefresh;
-    connection.tokenExpiresAt = freshExpiresAt;
-    connection.metadata = cleanMeta;
+  let lastStatus = "PROCESSING_UPLOAD";
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (pollIntervalMs > 0 && attempt > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+    const res = await fetch("https://open.tiktokapis.com/v2/post/publish/status/fetch/", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+      },
+      body: JSON.stringify({ publish_id: publishId }),
+    });
+    const json = (await res.json()) as {
+      data?: {
+        status?: string;
+        fail_reason?: string;
+        publicaly_available_post_id?: Array<string | number>;
+      };
+      error?: { code?: string; message?: string };
+    };
+    if (!res.ok || (json.error?.code && json.error.code !== "ok")) {
+      throw new Error(
+        json.error?.message ||
+          json.error?.code ||
+          `TikTok status/fetch failed (${res.status})`,
+      );
+    }
 
-    await db
-      .update(socialConnections)
-      .set({
-        accessToken: freshAccess,
-        refreshToken: freshRefresh,
-        tokenExpiresAt: freshExpiresAt,
-        metadata: cleanMeta,
-        updatedAt: new Date(),
-      })
-      .where(eq(socialConnections.id, connection.id));
-    return freshAccess;
+    lastStatus = json.data?.status ?? "PROCESSING_UPLOAD";
+    if (lastStatus === "PUBLISH_COMPLETE") {
+      const publicId = json.data?.publicaly_available_post_id?.[0];
+      return {
+        status: lastStatus,
+        publicPostId: publicId !== undefined ? String(publicId) : undefined,
+      };
+    }
+    if (lastStatus === "FAILED") {
+      return {
+        status: lastStatus,
+        failReason: json.data?.fail_reason || "TikTok rejected the uploaded video.",
+      };
+    }
   }
 
-  const detail = json.error_description || json.error || `HTTP ${res.status}`;
-  const msg = `TikTok token refresh failed (${detail}). Reconnect TikTok in Settings → Channels.`;
-  await persistConnectionAuthError(connection, msg);
-  throw new Error(msg);
+  return { status: lastStatus };
 }
 
 async function publishToTikTok(
@@ -699,6 +1271,13 @@ async function publishToTikTok(
   const mode = connection.metadata?.tiktokPostMode ?? "inbox";
   const { caption } = assemblePlatformPostCopy(post, "tiktok");
 
+  // TikTok Direct Post API audit compliance: always call creator_info/query
+  // before direct posting so privacy_level and interaction flags honor creator limits.
+  let creatorInfo: TikTokCreatorInfo | null = null;
+  if (mode === "direct") {
+    creatorInfo = await queryTikTokCreatorInfo(accessToken);
+  }
+
   const initEndpoint =
     mode === "direct"
       ? "https://open.tiktokapis.com/v2/post/publish/video/init/"
@@ -713,15 +1292,29 @@ async function publishToTikTok(
   const totalChunkCount =
     videoSize <= TIKTOK_SINGLE_CHUNK_MAX ? 1 : Math.max(1, Math.floor(videoSize / chunkSize));
 
+  const desiredPrivacy = connection.metadata?.tiktokPrivacyLevel ?? "PUBLIC_TO_EVERYONE";
+  const resolvedPrivacy =
+    creatorInfo &&
+    creatorInfo.privacyLevelOptions.length > 0 &&
+    !creatorInfo.privacyLevelOptions.includes(desiredPrivacy)
+      ? creatorInfo.privacyLevelOptions[0]!
+      : desiredPrivacy;
+
   const initPayload =
     mode === "direct"
       ? {
           post_info: {
             title: caption,
-            privacy_level: connection.metadata?.tiktokPrivacyLevel ?? "PUBLIC_TO_EVERYONE",
-            disable_duet: false,
-            disable_comment: false,
-            disable_stitch: false,
+            privacy_level: resolvedPrivacy,
+            disable_duet: Boolean(
+              connection.metadata?.tiktokDisableDuet || creatorInfo?.duetDisabled,
+            ),
+            disable_comment: Boolean(
+              connection.metadata?.tiktokDisableComment || creatorInfo?.commentDisabled,
+            ),
+            disable_stitch: Boolean(
+              connection.metadata?.tiktokDisableStitch || creatorInfo?.stitchDisabled,
+            ),
           },
           source_info: {
             source: "FILE_UPLOAD",
@@ -790,8 +1383,24 @@ async function publishToTikTok(
     }
   }
 
+  if (mode === "direct") {
+    const poll = await pollTikTokPublishStatus(publishId, accessToken, {
+      pollIntervalMs: process.env.VITEST ? 0 : 2500,
+      maxAttempts: process.env.VITEST ? 3 : 12,
+    });
+    if (poll.status === "FAILED") {
+      throw new Error(`TikTok direct publish failed: ${poll.failReason}`);
+    }
+    return {
+      status: "published",
+      externalPostId: poll.publicPostId ?? publishId,
+      externalUrl: "https://www.tiktok.com/tiktokstudio/content",
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
   return {
-    status: mode === "direct" ? "published" : "inbox_ready",
+    status: "inbox_ready",
     externalPostId: publishId,
     externalUrl: "https://www.tiktok.com/tiktokstudio/content",
     updatedAt: new Date().toISOString(),
@@ -806,8 +1415,8 @@ async function ensureFreshYouTubeToken(
   connection: SocialConnectionRecord,
   options?: { forceRefresh?: boolean },
 ): Promise<string> {
-  const accessToken = connection.accessToken.trim();
-  const refreshToken = connection.refreshToken?.trim() || null;
+  const accessToken = decryptSecret(connection.accessToken);
+  const refreshToken = decryptOptionalSecret(connection.refreshToken);
   const expiresAt = connection.tokenExpiresAt ? new Date(connection.tokenExpiresAt).getTime() : null;
   const now = Date.now();
   const isExpiredOrExpiring = Boolean(expiresAt && expiresAt - now <= 5 * 60_000);
@@ -817,79 +1426,97 @@ async function ensureFreshYouTubeToken(
     return accessToken;
   }
 
-  if (!refreshToken) {
-    if (isExpiredOrExpiring || options?.forceRefresh) {
-      const msg =
-        "YouTube access token expired and no refresh token is saved. Reconnect YouTube Shorts in Settings → Channels.";
-      await persistConnectionAuthError(connection, msg);
-      throw new Error(msg);
+  return withConnectionRefreshLock(`youtube:${connection.id}`, async () => {
+    const latestRows = await db
+      .select()
+      .from(socialConnections)
+      .where(eq(socialConnections.id, connection.id))
+      .limit(1);
+    const latest = latestRows[0] ?? connection;
+    const latestAccess = decryptSecret(latest.accessToken);
+    const latestRefresh = decryptOptionalSecret(latest.refreshToken) || refreshToken;
+    const latestExp = latest.tokenExpiresAt ? new Date(latest.tokenExpiresAt).getTime() : null;
+    if (!options?.forceRefresh && latestExp && latestExp - Date.now() > 5 * 60_000) {
+      connection.accessToken = latest.accessToken;
+      connection.tokenExpiresAt = latest.tokenExpiresAt;
+      return latestAccess;
     }
-    return accessToken;
-  }
 
-  const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.YOUTUBE_CLIENT_ID?.trim();
-  const clientSecret =
-    process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.YOUTUBE_CLIENT_SECRET?.trim();
-  if (!clientId || !clientSecret) {
-    if (isExpiredOrExpiring || options?.forceRefresh) {
-      const msg =
-        "YouTube access token expired and GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured on the server to auto-refresh it.";
-      await persistConnectionAuthError(connection, msg);
-      throw new Error(msg);
+    if (!latestRefresh) {
+      if (isExpiredOrExpiring || options?.forceRefresh) {
+        const msg =
+          "YouTube access token expired and no refresh token is saved. Reconnect YouTube Shorts in Settings → Channels.";
+        await persistConnectionAuthError(connection, msg);
+        throw new Error(msg);
+      }
+      return latestAccess;
     }
-    return accessToken;
-  }
 
-  const body = new URLSearchParams({
-    client_id: clientId,
-    client_secret: clientSecret,
-    refresh_token: refreshToken,
-    grant_type: "refresh_token",
+    const clientId = process.env.GOOGLE_CLIENT_ID?.trim() || process.env.YOUTUBE_CLIENT_ID?.trim();
+    const clientSecret =
+      process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.YOUTUBE_CLIENT_SECRET?.trim();
+    if (!clientId || !clientSecret) {
+      if (isExpiredOrExpiring || options?.forceRefresh) {
+        const msg =
+          "YouTube access token expired and GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not configured on the server to auto-refresh it.";
+        await persistConnectionAuthError(connection, msg);
+        throw new Error(msg);
+      }
+      return latestAccess;
+    }
+
+    const body = new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: latestRefresh,
+      grant_type: "refresh_token",
+    });
+
+    const res = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+    });
+
+    const json = (await res.json()) as {
+      access_token?: string;
+      expires_in?: number;
+      error?: string;
+      error_description?: string;
+    };
+
+    if (res.ok && json.access_token) {
+      const freshAccess = json.access_token.trim();
+      const freshExpiresAt = json.expires_in
+        ? new Date(Date.now() + json.expires_in * 1000)
+        : connection.tokenExpiresAt;
+      const cleanMeta = { ...(connection.metadata ?? {}) };
+      delete cleanMeta.lastAuthError;
+
+      const encryptedAccess = encryptSecret(freshAccess);
+      connection.accessToken = encryptedAccess;
+      connection.tokenExpiresAt = freshExpiresAt;
+      connection.metadata = cleanMeta;
+
+      await db
+        .update(socialConnections)
+        .set({
+          accessToken: encryptedAccess,
+          tokenExpiresAt: freshExpiresAt,
+          metadata: cleanMeta,
+          updatedAt: new Date(),
+        })
+        .where(eq(socialConnections.id, connection.id));
+      return freshAccess;
+    }
+
+    const msg =
+      json.error === "invalid_grant"
+        ? "YouTube refresh token expired or was revoked (invalid_grant). Reconnect YouTube Shorts in Settings → Channels. Tip: publish your Google Cloud OAuth app to Production so refresh tokens don't expire after 7 days."
+        : `YouTube token refresh failed (${res.status}): ${json.error_description || json.error || "Unknown OAuth error"}. Reconnect YouTube Shorts in Settings → Channels.`;
+    await persistConnectionAuthError(connection, msg);
+    throw new Error(msg);
   });
-
-  const res = await fetch("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: body.toString(),
-  });
-
-  const json = (await res.json()) as {
-    access_token?: string;
-    expires_in?: number;
-    error?: string;
-    error_description?: string;
-  };
-
-  if (res.ok && json.access_token) {
-    const freshAccess = json.access_token.trim();
-    const freshExpiresAt = json.expires_in
-      ? new Date(Date.now() + json.expires_in * 1000)
-      : connection.tokenExpiresAt;
-    const cleanMeta = { ...(connection.metadata ?? {}) };
-    delete cleanMeta.lastAuthError;
-
-    connection.accessToken = freshAccess;
-    connection.tokenExpiresAt = freshExpiresAt;
-    connection.metadata = cleanMeta;
-
-    await db
-      .update(socialConnections)
-      .set({
-        accessToken: freshAccess,
-        tokenExpiresAt: freshExpiresAt,
-        metadata: cleanMeta,
-        updatedAt: new Date(),
-      })
-      .where(eq(socialConnections.id, connection.id));
-    return freshAccess;
-  }
-
-  const msg =
-    json.error === "invalid_grant"
-      ? "YouTube refresh token expired or was revoked (invalid_grant). Reconnect YouTube Shorts in Settings → Channels. Tip: publish your Google Cloud OAuth app to Production so refresh tokens don't expire after 7 days."
-      : `YouTube token refresh failed (${res.status}): ${json.error_description || json.error || "Unknown OAuth error"}. Reconnect YouTube Shorts in Settings → Channels.`;
-  await persistConnectionAuthError(connection, msg);
-  throw new Error(msg);
 }
 
 async function publishToYouTubeShorts(
@@ -909,11 +1536,15 @@ async function publishToYouTubeShorts(
   const description = ytCopy.caption;
   const privacyStatus = connection.metadata?.youtubePrivacy ?? "public";
 
+  const categoryId =
+    connection.metadata?.youtubeCategoryId?.trim() ||
+    (post.contentMode === "creator_brand" ? "22" : "10"); // 22 = People & Blogs, 10 = Music
+
   const metadataBody = {
     snippet: {
       title: titleWithShorts,
       description,
-      categoryId: "10", // Music
+      categoryId,
     },
     status: {
       privacyStatus,
@@ -1049,24 +1680,57 @@ export async function publishSocialPostToPlatforms(
 
   const deliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
 
-  // Publish all target channels in parallel (cuts multi-platform Publish Now latency 2-3x
-  // and prevents slow Instagram container polling from blocking TikTok/YouTube uploads).
-  // Already-delivered channels are safely skipped so retrying a partial publish never double-posts.
-  await Promise.all(
-    platformsToRun.map(async (platform) => {
-      const existingStatus = deliveries[platform]?.status;
-      if (existingStatus === "published" || existingStatus === "inbox_ready") {
-        return;
-      }
+  // Mark pending channels as "publishing" upfront to guard against concurrent double-publish
+  let deliveryPersistChain: Promise<void> = Promise.resolve();
+  const persistDeliveriesSnapshot = () => {
+    const snapshot: PlatformDeliveries = { ...deliveries };
+    deliveryPersistChain = deliveryPersistChain.then(async () => {
+      await db
+        .update(socialPosts)
+        .set({ platformDeliveries: snapshot, updatedAt: new Date() })
+        .where(eq(socialPosts.id, post.id));
+    });
+    return deliveryPersistChain;
+  };
 
+  const platformsToExecute: Array<PublishablePlatform | "instagram_story"> = [];
+  for (const platform of platformsToRun) {
+    const existingStatus = deliveries[platform]?.status;
+    if (
+      existingStatus === "published" ||
+      existingStatus === "inbox_ready" ||
+      existingStatus === "publishing"
+    ) {
+      continue;
+    }
+    deliveries[platform] = {
+      status: "publishing",
+      updatedAt: new Date().toISOString(),
+    };
+    platformsToExecute.push(platform);
+  }
+  if (platformsToExecute.length > 0) {
+    await persistDeliveriesSnapshot();
+  }
+
+  // Publish all target channels in parallel, persisting each platform's receipt immediately
+  // so a partial crash never loses an already-published channel receipt or causes double-posting.
+  await Promise.all(
+    platformsToExecute.map(async (platform) => {
       const connPlatform = platform === "instagram_story" ? "instagram_reels" : platform;
-      const conn = userConnections.find((c) => c.platform === connPlatform);
+      const conn =
+        (post.workspaceId
+          ? userConnections.find(
+              (c) => c.platform === connPlatform && c.workspaceId === post.workspaceId,
+            )
+          : undefined) ?? userConnections.find((c) => c.platform === connPlatform);
       if (!conn) {
         deliveries[platform] = {
           status: "failed",
           error: `No ${connPlatform.replace("_", " ")} account connected in Settings.`,
           updatedAt: new Date().toISOString(),
         };
+        await persistDeliveriesSnapshot();
         return;
       }
 
@@ -1077,7 +1741,7 @@ export async function publishSocialPostToPlatforms(
             const commentRes = await postInstagramFirstComment({
               mediaId: res.externalPostId,
               text: firstCommentMessage,
-              accessToken: conn.accessToken.trim(),
+              accessToken: decryptSecret(conn.accessToken),
             });
             res.firstCommentStatus = commentRes.ok ? "posted" : "failed";
             res.firstCommentId = commentRes.commentId;
@@ -1085,8 +1749,12 @@ export async function publishSocialPostToPlatforms(
           }
           deliveries[platform] = res;
         } else if (platform === "instagram_story") {
-          const storyImage = post.thumbnailUrl || post.videoUrl || "";
-          deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
+          if (post.videoUrl && !post.thumbnailUrl) {
+            deliveries[platform] = await publishVideoToInstagramStory(post.videoUrl, conn);
+          } else {
+            const storyImage = post.thumbnailUrl || post.videoUrl || "";
+            deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
+          }
         } else if (platform === "tiktok") {
           deliveries[platform] = await publishToTikTok(post, conn);
         } else if (platform === "youtube_shorts") {
@@ -1110,6 +1778,8 @@ export async function publishSocialPostToPlatforms(
           error: err instanceof Error ? err.message : "Publishing failed",
           updatedAt: new Date().toISOString(),
         };
+      } finally {
+        await persistDeliveriesSnapshot();
       }
     }),
   );
@@ -1212,8 +1882,12 @@ export async function testSocialConnection(
 ): Promise<{ ok: boolean; accountLabel: string; message: string }> {
   try {
     if (connection.platform === "instagram_reels") {
+      const accessToken = decryptSecret(connection.accessToken);
       const res = await fetch(
-        `https://graph.facebook.com/v21.0/${encodeURIComponent(connection.externalAccountId)}?fields=id,username,name&access_token=${encodeURIComponent(connection.accessToken)}`,
+        `https://graph.facebook.com/v21.0/${encodeURIComponent(connection.externalAccountId)}?fields=id,username,name`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+        },
       );
       const json = (await res.json()) as {
         username?: string;
@@ -1335,75 +2009,16 @@ export async function testSocialConnection(
 }
 
 // ============================================================================
-// 5. In-Process Background Scheduler (60s Tick on VPS/Node)
+// 5. Legacy Scheduler Entrypoint (Deprecated — Unified into jobs.server.ts)
 // ============================================================================
-
-const globalForScheduler = globalThis as unknown as {
-  __lilSbdSocialSchedulerStarted?: boolean;
-  __lilSbdSocialSchedulerBusy?: boolean;
-};
+// Kept only as a safe no-op export for backwards compatibility; all scheduled
+// autopilot publishing flows strictly through `autopilot-scheduler.server.ts`
+// + `jobs.server.ts` (enforcing `reviewStatus === "approved"` and job locking).
 
 export async function runDueScheduledPosts(): Promise<number> {
-  if (globalForScheduler.__lilSbdSocialSchedulerBusy) {
-    return 0;
-  }
-  globalForScheduler.__lilSbdSocialSchedulerBusy = true;
-
-  try {
-    await ensureSchemaInitialized();
-    const now = new Date();
-    const duePosts = await db
-      .select()
-      .from(socialPosts)
-      .where(
-        and(
-          eq(socialPosts.autoPublish, true),
-          ne(socialPosts.status, "posted"),
-          lte(socialPosts.scheduledFor, now),
-        ),
-      );
-
-    let processedCount = 0;
-    for (const post of duePosts) {
-      if (!post.videoUrl) {
-        continue;
-      }
-      const pendingPlatforms = (post.platforms ?? [])
-        .filter(isPublishablePlatform)
-        .filter((p) => {
-          const st = post.platformDeliveries?.[p]?.status;
-          return st !== "published" && st !== "inbox_ready" && st !== "failed";
-        });
-
-      if (pendingPlatforms.length === 0) {
-        continue;
-      }
-
-      await publishSocialPostToPlatforms(post.id, post.userId, pendingPlatforms);
-      processedCount++;
-    }
-
-    return processedCount;
-  } catch (err) {
-    console.error("[SocialScheduler] Error processing due posts:", err);
-    return 0;
-  } finally {
-    globalForScheduler.__lilSbdSocialSchedulerBusy = false;
-  }
+  return 0;
 }
 
 export function ensureSocialSchedulerRunning(): void {
-  if (globalForScheduler.__lilSbdSocialSchedulerStarted) {
-    return;
-  }
-  if (process.env.VITEST) {
-    return;
-  }
-  globalForScheduler.__lilSbdSocialSchedulerStarted = true;
-  const timer = setInterval(() => {
-    void runDueScheduledPosts();
-  }, 60_000);
-  if (typeof timer.unref === "function") {
-    timer.unref();
-  }
+  // Unified into `ensureBackgroundWorkerRunning()` in `jobs.server.ts`
 }

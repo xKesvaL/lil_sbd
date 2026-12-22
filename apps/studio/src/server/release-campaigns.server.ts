@@ -22,6 +22,8 @@ export {
   resolvePrimaryTrackLink,
 };
 
+import { getZonedDateParts, zonedWallClockToUtc } from "./autopilot-scheduler.server";
+
 const DAY_MS = 86_400_000;
 
 export function extractCollaborators(
@@ -191,17 +193,18 @@ export interface ReleaseRolloutPlan {
   steps: PlannedRolloutStep[];
 }
 
-function buildDateAtCadenceTime(
+export function buildDateAtCadenceTime(
   releaseDate: Date,
   dayOffset: number,
   cadenceTime = "18:00",
+  timezone = "UTC",
 ): Date {
   const [hStr, mStr] = cadenceTime.split(":");
-  const hours = Number.isFinite(Number(hStr)) ? Number(hStr) : 18;
-  const mins = Number.isFinite(Number(mStr)) ? Number(mStr) : 0;
-  const d = new Date(releaseDate.getTime() + dayOffset * DAY_MS);
-  d.setUTCHours(hours, mins, 0, 0);
-  return d;
+  const hours = Number.isFinite(Number(hStr)) ? Math.max(0, Math.min(23, Number(hStr))) : 18;
+  const mins = Number.isFinite(Number(mStr)) ? Math.max(0, Math.min(59, Number(mStr))) : 0;
+  const shifted = new Date(releaseDate.getTime() + dayOffset * DAY_MS);
+  const zoned = getZonedDateParts(shifted, timezone || "UTC");
+  return zonedWallClockToUtc(zoned.year, zoned.month, zoned.day, hours, mins, timezone || "UTC");
 }
 
 export function buildReleaseRolloutPlan(params: {
@@ -215,6 +218,7 @@ export function buildReleaseRolloutPlan(params: {
   stageName?: string;
   defaultBioLink?: string;
   cadenceTime?: string;
+  timezone?: string;
 }): ReleaseRolloutPlan {
   const title = params.track?.title || params.title;
   const bpm = params.track?.bpm ?? 200;
@@ -503,9 +507,19 @@ export function buildReleaseRolloutPlan(params: {
   const maxOffset = Math.max(...rawSteps.map((s) => s.dayOffset), 7);
 
   return {
-    startDate: buildDateAtCadenceTime(params.releaseDate, minOffset, params.cadenceTime),
+    startDate: buildDateAtCadenceTime(
+      params.releaseDate,
+      minOffset,
+      params.cadenceTime,
+      params.timezone,
+    ),
     releaseDate: params.releaseDate,
-    endDate: buildDateAtCadenceTime(params.releaseDate, maxOffset, params.cadenceTime),
+    endDate: buildDateAtCadenceTime(
+      params.releaseDate,
+      maxOffset,
+      params.cadenceTime,
+      params.timezone,
+    ),
     checklist,
     steps: rawSteps,
   };

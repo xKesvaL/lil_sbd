@@ -31,7 +31,7 @@ function parseCadenceTime(timeStr?: string | null): { hour: number; minute: numb
   return { hour, minute };
 }
 
-function getZonedDateParts(date: Date, timezone: string): {
+export function getZonedDateParts(date: Date, timezone: string): {
   year: number;
   month: number;
   day: number;

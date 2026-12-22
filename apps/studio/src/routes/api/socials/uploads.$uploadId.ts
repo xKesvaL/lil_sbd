@@ -9,6 +9,7 @@ import {
   getUploadSessionStatus,
   uploadErrorToResponse,
 } from "#/server/media-upload.server";
+import { readStreamWithLimit } from "#/server/security.server";
 
 async function requireUserId(request: Request): Promise<string | null> {
   await ensureSchemaInitialized();
@@ -47,7 +48,12 @@ export const Route = createFileRoute("/api/socials/uploads/$uploadId")({
             return Response.json({ error: "Chunk too large" }, { status: 413 });
           }
           const offset = Number(request.headers.get("x-chunk-offset"));
-          const chunk = new Uint8Array(await request.arrayBuffer());
+          let chunk: Uint8Array;
+          try {
+            chunk = await readStreamWithLimit(request.body, MAX_UPLOAD_CHUNK_BYTES);
+          } catch {
+            return Response.json({ error: "Chunk too large" }, { status: 413 });
+          }
           const res = await appendUploadChunk(userId, params.uploadId, offset, chunk);
           return Response.json(res);
         } catch (err) {

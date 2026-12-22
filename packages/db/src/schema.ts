@@ -1,4 +1,5 @@
 import {
+  bigint,
   boolean,
   doublePrecision,
   integer,
@@ -60,6 +61,108 @@ export const verification = pgTable("verification", {
   expiresAt: timestamp("expires_at").notNull(),
   createdAt: timestamp("created_at").defaultNow(),
   updatedAt: timestamp("updated_at").defaultNow(),
+});
+
+// ============================================================================
+// 1B. Multi-Tenant SaaS: Organizations, Workspaces, Memberships, Usage & Audit
+// ============================================================================
+
+export type OrganizationKind = "solo_artist" | "label" | "agency";
+export type PlanTier = "free" | "creator_pro" | "label_studio" | "enterprise";
+export type SubscriptionStatus = "active" | "trialing" | "past_due" | "canceled";
+export type WorkspaceKind = "artist" | "creator" | "label_roster";
+export type WorkspaceRole = "owner" | "admin" | "editor" | "approver" | "viewer";
+export type ContentMode = "music" | "creator_brand";
+export type UsageEventType =
+  | "render_video"
+  | "ai_direct"
+  | "ai_copy_reroll"
+  | "storage_upload"
+  | "publish_post"
+  | "audio_analyze";
+
+export const organizations = pgTable("organizations", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  slug: text("slug").notNull().unique(),
+  kind: text("kind").$type<OrganizationKind>().notNull().default("solo_artist"),
+  ownerUserId: text("owner_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  planTier: text("plan_tier").$type<PlanTier>().notNull().default("free"),
+  subscriptionStatus: text("subscription_status")
+    .$type<SubscriptionStatus>()
+    .notNull()
+    .default("active"),
+  stripeCustomerId: text("stripe_customer_id"),
+  stripeSubscriptionId: text("stripe_subscription_id"),
+  billingPeriodEnd: timestamp("billing_period_end"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const workspaces = pgTable("workspaces", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id")
+    .notNull()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  ownerUserId: text("owner_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  slug: text("slug").notNull(),
+  kind: text("kind").$type<WorkspaceKind>().notNull().default("artist"),
+  avatarUrl: text("avatar_url"),
+  primaryGenre: text("primary_genre").notNull().default("Electronic / Pop"),
+  brandVoice: text("brand_voice").notNull().default(""),
+  bpmMin: integer("bpm_min").notNull().default(65),
+  bpmMax: integer("bpm_max").notNull().default(240),
+  defaultContentMode: text("default_content_mode").$type<ContentMode>().notNull().default("music"),
+  isPersonalDefault: boolean("is_personal_default").notNull().default(false),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const workspaceMemberships = pgTable("workspace_memberships", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  role: text("role").$type<WorkspaceRole>().notNull().default("owner"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const usageEvents = pgTable("usage_events", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id").references(() => organizations.id, {
+    onDelete: "cascade",
+  }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  eventType: text("event_type").$type<UsageEventType>().notNull(),
+  quantity: doublePrecision("quantity").notNull().default(1),
+  unit: text("unit").notNull().default("count"),
+  metadata: jsonb("metadata").$type<JsonRecord>().notNull().default({}),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const auditLogs = pgTable("audit_logs", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id").references(() => organizations.id, {
+    onDelete: "cascade",
+  }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  actorUserId: text("actor_user_id").references(() => user.id, { onDelete: "set null" }),
+  action: text("action").notNull(),
+  resourceType: text("resource_type").notNull(),
+  resourceId: text("resource_id"),
+  metadata: jsonb("metadata").$type<JsonRecord>().notNull().default({}),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
 // ============================================================================
@@ -203,7 +306,11 @@ export type PlatformDeliveries = Partial<Record<SocialPlatform, PlatformDelivery
 export interface SocialConnectionMetadata {
   tiktokPostMode?: "inbox" | "direct";
   tiktokPrivacyLevel?: "PUBLIC_TO_EVERYONE" | "MUTUAL_FOLLOW_FRIENDS" | "SELF_ONLY";
+  tiktokDisableDuet?: boolean;
+  tiktokDisableStitch?: boolean;
+  tiktokDisableComment?: boolean;
   youtubePrivacy?: "public" | "unlisted" | "private";
+  youtubeCategoryId?: string;
   igPageId?: string;
   /** Set when OAuth refresh or a live API call fails with 401/invalid_grant; cleared on reconnect/refresh */
   lastAuthError?: string | null;
@@ -342,6 +449,7 @@ export const socialConnections = pgTable("social_connections", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   platform: text("platform").$type<PublishablePlatform>().notNull(),
   accountName: text("account_name").notNull(),
   externalAccountId: text("external_account_id").notNull(),
@@ -358,20 +466,23 @@ export const artistProfiles = pgTable("artist_profiles", {
   id: text("id").primaryKey(),
   userId: text("user_id")
     .notNull()
-    .unique()
     .references(() => user.id, { onDelete: "cascade" }),
-  stageName: text("stage_name").notNull().default("LIL SBD"),
-  genre: text("genre").notNull().default("Uptempo Hardcore / Hard Dance"),
-  tagline: text("tagline").notNull().default("Zaag-driven uptempo hardcore that still feels like music."),
-  primaryLanguage: text("primary_language").notNull().default("bilingual"), // "en" | "fr" | "bilingual"
-  defaultBioLink: text("default_bio_link").notNull().default("https://lilsbd.com"),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  stageName: text("stage_name").notNull().default("New Artist"),
+  genre: text("genre").notNull().default("Electronic / Pop"),
+  tagline: text("tagline").notNull().default(""),
+  brandVoice: text("brand_voice").notNull().default(""),
+  defaultContentMode: text("default_content_mode").$type<ContentMode>().notNull().default("music"),
+  onboardingCompletedAt: timestamp("onboarding_completed_at"),
+  primaryLanguage: text("primary_language").notNull().default("en"), // "en" | "fr" | "bilingual"
+  defaultBioLink: text("default_bio_link").notNull().default(""),
   weeklyPostTarget: integer("weekly_post_target").notNull().default(5),
   targetPlatforms: jsonb("target_platforms")
     .$type<SocialPlatform[]>()
     .notNull()
     .default(["instagram_reels", "tiktok", "youtube_shorts"]),
   // Autopilot Cadence, Audio/Edit Defaults & Storage Retention
-  timezone: text("timezone").notNull().default("Europe/Paris"),
+  timezone: text("timezone").notNull().default("UTC"),
   cadenceDays: jsonb("cadence_days").$type<number[]>().notNull().default([1, 3, 5, 0]),
   cadenceTime: text("cadence_time").notNull().default("18:00"),
   avoidConsecutiveTrack: boolean("avoid_consecutive_track").notNull().default(true),
@@ -386,7 +497,7 @@ export const artistProfiles = pgTable("artist_profiles", {
   audioHeadroomDb: doublePrecision("audio_headroom_db").notNull().default(-1.5),
   rawRetentionDays: integer("raw_retention_days").notNull().default(7),
   renderedRetentionDays: integer("rendered_retention_days").notNull().default(90),
-  storageCapGb: integer("storage_cap_gb").notNull().default(8),
+  storageCapGb: integer("storage_cap_gb").notNull().default(2),
   geminiModel: text("gemini_model").notNull().default(""),
   discordWebhookUrl: text("discord_webhook_url").notNull().default(""),
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -398,6 +509,7 @@ export const artistCatalogItems = pgTable("artist_catalog_items", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   type: text("type").$type<CatalogItemType>().notNull().default("track"),
   slug: text("slug").notNull(),
   title: text("title").notNull(),
@@ -407,9 +519,9 @@ export const artistCatalogItems = pgTable("artist_catalog_items", {
   audioPreviewUrl: text("audio_preview_url"),
   masterAudioPath: text("master_audio_path"),
   audioAnalysis: jsonb("audio_analysis").$type<TrackAudioAnalysis | null>(),
-  bpm: integer("bpm").default(200),
-  keySignature: text("key_signature").default("F Minor"),
-  genreTag: text("genre_tag").default("Uptempo Hardcore"),
+  bpm: integer("bpm").default(128),
+  keySignature: text("key_signature").default("A Minor"),
+  genreTag: text("genre_tag").default("Electronic"),
   description: text("description"),
   artists: jsonb("artists").$type<string[]>().notNull().default([]),
   collaboratorHandles: jsonb("collaborator_handles").$type<string[]>().notNull().default([]),
@@ -429,6 +541,7 @@ export const releaseCampaigns = pgTable("release_campaigns", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   catalogItemId: text("catalog_item_id").references(() => artistCatalogItems.id, {
     onDelete: "set null",
   }),
@@ -485,6 +598,8 @@ export const socialPosts = pgTable("social_posts", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  contentMode: text("content_mode").$type<ContentMode>().notNull().default("music"),
   campaignId: text("campaign_id").references(() => releaseCampaigns.id, {
     onDelete: "set null",
   }),
@@ -587,6 +702,7 @@ export const socialRawClips = pgTable("social_raw_clips", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   postId: text("post_id")
     .notNull()
     .references(() => socialPosts.id, { onDelete: "cascade" }),
@@ -608,6 +724,7 @@ export const backgroundJobs = pgTable("background_jobs", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   postId: text("post_id").references(() => socialPosts.id, { onDelete: "cascade" }),
   catalogItemId: text("catalog_item_id").references(() => artistCatalogItems.id, {
     onDelete: "cascade",
@@ -634,6 +751,7 @@ export const socialBrollClips = pgTable("social_broll_clips", {
   userId: text("user_id")
     .notNull()
     .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
   storageKey: text("storage_key").notNull(),
   thumbnailUrl: text("thumbnail_url"),
   label: text("label").notNull().default(""),
@@ -652,6 +770,205 @@ export const socialBrollClips = pgTable("social_broll_clips", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+export type MediaLifecycleTier = "hot" | "infrequent" | "archive";
+export type MediaObjectStatus = "pending" | "ready" | "deleted";
+
+export const mediaObjects = pgTable("media_objects", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  storageKey: text("storage_key").notNull().unique(),
+  namespace: text("namespace").notNull(),
+  fileName: text("file_name").notNull(),
+  mimeType: text("mime_type").notNull().default("application/octet-stream"),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull().default(0),
+  sha256: text("sha256"),
+  s3UploadId: text("s3_upload_id"),
+  lifecycleTier: text("lifecycle_tier").$type<MediaLifecycleTier>().notNull().default("hot"),
+  status: text("status").$type<MediaObjectStatus>().notNull().default("ready"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export type NotificationCategory =
+  | "job_done"
+  | "job_failed"
+  | "published"
+  | "publish_failed"
+  | "review_comment"
+  | "approval"
+  | "token_expiring"
+  | "referral";
+
+export const notifications = pgTable("notifications", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  category: text("category").$type<NotificationCategory>().notNull().default("job_done"),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  href: text("href"),
+  readAt: timestamp("read_at"),
+  metadata: jsonb("metadata").$type<JsonRecord>(),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const reviewLinks = pgTable("review_links", {
+  id: text("id").primaryKey(),
+  token: text("token").notNull().unique(),
+  postId: text("post_id")
+    .notNull()
+    .references(() => socialPosts.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  label: text("label").notNull().default("Client / Label Review"),
+  allowApproval: boolean("allow_approval").notNull().default(true),
+  expiresAt: timestamp("expires_at"),
+  revokedAt: timestamp("revoked_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type ReviewCommentDecision = "comment" | "approved" | "changes_requested";
+
+export const reviewComments = pgTable("review_comments", {
+  id: text("id").primaryKey(),
+  postId: text("post_id")
+    .notNull()
+    .references(() => socialPosts.id, { onDelete: "cascade" }),
+  reviewLinkId: text("review_link_id").references(() => reviewLinks.id, { onDelete: "set null" }),
+  authorName: text("author_name").notNull(),
+  authorRole: text("author_role").notNull().default("reviewer"),
+  timestampSec: doublePrecision("timestamp_sec"),
+  body: text("body").notNull(),
+  decision: text("decision").$type<ReviewCommentDecision>().notNull().default("comment"),
+  resolvedAt: timestamp("resolved_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const postMetricsSnapshots = pgTable("post_metrics_snapshots", {
+  id: text("id").primaryKey(),
+  postId: text("post_id")
+    .notNull()
+    .references(() => socialPosts.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  platform: text("platform").$type<SocialPlatform>().notNull(),
+  views: integer("views").notNull().default(0),
+  likes: integer("likes").notNull().default(0),
+  comments: integer("comments").notNull().default(0),
+  shares: integer("shares").notNull().default(0),
+  saves: integer("saves").notNull().default(0),
+  watchTimeSec: doublePrecision("watch_time_sec"),
+  completionRatePct: doublePrecision("completion_rate_pct"),
+  capturedAt: timestamp("captured_at").notNull().defaultNow(),
+});
+
+export const referralCodes = pgTable("referral_codes", {
+  id: text("id").primaryKey(),
+  code: text("code").notNull().unique(),
+  organizationId: text("organization_id")
+    .notNull()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  ownerUserId: text("owner_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  signupsCount: integer("signups_count").notNull().default(0),
+  creditsAwarded: integer("credits_awarded").notNull().default(0),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type ApiKeyScope =
+  | "posts:read"
+  | "posts:write"
+  | "analytics:read"
+  | "vault:read"
+  | "webhooks:manage";
+
+export const apiKeys = pgTable("api_keys", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id")
+    .notNull()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  keyPrefix: text("key_prefix").notNull(),
+  keyHash: text("key_hash").notNull().unique(),
+  scopes: jsonb("scopes").$type<ApiKeyScope[]>().notNull().default(["posts:read", "analytics:read"]),
+  lastUsedAt: timestamp("last_used_at"),
+  expiresAt: timestamp("expires_at"),
+  revokedAt: timestamp("revoked_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type OutboundWebhookEvent =
+  | "render.completed"
+  | "render.failed"
+  | "post.published"
+  | "post.approved"
+  | "review.commented";
+
+export const outboundWebhooks = pgTable("outbound_webhooks", {
+  id: text("id").primaryKey(),
+  organizationId: text("organization_id")
+    .notNull()
+    .references(() => organizations.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  label: text("label").notNull().default("Webhook"),
+  url: text("url").notNull(),
+  secret: text("secret").notNull(),
+  events: jsonb("events").$type<OutboundWebhookEvent[]>().notNull().default(["post.published", "render.completed"]),
+  active: boolean("active").notNull().default(true),
+  consecutiveFailures: integer("consecutive_failures").notNull().default(0),
+  lastDeliveredAt: timestamp("last_delivered_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const webhookDeliveries = pgTable("webhook_deliveries", {
+  id: text("id").primaryKey(),
+  webhookId: text("webhook_id")
+    .notNull()
+    .references(() => outboundWebhooks.id, { onDelete: "cascade" }),
+  workspaceId: text("workspace_id").references(() => workspaces.id, { onDelete: "cascade" }),
+  eventType: text("event_type").$type<OutboundWebhookEvent>().notNull(),
+  statusCode: integer("status_code"),
+  success: boolean("success").notNull().default(false),
+  durationMs: integer("duration_ms").notNull().default(0),
+  error: text("error"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export type OrganizationRecord = typeof organizations.$inferSelect;
+export type WorkspaceRecord = typeof workspaces.$inferSelect;
+export type WorkspaceMembershipRecord = typeof workspaceMemberships.$inferSelect;
+export type UsageEventRecord = typeof usageEvents.$inferSelect;
+export type AuditLogRecord = typeof auditLogs.$inferSelect;
+export type MediaObjectRecord = typeof mediaObjects.$inferSelect;
+export type NotificationRecord = typeof notifications.$inferSelect;
+export type ReviewLinkRecord = typeof reviewLinks.$inferSelect;
+export type ReviewCommentRecord = typeof reviewComments.$inferSelect;
+export type PostMetricsSnapshotRecord = typeof postMetricsSnapshots.$inferSelect;
+export type ReferralCodeRecord = typeof referralCodes.$inferSelect;
+export type ApiKeyRecord = typeof apiKeys.$inferSelect;
+export type OutboundWebhookRecord = typeof outboundWebhooks.$inferSelect;
+export type WebhookDeliveryRecord = typeof webhookDeliveries.$inferSelect;
 export type ArtistProfileRecord = typeof artistProfiles.$inferSelect;
 export type SocialConnectionRecord = typeof socialConnections.$inferSelect;
 export type ArtistCatalogItemRecord = typeof artistCatalogItems.$inferSelect;

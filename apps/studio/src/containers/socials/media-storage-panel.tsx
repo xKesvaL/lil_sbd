@@ -25,6 +25,7 @@ import {
   CardTitle,
 } from "@lilsbd/ui/components/card";
 import { Checkbox } from "@lilsbd/ui/components/checkbox";
+import { Input } from "@lilsbd/ui/components/input";
 import {
   Dialog,
   DialogContent,
@@ -61,15 +62,16 @@ const NAMESPACE_CARDS: ReadonlyArray<{
   ns: StorageNamespace;
   label: string;
   shortLabel: string;
+  barClass: string;
   alwaysVisible?: boolean;
 }> = [
-  { ns: "raw", label: "Raw Takes", shortLabel: "Raw Take", alwaysVisible: true },
-  { ns: "vault", label: "B-Roll Vault", shortLabel: "B-Roll Vault", alwaysVisible: true },
-  { ns: "rendered", label: "Final Renders", shortLabel: "Final Render", alwaysVisible: true },
-  { ns: "masters", label: "Demo Masters", shortLabel: "Demo Master", alwaysVisible: true },
-  { ns: "thumbs", label: "Thumbnails", shortLabel: "Thumbnail", alwaysVisible: true },
-  { ns: "stories", label: "Promo Stories", shortLabel: "Promo Story", alwaysVisible: true },
-  { ns: "socials", label: "Legacy Media", shortLabel: "Legacy", alwaysVisible: false },
+  { ns: "raw", label: "Raw Takes", shortLabel: "Raw Take", barClass: "bg-violet-400", alwaysVisible: true },
+  { ns: "vault", label: "B-Roll Vault", shortLabel: "B-Roll Vault", barClass: "bg-sky-400", alwaysVisible: true },
+  { ns: "rendered", label: "Final Renders", shortLabel: "Final Render", barClass: "bg-primary", alwaysVisible: true },
+  { ns: "masters", label: "Demo Masters", shortLabel: "Demo Master", barClass: "bg-emerald-400", alwaysVisible: true },
+  { ns: "thumbs", label: "Thumbnails", shortLabel: "Thumbnail", barClass: "bg-amber-400", alwaysVisible: true },
+  { ns: "stories", label: "Promo Stories", shortLabel: "Promo Story", barClass: "bg-pink-400", alwaysVisible: true },
+  { ns: "socials", label: "Legacy Media", shortLabel: "Legacy", barClass: "bg-muted-foreground", alwaysVisible: false },
 ];
 
 const NAMESPACE_SHORT_LABELS: Record<StorageNamespace, string> = {
@@ -352,7 +354,7 @@ export function MediaStoragePanel({
 
   return (
     <>
-      <Card className="border border-border/75 bg-card/50 lg:col-span-2">
+      <Card className="rounded-xl border border-border/80 bg-card/75 lg:col-span-2">
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -398,11 +400,11 @@ export function MediaStoragePanel({
         </CardHeader>
 
         <CardContent className="space-y-4">
-          {/* Usage Meter */}
-          <div className="space-y-1.5">
+          {/* Stacked Multi-Category Usage Meter */}
+          <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
-                <span className="font-semibold text-foreground">
+                <span className="font-mono font-semibold text-foreground">
                   {formatBytes(effectiveStats.totalBytes)} used
                 </span>
                 {!isLoadingFiles && orphanedCount > 0 ? (
@@ -411,34 +413,42 @@ export function MediaStoragePanel({
                     onClick={() =>
                       setUsageFilter((prev) => (prev === "unused" ? "all" : "unused"))
                     }
-                    className="cursor-pointer border border-amber-500/45 bg-amber-500/12 px-1.5 py-0.5 text-[0.7rem] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
+                    className="cursor-pointer rounded-md border border-amber-500/40 bg-amber-500/12 px-2 py-0.5 text-[0.7rem] font-medium text-amber-200 transition-colors hover:bg-amber-500/20"
                   >
                     {orphanedCount} unused ({formatBytes(orphanedBytes)})
                   </button>
                 ) : null}
               </div>
-              <span className="text-muted-foreground">
+              <span className="font-mono text-muted-foreground">
                 Cap: {savedCapGb} GB ({storagePct}%)
               </span>
             </div>
-            <div className="h-2 w-full overflow-hidden bg-muted">
-              <div
-                className={cn(
-                  "h-full transition-all",
-                  storagePct >= 85
-                    ? "bg-rose-400"
-                    : storagePct >= 60
-                      ? "bg-amber-400"
-                      : "bg-primary",
-                )}
-                style={{ width: `${Math.max(2, storagePct)}%` }}
-              />
+            <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
+              {effectiveStats.totalBytes > 0 ? (
+                visibleNamespaceCards.map(({ ns, label, barClass }) => {
+                  const bytes = effectiveStats.byNamespace[ns]?.bytes ?? 0;
+                  if (bytes <= 0) return null;
+                  const capBytes = Math.max(1, savedCapGb * 1024 * 1024 * 1024);
+                  const pctOfCap = Math.min(100, (bytes / capBytes) * 100);
+                  const widthPct = Math.max(1.5, pctOfCap);
+                  return (
+                    <div
+                      key={ns}
+                      title={`${label}: ${formatBytes(bytes)}`}
+                      className={cn("h-full transition-all", barClass)}
+                      style={{ width: `${widthPct}%` }}
+                    />
+                  );
+                })
+              ) : (
+                <div className="h-full w-0 bg-primary" />
+              )}
             </div>
           </div>
 
           {/* Interactive Namespace Breakdown Tiles */}
           <div className="grid grid-cols-2 gap-2 text-xs sm:grid-cols-3 lg:grid-cols-6">
-            {visibleNamespaceCards.map(({ ns, label }) => {
+            {visibleNamespaceCards.map(({ ns, label, barClass }) => {
               const info = effectiveStats.byNamespace[ns] ?? { files: 0, bytes: 0 };
               const isSelected = namespaceFilter === ns;
               return (
@@ -448,15 +458,20 @@ export function MediaStoragePanel({
                   aria-pressed={isSelected}
                   onClick={() => setNamespaceFilter((prev) => (prev === ns ? "all" : ns))}
                   className={cn(
-                    "cursor-pointer border p-2.5 text-center transition-colors",
+                    "cursor-pointer rounded-lg border p-2.5 text-left transition-colors",
                     isSelected
-                      ? "border-violet-400/75 bg-violet-500/15"
-                      : "border-border/65 bg-background/65 hover:border-violet-400/40 hover:bg-background/90",
+                      ? "border-primary/65 bg-primary/14"
+                      : "border-border/70 bg-background/55 hover:border-border hover:bg-background/85",
                   )}
                 >
-                  <p className="text-xs text-muted-foreground">{label}</p>
-                  <p className="mt-0.5 font-bold text-foreground">{formatBytes(info.bytes)}</p>
-                  <p className="text-xs text-muted-foreground">
+                  <div className="flex items-center gap-1.5">
+                    <span className={cn("size-2 shrink-0 rounded-full", barClass)} />
+                    <p className="truncate text-[0.7rem] text-muted-foreground">{label}</p>
+                  </div>
+                  <p className="mt-1 font-mono text-sm font-semibold text-foreground">
+                    {formatBytes(info.bytes)}
+                  </p>
+                  <p className="text-[0.6875rem] text-muted-foreground">
                     {info.files} file{info.files === 1 ? "" : "s"}
                   </p>
                 </button>
@@ -506,13 +521,13 @@ export function MediaStoragePanel({
               <div className="flex flex-wrap items-center gap-2">
                 <div className="relative">
                   <IconSearch className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                  <input
+                  <Input
                     type="search"
                     aria-label="Search stored media files"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search file, post, track..."
-                    className="h-8 w-52 border border-border/75 bg-background/80 pr-2.5 pl-8 text-xs text-foreground placeholder:text-muted-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    className="h-8 w-52 pl-8 text-xs"
                   />
                 </div>
                 <StudioSelect

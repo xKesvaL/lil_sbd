@@ -2,6 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { ensureSchemaInitialized } from "@lilsbd/db";
 import { auth } from "@lilsbd/auth";
 import { initUploadSession, uploadErrorToResponse } from "#/server/media-upload.server";
+import { ensureWorkspaceContext, readActiveWorkspaceCookie } from "#/server/workspaces.server";
 
 export const Route = createFileRoute("/api/socials/uploads/init")({
   server: {
@@ -22,7 +23,13 @@ export const Route = createFileRoute("/api/socials/uploads/init")({
             body.vault && typeof body.vault === "object"
               ? (body.vault as Record<string, unknown>)
               : null;
+          const wsCtx = await ensureWorkspaceContext(
+            session.user.id,
+            session.user,
+            readActiveWorkspaceCookie(request.headers),
+          );
           const created = initUploadSession(session.user.id, {
+            workspaceId: wsCtx.workspace.id,
             purpose: body.purpose,
             fileName: body.fileName,
             totalSize: body.totalSize,

@@ -4,11 +4,13 @@ import type {
   ReleasesSection,
   SettingsSection,
 } from "#/containers/socials/social-constants";
+import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 const VALID_RELEASE_SECTIONS: ReleasesSection[] = ["tracks", "rollouts", "stories", "links"];
 
 export const Route = createFileRoute("/socials/releases")({
+  pendingComponent: StudioPageSkeleton,
   validateSearch: (search: Record<string, unknown>): { section?: ReleasesSection } => {
     const raw = typeof search.section === "string" ? search.section : undefined;
     if (raw === "catalog") return { section: "tracks" };
@@ -19,7 +21,7 @@ export const Route = createFileRoute("/socials/releases")({
   },
   head: () => ({
     meta: [
-      { title: "Music & Releases · LIL SBD Studio" },
+      { title: "Music & Releases · Social Autopilot Studio" },
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),

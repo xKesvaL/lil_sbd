@@ -10,13 +10,19 @@ import {
   IconPin,
   IconPlayerPause,
   IconPlayerPlay,
+  IconPlayerSkipBack,
+  IconPlayerSkipForward,
   IconPlayerStop,
   IconPlus,
   IconRefresh,
+  IconRewindBackward5,
+  IconRewindForward5,
   IconRocket,
   IconSearch,
   IconTrash,
   IconUpload,
+  IconVolume,
+  IconVolumeOff,
   IconWaveSine,
   IconX,
 } from "@tabler/icons-react";
@@ -205,18 +211,24 @@ function TrackWaveformScrubber({
 }: TrackWaveformScrubberProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef(false);
-  const bars = useMemo(() => downsampleEnvelope(analysis.energyEnvelope, WAVEFORM_BARS), [
-    analysis.energyEnvelope,
-  ]);
+  const [hoverPos, setHoverPos] = useState<{ pct: number; sec: number } | null>(null);
+  const bars = useMemo(
+    () => downsampleEnvelope(analysis.energyEnvelope, WAVEFORM_BARS),
+    [analysis.energyEnvelope],
+  );
   const duration = Math.max(1, analysis.durationSec);
   const currentSec = isAuditioningThis ? Math.min(duration, Math.max(0, playheadSec)) : 0;
+  const playheadPct = Math.max(0, Math.min(100, (currentSec / duration) * 100));
 
-  const clientXToSec = (clientX: number) => {
+  const clientXToPos = (clientX: number) => {
     const el = trackRef.current;
-    if (!el) return 0;
+    if (!el) return { pct: 0, sec: 0 };
     const rect = el.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-    return Number((ratio * duration).toFixed(2));
+    return {
+      pct: ratio * 100,
+      sec: Number((ratio * duration).toFixed(2)),
+    };
   };
 
   return (
@@ -232,17 +244,25 @@ function TrackWaveformScrubber({
       onPointerDown={(e) => {
         draggingRef.current = true;
         e.currentTarget.setPointerCapture?.(e.pointerId);
-        onSeek(clientXToSec(e.clientX));
+        const pos = clientXToPos(e.clientX);
+        setHoverPos(pos);
+        onSeek(pos.sec);
       }}
       onPointerMove={(e) => {
+        const pos = clientXToPos(e.clientX);
+        setHoverPos(pos);
         if (!draggingRef.current) return;
-        onSeek(clientXToSec(e.clientX));
+        onSeek(pos.sec);
+      }}
+      onPointerLeave={() => {
+        if (!draggingRef.current) setHoverPos(null);
       }}
       onPointerUp={() => {
         draggingRef.current = false;
       }}
       onPointerCancel={() => {
         draggingRef.current = false;
+        setHoverPos(null);
       }}
       onKeyDown={(e) => {
         const step = e.shiftKey ? 5 : 1;
@@ -260,11 +280,20 @@ function TrackWaveformScrubber({
           onSeek(Math.max(0, duration - 1));
         }
       }}
-      className="relative flex h-10 w-full cursor-pointer touch-none items-end gap-[1px] overflow-hidden border border-border/55 bg-card/55 px-1.5 py-1 select-none focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/40 focus-visible:outline-none"
+      className="group relative flex h-16 w-full cursor-pointer touch-none items-center gap-[1.5px] overflow-hidden rounded-lg border border-border/70 bg-background/75 px-2 py-2 select-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:outline-none"
     >
+      {/* Subtle DAW center axis */}
+      <span
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-1/2 h-px -translate-y-1/2 bg-white/8"
+      />
+
+      {/* Mirrored DAW waveform bars with played/unplayed purple split */}
       {bars.map((amp, idx) => {
+        const barPct = ((idx + 0.5) / Math.max(1, bars.length)) * 100;
         const barTime = (idx / Math.max(1, bars.length)) * duration;
         const stepSec = duration / Math.max(1, bars.length);
+        const isPlayed = isAuditioningThis && barPct <= playheadPct;
         const matchedMarker = analysis.drops.find(
           (d) => Math.abs(barTime - d.dropImpactSec) <= Math.max(1.0, stepSec),
         );
@@ -277,19 +306,22 @@ function TrackWaveformScrubber({
         const inPreDrop = (analysis.preDrops ?? []).some(
           (p) => barTime >= p.dropImpactSec && barTime <= p.endSec,
         );
-        const barColor = matchedMarker
-          ? MARKER_KIND_META[matchedMarker.kind ?? "drop"].dotClass
-          : inDrop
-            ? "bg-violet-400/75"
-            : inPreDrop
-              ? "bg-slate-400/45"
-              : "bg-muted-foreground/35";
+        const barColor = isPlayed
+          ? "bg-primary shadow-[0_0_6px_rgba(167,139,250,0.45)]"
+          : matchedMarker
+            ? MARKER_KIND_META[matchedMarker.kind ?? "drop"].dotClass
+            : inDrop
+              ? "bg-violet-400/70"
+              : inPreDrop
+                ? "bg-slate-400/40"
+                : "bg-muted-foreground/30";
+        const heightPct = Math.max(14, Math.min(96, Math.round(amp * 94)));
         return (
           <span
             key={idx}
             aria-hidden="true"
-            style={{ height: `${Math.max(14, Math.round(amp * 100))}%` }}
-            className={cn("pointer-events-none flex-1 rounded-[1px]", barColor)}
+            style={{ height: `${heightPct}%` }}
+            className={cn("pointer-events-none flex-1 rounded-full transition-colors", barColor)}
           />
         );
       })}
@@ -302,34 +334,59 @@ function TrackWaveformScrubber({
             key={p.id || `pre-${i}`}
             aria-hidden="true"
             style={{ left: `${pct}%` }}
-            className="pointer-events-none absolute top-0 h-1.5 w-1 -translate-x-1/2 bg-slate-400/60"
+            className="pointer-events-none absolute top-0 h-2 w-0.5 -translate-x-1/2 bg-slate-400/60"
           />
         );
       })}
 
-      {/* Marker impact pins */}
+      {/* Labeled Drop & Section Flag Pins */}
       {analysis.drops.map((d, i) => {
-        const pct = Math.max(0, Math.min(100, (d.dropImpactSec / duration) * 100));
+        const pct = Math.max(2, Math.min(98, (d.dropImpactSec / duration) * 100));
         const kind = d.kind ?? "drop";
         return (
           <span
             key={d.id || `${kind}-${i}`}
             aria-hidden="true"
             style={{ left: `${pct}%` }}
-            className={cn(
-              "pointer-events-none absolute top-0 h-2 w-1 -translate-x-1/2",
-              MARKER_KIND_META[kind].dotClass,
-            )}
-          />
+            className="pointer-events-none absolute inset-y-0 flex -translate-x-1/2 flex-col items-center"
+          >
+            <span
+              className={cn(
+                "h-2 w-2 rounded-b-xs shadow-sm",
+                MARKER_KIND_META[kind].dotClass,
+              )}
+            />
+            <span className="w-px flex-1 bg-white/12" />
+          </span>
         );
       })}
+
+      {/* Hover cursor + floating timestamp tooltip */}
+      {hoverPos ? (
+        <>
+          <span
+            aria-hidden="true"
+            style={{ left: `${hoverPos.pct}%` }}
+            className="pointer-events-none absolute inset-y-0 w-px bg-violet-300/60"
+          />
+          <span
+            aria-hidden="true"
+            style={{
+              left: `${Math.max(8, Math.min(92, hoverPos.pct))}%`,
+            }}
+            className="pointer-events-none absolute top-1 -translate-x-1/2 rounded bg-popover/95 px-1.5 py-0.5 font-mono text-[0.65rem] font-medium text-foreground shadow-md ring-1 ring-border/80"
+          >
+            {formatSec(hoverPos.sec)}
+          </span>
+        </>
+      ) : null}
 
       {/* Live playhead indicator */}
       {isAuditioningThis ? (
         <span
           aria-hidden="true"
-          style={{ left: `${Math.max(0, Math.min(100, (currentSec / duration) * 100))}%` }}
-          className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.85)]"
+          style={{ left: `${playheadPct}%` }}
+          className="pointer-events-none absolute inset-y-0 w-0.5 bg-white shadow-[0_0_10px_rgba(255,255,255,0.9)]"
         />
       ) : null}
     </div>
@@ -682,12 +739,12 @@ export function UnifiedTrackEditorModal({
               <div className="flex items-center gap-2.5">
                 {itemArtwork.trim() ? (
                   <img
-                    src={itemArtwork.trim()}
+                    src={resolvePublicAssetUrl(itemArtwork.trim())}
                     alt="Track artwork preview"
-                    className="size-11 shrink-0 border border-border/80 object-cover"
+                    className="size-11 shrink-0 rounded-md border border-border/80 object-cover"
                   />
                 ) : (
-                  <div className="flex size-11 shrink-0 items-center justify-center border border-border/75 bg-card/70 text-muted-foreground">
+                  <div className="flex size-11 shrink-0 items-center justify-center rounded-md border border-border/75 bg-card/70 text-muted-foreground">
                     <IconDisc className="size-5" />
                   </div>
                 )}
@@ -784,7 +841,7 @@ export function UnifiedTrackEditorModal({
                   </>
                 ) : (
                   <span className="text-xs text-muted-foreground">
-                    Drop a WAV/MP3 here or click upload (auto-triggers Audio Brain v2 analysis)
+                    Drop a WAV/MP3 here or click upload (auto-triggers Audio Brain analysis)
                   </span>
                 )}
               </div>
@@ -1036,6 +1093,7 @@ export function TrackCatalogSection({
     isPaused: boolean;
   } | null>(null);
   const [auditionCurrentSec, setAuditionCurrentSec] = useState(0);
+  const [auditionMuted, setAuditionMuted] = useState(false);
 
   const [addingMarkerTrackId, setAddingMarkerTrackId] = useState<string | null>(null);
   const [newMarkerKind, setNewMarkerKind] = useState<ManualMarkerKind>("highlight");
@@ -1077,6 +1135,42 @@ export function TrackCatalogSection({
     }
     setAuditioning(null);
     setAuditionCurrentSec(0);
+  };
+
+  const seekAuditionRelative = (deltaSec: number) => {
+    const audio = audioRef.current;
+    if (!audio || !auditioning) return;
+    const maxSec = auditioning.durationSec > 0 ? auditioning.durationSec : audio.duration || 300;
+    const next = Math.max(0, Math.min(maxSec, audio.currentTime + deltaSec));
+    audio.currentTime = next;
+    setAuditionCurrentSec(next);
+  };
+
+  const toggleAuditionMute = () => {
+    const nextMuted = !auditionMuted;
+    setAuditionMuted(nextMuted);
+    if (audioRef.current) {
+      audioRef.current.muted = nextMuted;
+    }
+  };
+
+  const jumpAuditionDrop = (dir: -1 | 1) => {
+    if (!auditioning) return;
+    const track = catalog.find((t) => t.id === auditioning.trackId);
+    const drops = track?.audioAnalysis?.drops ?? [];
+    if (drops.length === 0) return;
+    const sorted = [...drops].sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+    let target: TrackDropSection | undefined;
+    if (dir === 1) {
+      target = sorted.find((d) => d.dropImpactSec > auditionCurrentSec + 2.5) ?? sorted[0];
+    } else {
+      target =
+        [...sorted].reverse().find((d) => d.dropImpactSec < auditionCurrentSec - 2.5) ??
+        sorted[sorted.length - 1];
+    }
+    if (target && track) {
+      handleAuditionTimestamp(track, target.dropImpactSec, "waveform", target.label, 2);
+    }
   };
 
   const toggleAuditionPlayPause = () => {
@@ -1566,50 +1660,133 @@ export function TrackCatalogSection({
           </div>
         ) : null}
 
-        {/* Sticky Audition Bar with Play/Pause + Live Time + Mark Here (REC-50) */}
+        {/* Sticky Audition Bar with Full DAW Transport Controls */}
         {auditioning ? (
-          <div className="sticky top-16 z-20 flex flex-wrap items-center justify-between gap-2 border border-violet-400/60 bg-background/95 px-3.5 py-2.5 text-xs shadow-lg backdrop-blur-md">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <Button
-                type="button"
-                size="icon-sm"
-                variant="outline"
-                aria-label={auditioning.isPaused ? "Resume preview" : "Pause preview"}
-                onClick={toggleAuditionPlayPause}
-              >
-                {auditioning.isPaused ? (
-                  <IconPlayerPlay className="size-3.5 text-violet-300" />
-                ) : (
-                  <IconPlayerPause className="size-3.5 text-violet-300" />
-                )}
-              </Button>
-              <div className="min-w-0">
-                <p className="truncate font-bold text-foreground">{auditioning.trackTitle}</p>
-                <p className="truncate font-mono text-xs text-muted-foreground">
-                  {formatSec(auditionCurrentSec)}
-                  {auditioning.durationSec > 0 ? ` / ${formatSec(auditioning.durationSec)}` : ""}{" "}
-                  • {auditioning.label}
-                </p>
+          <div className="sticky top-16 z-20 space-y-2 rounded-xl border border-primary/45 bg-popover/95 px-4 py-3 text-xs shadow-xl backdrop-blur-xl">
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Rewind 5 seconds"
+                  title="Rewind 5s"
+                  onClick={() => seekAuditionRelative(-5)}
+                >
+                  <IconRewindBackward5 className="size-4" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="default"
+                  aria-label={auditioning.isPaused ? "Resume preview" : "Pause preview"}
+                  onClick={toggleAuditionPlayPause}
+                >
+                  {auditioning.isPaused ? (
+                    <IconPlayerPlay className="size-3.5" />
+                  ) : (
+                    <IconPlayerPause className="size-3.5" />
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Forward 5 seconds"
+                  title="Forward 5s"
+                  onClick={() => seekAuditionRelative(5)}
+                >
+                  <IconRewindForward5 className="size-4" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Previous drop"
+                  title="Previous drop marker"
+                  onClick={() => jumpAuditionDrop(-1)}
+                >
+                  <IconPlayerSkipBack className="size-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Next drop"
+                  title="Next drop marker"
+                  onClick={() => jumpAuditionDrop(1)}
+                >
+                  <IconPlayerSkipForward className="size-3.5" />
+                </Button>
+                <div className="min-w-0 pl-1">
+                  <p className="truncate font-semibold text-foreground">{auditioning.trackTitle}</p>
+                  <p className="truncate font-mono text-[0.7rem] text-muted-foreground">
+                    {formatSec(auditionCurrentSec)}
+                    {auditioning.durationSec > 0 ? ` / ${formatSec(auditioning.durationSec)}` : ""}{" "}
+                    · {auditioning.label}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label={auditionMuted ? "Unmute preview" : "Mute preview"}
+                  onClick={toggleAuditionMute}
+                >
+                  {auditionMuted ? (
+                    <IconVolumeOff className="size-3.5 text-muted-foreground" />
+                  ) : (
+                    <IconVolume className="size-3.5" />
+                  )}
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => {
+                    setAddingMarkerTrackId(auditioning.trackId);
+                    setNewMarkerTimeInput(formatSec(auditionCurrentSec));
+                  }}
+                >
+                  <IconPin className="size-3.5 text-violet-300" />
+                  <span>Mark Here ({formatSec(auditionCurrentSec)})</span>
+                </Button>
+                <Button type="button" size="xs" variant="ghost" onClick={stopAudition}>
+                  <IconPlayerStop className="size-3.5" />
+                  <span>Stop</span>
+                </Button>
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                onClick={() => {
-                  setAddingMarkerTrackId(auditioning.trackId);
-                  setNewMarkerTimeInput(formatSec(auditionCurrentSec));
+            {auditioning.durationSec > 0 ? (
+              <div
+                role="slider"
+                tabIndex={0}
+                aria-label="Audition progress scrubber"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(auditioning.durationSec)}
+                aria-valuenow={Math.round(auditionCurrentSec)}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(
+                    0,
+                    Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+                  );
+                  const next = Number((ratio * auditioning.durationSec).toFixed(2));
+                  if (audioRef.current) audioRef.current.currentTime = next;
+                  setAuditionCurrentSec(next);
                 }}
+                className="relative h-1.5 w-full cursor-pointer overflow-hidden rounded-full bg-muted"
               >
-                <IconPin className="size-3.5 text-violet-300" />
-                <span>Mark Here ({formatSec(auditionCurrentSec)})</span>
-              </Button>
-              <Button type="button" size="xs" variant="outline" onClick={stopAudition}>
-                <IconPlayerStop className="size-3.5" />
-                <span>Stop</span>
-              </Button>
-            </div>
+                <div
+                  className="h-full rounded-full bg-primary transition-[width]"
+                  style={{
+                    width: `${Math.min(100, (auditionCurrentSec / Math.max(1, auditioning.durationSec)) * 100)}%`,
+                  }}
+                />
+              </div>
+            ) : null}
           </div>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
@@ -1682,25 +1859,70 @@ export function TrackCatalogSection({
                 <div
                   key={item.id}
                   className={cn(
-                    "flex flex-col justify-between gap-3 border bg-background/65 p-3.5 transition-colors",
+                    "flex flex-col justify-between gap-3 rounded-xl border bg-background/65 p-4 transition-colors",
                     auditioning?.trackId === item.id
-                      ? "border-violet-400/75 bg-primary/10"
-                      : "border-border/65",
+                      ? "border-primary/65 bg-primary/8"
+                      : "border-border/70",
                   )}
                 >
                   <div className="flex items-start justify-between gap-2.5">
                     <div className="flex min-w-0 items-center gap-3">
-                      {item.artworkUrl ? (
-                        <img
-                          src={resolvePublicAssetUrl(item.artworkUrl)}
-                          alt={item.title}
-                          className="size-11 shrink-0 border border-white/10 object-cover"
-                        />
-                      ) : (
-                        <div className="flex size-11 shrink-0 items-center justify-center border border-border/70 bg-card/80 text-muted-foreground">
-                          <IconDisc className="size-5" />
-                        </div>
-                      )}
+                      <button
+                        type="button"
+                        disabled={!hasAudio}
+                        aria-label={
+                          auditioning?.trackId === item.id && !auditioning.isPaused
+                            ? `Pause ${item.title}`
+                            : `Play ${item.title}`
+                        }
+                        onClick={() => {
+                          if (!hasAudio) return;
+                          if (auditioning?.trackId === item.id) {
+                            toggleAuditionPlayPause();
+                          } else {
+                            const firstDrop = analysis?.drops[0];
+                            handleAuditionTimestamp(
+                              item,
+                              firstDrop ? firstDrop.dropImpactSec : 0,
+                              "cover-play",
+                              firstDrop ? firstDrop.label : "Track preview",
+                              firstDrop ? 2 : 0,
+                            );
+                          }
+                        }}
+                        className={cn(
+                          "group/art relative size-12 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-card/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                          hasAudio ? "cursor-pointer" : "cursor-default",
+                        )}
+                      >
+                        {item.artworkUrl ? (
+                          <img
+                            src={resolvePublicAssetUrl(item.artworkUrl)}
+                            alt={item.title}
+                            className="size-full object-cover"
+                          />
+                        ) : (
+                          <span className="flex size-full items-center justify-center text-muted-foreground">
+                            <IconDisc className="size-5" />
+                          </span>
+                        )}
+                        {hasAudio ? (
+                          <span
+                            className={cn(
+                              "absolute inset-0 flex items-center justify-center bg-black/50 text-white transition-opacity",
+                              auditioning?.trackId === item.id
+                                ? "opacity-100"
+                                : "opacity-0 group-hover/art:opacity-100",
+                            )}
+                          >
+                            {auditioning?.trackId === item.id && !auditioning.isPaused ? (
+                              <IconPlayerPause className="size-4" />
+                            ) : (
+                              <IconPlayerPlay className="size-4" />
+                            )}
+                          </span>
+                        ) : null}
+                      </button>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <p className="truncate text-sm font-bold text-foreground">{item.title}</p>

@@ -1,6 +1,10 @@
 import {
   IconAlertTriangle,
+  IconBrandApple,
   IconBrandInstagram,
+  IconBrandSoundcloud,
+  IconBrandSpotify,
+  IconBrandYoutube,
   IconCalendarEvent,
   IconCheck,
   IconClock,
@@ -9,6 +13,7 @@ import {
   IconDownload,
   IconEdit,
   IconExternalLink,
+  IconEye,
   IconLink,
   IconLoader2,
   IconNote,
@@ -26,6 +31,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
+import { Progress } from "@lilsbd/ui/components/progress";
 import {
   Dialog,
   DialogContent,
@@ -103,11 +109,38 @@ const BADGE_PRESETS = [
   { value: CUSTOM_BADGE_VALUE, label: "Custom badge..." },
 ];
 
-const STORY_THEMES: Array<{ value: PromoStoryTheme; label: string }> = [
-  { value: "dark_purple", label: "Dark Purple (Signature)" },
-  { value: "minimal_dark", label: "Minimal Obsidian" },
-  { value: "raw_violet", label: "Raw Violet Contrast" },
+const STORY_THEMES: Array<{
+  value: PromoStoryTheme;
+  label: string;
+  swatchClass: string;
+  canvasClass: string;
+}> = [
+  {
+    value: "dark_purple",
+    label: "Dark Purple (Signature)",
+    swatchClass: "from-violet-600 via-purple-900 to-black",
+    canvasClass: "bg-gradient-to-b from-[#2b124d] via-[#130a22] to-[#08060e]",
+  },
+  {
+    value: "minimal_dark",
+    label: "Minimal Obsidian",
+    swatchClass: "from-zinc-700 via-zinc-900 to-black",
+    canvasClass: "bg-gradient-to-b from-zinc-900 via-neutral-950 to-black",
+  },
+  {
+    value: "raw_violet",
+    label: "Raw Violet Contrast",
+    swatchClass: "from-fuchsia-500 via-violet-700 to-indigo-950",
+    canvasClass: "bg-gradient-to-br from-fuchsia-950 via-[#240d44] to-[#0a0614]",
+  },
 ];
+
+const ROLLOUT_MILESTONES = [
+  { key: "teaser", label: "Teaser", offsetLabel: "T-10d", dayOffset: -10 },
+  { key: "countdown", label: "Countdown", offsetLabel: "T-3d", dayOffset: -3 },
+  { key: "release", label: "Release Day", offsetLabel: "T-0", dayOffset: 0 },
+  { key: "post", label: "Post-Release", offsetLabel: "T+7d", dayOffset: 7 },
+] as const;
 
 const ROLLOUT_TYPES: Array<{ value: CampaignType; label: string; desc: string }> = [
   {
@@ -300,6 +333,7 @@ export function ReleasesTab({
   // Smart Links search & filters (REC-47)
   const [linksSearch, setLinksSearch] = useState("");
   const [linksFilter, setLinksFilter] = useState<SmartLinkFilter>("all");
+  const [storySafeZoneVisible, setStorySafeZoneVisible] = useState(false);
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
 
   useRegisterStudioDirty("create-rollout-modal", createDialogOpen && rolloutDirty, "New Rollout");
@@ -944,11 +978,15 @@ export function ReleasesTab({
                 }).length;
                 const isUpdatingStatus = updatingCampaignId === camp.id;
                 const isGeneratingThisStory = generatingStoryForCampaignId === camp.id;
+                const checklistPct =
+                  checklist.length > 0 ? Math.round((completedCount / checklist.length) * 100) : 0;
+                const releaseMs = new Date(camp.releaseDate).getTime();
+                const deltaDaysFromRelease = Math.round((Date.now() - releaseMs) / 86_400_000);
 
                 return (
                   <div
                     key={camp.id}
-                    className="space-y-3 border border-border/80 bg-background/75 p-4"
+                    className="space-y-4 rounded-xl border border-border/80 bg-background/75 p-4"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="flex min-w-0 items-center gap-3">
@@ -1054,11 +1092,80 @@ export function ReleasesTab({
 
                     {/* Rollout Notes (REC-45) */}
                     {camp.notes?.trim() ? (
-                      <div className="flex items-start gap-2 border border-border/55 bg-card/45 px-3 py-2 text-xs text-muted-foreground">
+                      <div className="flex items-start gap-2 rounded-lg border border-border/60 bg-card/50 px-3 py-2 text-xs text-muted-foreground">
                         <IconNote className="mt-0.5 size-3.5 shrink-0 text-violet-300" />
                         <p className="min-w-0 flex-1 whitespace-pre-wrap">{camp.notes}</p>
                       </div>
                     ) : null}
+
+                    {/* Visual Milestone Timeline (T-10d -> T-3d -> T-0 -> T+7d) */}
+                    <div className="space-y-2.5 rounded-lg border border-border/65 bg-card/45 p-3">
+                      <div className="grid grid-cols-4 gap-2">
+                        {ROLLOUT_MILESTONES.map((step, idx) => {
+                          const nextOffset = ROLLOUT_MILESTONES[idx + 1]?.dayOffset ?? 999;
+                          const isDone =
+                            camp.status === "completed" || deltaDaysFromRelease > nextOffset - 1;
+                          const isCurrent =
+                            camp.status !== "completed" &&
+                            deltaDaysFromRelease >= step.dayOffset &&
+                            deltaDaysFromRelease < nextOffset;
+                          return (
+                            <div key={step.key} className="space-y-1.5">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={cn(
+                                    "size-2 shrink-0 rounded-full",
+                                    isCurrent
+                                      ? "bg-primary shadow-[0_0_8px_rgba(167,139,250,0.9)]"
+                                      : isDone
+                                        ? "bg-emerald-400"
+                                        : "bg-muted-foreground/35",
+                                  )}
+                                />
+                                <div
+                                  className={cn(
+                                    "h-1 flex-1 rounded-full",
+                                    isCurrent
+                                      ? "bg-primary"
+                                      : isDone
+                                        ? "bg-emerald-400/70"
+                                        : "bg-muted",
+                                  )}
+                                />
+                              </div>
+                              <div>
+                                <p
+                                  className={cn(
+                                    "font-mono text-[0.65rem] font-semibold",
+                                    isCurrent
+                                      ? "text-violet-200"
+                                      : isDone
+                                        ? "text-emerald-300"
+                                        : "text-muted-foreground",
+                                  )}
+                                >
+                                  {step.offsetLabel}
+                                </p>
+                                <p className="truncate text-[0.6875rem] text-foreground/85">
+                                  {step.label}
+                                </p>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      {checklist.length > 0 ? (
+                        <div className="space-y-1 border-t border-border/50 pt-2">
+                          <div className="flex items-center justify-between text-[0.7rem]">
+                            <span className="text-muted-foreground">Rollout checklist</span>
+                            <span className="font-mono text-foreground">
+                              {completedCount}/{checklist.length} ({checklistPct}%)
+                            </span>
+                          </div>
+                          <Progress value={checklistPct} className="h-1.5" />
+                        </div>
+                      ) : null}
+                    </div>
 
                     {/* Interactive Checklist (REC-46) */}
                     {checklist.length > 0 ? (
@@ -1366,6 +1473,24 @@ export function ReleasesTab({
                         </option>
                       ))}
                     </StudioSelect>
+                    <div className="flex items-center gap-1.5 pt-1">
+                      {STORY_THEMES.map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setStoryTheme(opt.value)}
+                          title={opt.label}
+                          aria-label={`Select ${opt.label} theme`}
+                          className={cn(
+                            "h-5 flex-1 cursor-pointer rounded-md border bg-gradient-to-r transition-all",
+                            opt.swatchClass,
+                            storyTheme === opt.value
+                              ? "border-violet-300 ring-2 ring-primary/40"
+                              : "border-border/70 opacity-75 hover:opacity-100",
+                          )}
+                        />
+                      ))}
+                    </div>
                   </div>
                 </div>
 
@@ -1543,32 +1668,101 @@ export function ReleasesTab({
                 ) : null}
               </div>
 
-              {/* 9:16 Live Preview Frame */}
-              <div className="flex flex-col items-center">
-                <div className="relative aspect-[9/16] w-full max-w-[210px] overflow-hidden border border-violet-400/40 bg-black/80">
-                  {latestStory ? (
+              {/* 9:16 Live Preview Frame with Instant CSS Mockup + IG Safe-Zone Overlay */}
+              <div className="flex flex-col items-center gap-2">
+                <div className="flex w-full max-w-[240px] items-center justify-between text-[0.7rem]">
+                  <span className="font-medium text-muted-foreground">
+                    {latestStory && !isStoryPreviewStale ? "Rendered PNG" : "Live Draft Preview"}
+                  </span>
+                  <button
+                    type="button"
+                    aria-pressed={storySafeZoneVisible}
+                    onClick={() => setStorySafeZoneVisible((v) => !v)}
+                    className={cn(
+                      "inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors",
+                      storySafeZoneVisible
+                        ? "border-primary/50 bg-primary/18 text-violet-200"
+                        : "border-border/70 bg-background/60 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    <IconEye className="size-3" />
+                    <span>IG Safe Zones</span>
+                  </button>
+                </div>
+
+                <div className="relative aspect-[9/16] w-full max-w-[240px] overflow-hidden rounded-2xl border border-primary/40 bg-black shadow-2xl shadow-black/50">
+                  {latestStory && !isStoryPreviewStale ? (
                     <img
                       src={latestStory.url}
                       alt={latestStory.badgeText}
-                      className={cn(
-                        "size-full object-cover transition-opacity",
-                        isStoryPreviewStale && "opacity-60",
-                      )}
+                      className="size-full object-cover"
                     />
                   ) : (
-                    <div className="flex size-full flex-col items-center justify-center gap-2 p-4 text-center">
-                      <IconPhotoSpark className="size-7 text-violet-300/70" />
-                      <p className="text-xs text-muted-foreground">
-                        1080×1920 preview will appear here
-                      </p>
+                    <div
+                      className={cn(
+                        "relative flex size-full flex-col items-center justify-between px-4 py-8 text-center",
+                        STORY_THEMES.find((t) => t.value === storyTheme)?.canvasClass ??
+                          "bg-gradient-to-b from-[#2b124d] via-[#130a22] to-[#08060e]",
+                      )}
+                    >
+                      <span className="rounded-full border border-violet-300/45 bg-primary/30 px-3 py-0.5 font-mono text-[0.65rem] font-bold tracking-widest text-violet-100 uppercase">
+                        {(storyBadgePreset === CUSTOM_BADGE_VALUE
+                          ? storyCustomBadge.trim()
+                          : storyBadgePreset) || "OUT NOW"}
+                      </span>
+
+                      <div className="flex flex-col items-center gap-3">
+                        {selectedStoryTrack?.artworkUrl ? (
+                          <img
+                            src={resolvePublicAssetUrl(selectedStoryTrack.artworkUrl)}
+                            alt={selectedStoryTrack.title}
+                            className="size-32 rounded-xl border border-white/15 object-cover shadow-2xl shadow-black/70"
+                          />
+                        ) : (
+                          <div className="flex size-32 items-center justify-center rounded-xl border border-white/15 bg-white/5 text-violet-300">
+                            <IconDisc className="size-10" />
+                          </div>
+                        )}
+                        <div className="space-y-0.5">
+                          <p className="line-clamp-2 text-sm font-bold tracking-tight text-white">
+                            {selectedStoryTrack?.title || "Select a track"}
+                          </p>
+                          <p className="text-[0.6875rem] font-medium text-violet-200/80">
+                            {selectedStoryTrack?.artists?.join(" & ") || profile.stageName}
+                          </p>
+                        </div>
+                      </div>
+
+                      <span className="rounded-full border border-white/20 bg-white/10 px-3 py-1 text-[0.65rem] font-semibold text-white/90 backdrop-blur-md">
+                        {storyFooterOverride.trim() ||
+                          (selectedStoryTrack
+                            ? `${siteOrigin.replace(/^https?:\/\//, "")}/listen/${selectedStoryTrack.slug}`
+                            : "Listen via Link in Bio")}
+                      </span>
                     </div>
                   )}
+
+                  {storySafeZoneVisible ? (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col justify-between">
+                      <div className="flex h-[13%] items-center justify-center border-b border-dashed border-amber-400/70 bg-amber-500/15 text-[0.625rem] font-semibold tracking-wider text-amber-200 uppercase">
+                        IG Header Safe Zone
+                      </div>
+                      <div className="flex h-[18%] items-center justify-center border-t border-dashed border-amber-400/70 bg-amber-500/15 text-[0.625rem] font-semibold tracking-wider text-amber-200 uppercase">
+                        Reply &amp; Sticker Safe Zone
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
+
                 {latestStory ? (
-                  <span className="mt-1.5 text-xs text-muted-foreground">
-                    {latestStory.badgeText} • 1080×1920 PNG
+                  <span className="font-mono text-[0.7rem] text-muted-foreground">
+                    {latestStory.badgeText} · 1080×1920 PNG
                   </span>
-                ) : null}
+                ) : (
+                  <span className="text-[0.7rem] text-muted-foreground">
+                    Click Generate to render crisp 1080×1920 PNG
+                  </span>
+                )}
               </div>
             </div>
           )}
@@ -1674,14 +1868,25 @@ export function ReleasesTab({
               {filteredSmartLinks.map((track) => {
                 const isFree = isTrackFreeBootleg(track);
                 const phaseInfo = computeClientPhaseBadge(track.releaseDate, isFree, studioTz);
-                const artists = track.artists?.length ? track.artists : ["LIL SBD"];
+                const artists = track.artists?.length
+                  ? track.artists
+                  : [profile.stageName || "Artist"];
                 const handles = track.collaboratorHandles ?? [];
-                const smartPath = `/listen/${track.slug}`;
+                const smartUrl = isFree
+                  ? `${siteOrigin}/download?track=${encodeURIComponent(track.slug)}`
+                  : `${siteOrigin}/listen/${encodeURIComponent(track.slug)}`;
                 const postCount = posts.filter((p) => p.catalogItemId === track.id).length;
                 const links = track.streamingLinks ?? {};
                 const missingUrl = isFree
                   ? !links.soundcloud && !links.youtube
                   : !links.spotify && !links.preSaveUrl;
+
+                const coverageItems = [
+                  { key: "spotify", label: "Spotify", active: Boolean(links.spotify), Icon: IconBrandSpotify },
+                  { key: "apple", label: "Apple Music", active: Boolean(links.appleMusic), Icon: IconBrandApple },
+                  { key: "soundcloud", label: "SoundCloud", active: Boolean(links.soundcloud), Icon: IconBrandSoundcloud },
+                  { key: "youtube", label: "YouTube", active: Boolean(links.youtube || links.youtubeMusic), Icon: IconBrandYoutube },
+                ];
 
                 return (
                   <div
@@ -1748,6 +1953,25 @@ export function ReleasesTab({
                             • {postCount} post{postCount === 1 ? "" : "s"}
                           </span>
                         </div>
+                        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                          <div className="inline-flex items-center gap-1 rounded-md border border-border/65 bg-card/70 px-1.5 py-0.5">
+                            {coverageItems.map((cov) => (
+                              <span
+                                key={cov.key}
+                                title={`${cov.label}: ${cov.active ? "Linked" : "Missing"}`}
+                                className={cn(
+                                  "inline-flex items-center",
+                                  cov.active ? "text-violet-300" : "text-muted-foreground/30",
+                                )}
+                              >
+                                <cov.Icon className="size-3.5" />
+                              </span>
+                            ))}
+                          </div>
+                          <code className="max-w-[260px] truncate rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[0.6875rem] text-muted-foreground">
+                            {smartUrl.replace(/^https?:\/\//, "")}
+                          </code>
+                        </div>
                       </div>
                     </div>
 
@@ -1773,9 +1997,9 @@ export function ReleasesTab({
                         size="xs"
                         variant="outline"
                         nativeButton={false}
-                        render={<a href={smartPath} target="_blank" rel="noreferrer" />}
+                        render={<a href={smartUrl} target="_blank" rel="noreferrer" />}
                       >
-                        <span>/listen</span>
+                        <span>{isFree ? "Open DL" : "Open /listen"}</span>
                         <IconExternalLink className="size-3.5" />
                       </Button>
                       <Button

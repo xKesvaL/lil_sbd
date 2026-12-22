@@ -1,6 +1,7 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import {
   copyFileSync,
+  createReadStream,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -10,7 +11,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 
 export type StorageNamespace =
   | "raw"
@@ -158,7 +159,7 @@ export function buildStorageKey(namespace: StorageNamespace, originalFileName: s
     .replace(/[^a-z0-9_-]+/g, "-")
     .replace(/(^-|-$)/g, "")
     .slice(0, 48);
-  const rand = Math.random().toString(36).slice(2, 8);
+  const rand = randomUUID().replaceAll("-", "").slice(0, 12);
   return `${namespace}/${Date.now()}-${rand}-${safeBase || "asset"}${ext}`;
 }
 
@@ -166,7 +167,7 @@ export function resolveLocalMediaPath(rawKey: string): string {
   const key = normalizeStorageKey(rawKey);
   const root = resolve(getUploadsRootDir());
   const fullPath = resolve(root, key);
-  if (!fullPath.startsWith(root)) {
+  if (!fullPath.startsWith(`${root}${sep}`)) {
     throw new Error("Path traversal blocked");
   }
   return fullPath;
@@ -213,7 +214,7 @@ function encodeRfc3986Path(path: string): string {
 
 async function signedS3Fetch(
   config: S3Config,
-  method: "GET" | "PUT" | "DELETE" | "HEAD",
+  method: "GET" | "PUT" | "POST" | "DELETE" | "HEAD",
   key: string,
   body?: Uint8Array,
   contentType?: string,
@@ -288,6 +289,213 @@ async function signedS3Fetch(
     method,
     headers: fetchHeaders,
     body: body ? Buffer.from(body) : undefined,
+  });
+}
+
+/**
+ * Generates a zero-dependency AWS SigV4 presigned URL (compatible with Cloudflare R2,
+ * AWS S3, Hetzner S3, MinIO) so browsers upload/download directly from edge storage
+ * without proxying gigabytes through the Bun web tier.
+ */
+export function createPresignedS3Url(
+  config: S3Config,
+  params: {
+    method: "GET" | "PUT" | "HEAD";
+    key: string;
+    expiresInSec?: number;
+    queryParams?: Record<string, string>;
+    now?: Date;
+  },
+): string {
+  const endpointUrl = new URL(config.endpoint);
+  const normalizedKey = normalizeStorageKey(params.key);
+  const canonicalUri = encodeRfc3986Path(`/${config.bucket}/${normalizedKey}`);
+
+  const now = params.now ?? new Date();
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, "");
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/${config.region}/s3/aws4_request`;
+  const expires = Math.max(60, Math.min(7 * 86_400, Math.round(params.expiresInSec ?? 900)));
+
+  const allQuery: Record<string, string> = {
+    ...(params.queryParams ?? {}),
+    "X-Amz-Algorithm": "AWS4-HMAC-SHA256",
+    "X-Amz-Credential": `${config.accessKeyId}/${credentialScope}`,
+    "X-Amz-Date": amzDate,
+    "X-Amz-Expires": String(expires),
+    "X-Amz-SignedHeaders": "host",
+  };
+
+  const canonicalQuery = Object.keys(allQuery)
+    .sort()
+    .map((k) => `${encodeRfc3986Component(k)}=${encodeRfc3986Component(allQuery[k] ?? "")}`)
+    .join("&");
+
+  const canonicalHeaders = `host:${endpointUrl.host}\n`;
+  const canonicalRequest = [
+    params.method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    "host",
+    "UNSIGNED-PAYLOAD",
+  ].join("\n");
+
+  const stringToSign = [
+    "AWS4-HMAC-SHA256",
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join("\n");
+
+  const kDate = hmacSha256(`AWS4${config.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, config.region);
+  const kService = hmacSha256(kRegion, "s3");
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const signature = createHmac("sha256", kSigning).update(stringToSign).digest("hex");
+
+  return `${endpointUrl.origin}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+export function isDirectS3MultipartSupported(): boolean {
+  const s3 = getS3Config();
+  if (!s3) return false;
+  return (process.env.STUDIO_DIRECT_S3_UPLOADS ?? "true").toLowerCase() !== "false";
+}
+
+export async function createS3MultipartUpload(
+  rawKey: string,
+  contentType?: string,
+): Promise<{ uploadId: string; key: string }> {
+  const s3 = getS3Config();
+  if (!s3) throw new Error("S3/R2 storage is not configured");
+  const key = normalizeStorageKey(rawKey);
+  const res = await signedS3Fetch(
+    s3,
+    "POST",
+    key,
+    undefined,
+    contentType || guessContentType(key),
+    { uploads: "" },
+  );
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`S3 CreateMultipartUpload failed (${res.status}): ${text.slice(0, 240)}`);
+  }
+  const match = /<UploadId>([^<]+)<\/UploadId>/i.exec(text);
+  const uploadId = match?.[1]?.trim();
+  if (!uploadId) {
+    throw new Error("S3 CreateMultipartUpload response missing <UploadId>");
+  }
+  return { uploadId, key };
+}
+
+export function signS3UploadPartUrl(
+  rawKey: string,
+  uploadId: string,
+  partNumber: number,
+  expiresInSec = 1800,
+): string {
+  const s3 = getS3Config();
+  if (!s3) throw new Error("S3/R2 storage is not configured");
+  return createPresignedS3Url(s3, {
+    method: "PUT",
+    key: rawKey,
+    expiresInSec,
+    queryParams: {
+      partNumber: String(partNumber),
+      uploadId,
+    },
+  });
+}
+
+function escapeXmlText(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+export async function completeS3MultipartUpload(
+  rawKey: string,
+  uploadId: string,
+  parts: Array<{ partNumber: number; etag: string }>,
+): Promise<{ key: string; publicUrl: string }> {
+  const s3 = getS3Config();
+  if (!s3) throw new Error("S3/R2 storage is not configured");
+  const key = normalizeStorageKey(rawKey);
+  const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+  const xmlParts = sorted
+    .map((p) => {
+      const cleanEtag = p.etag.trim().replace(/^"|"$/g, "");
+      return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${escapeXmlText(cleanEtag)}"</ETag></Part>`;
+    })
+    .join("");
+  const xmlBody = `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>${xmlParts}</CompleteMultipartUpload>`;
+
+  const res = await signedS3Fetch(
+    s3,
+    "POST",
+    key,
+    new TextEncoder().encode(xmlBody),
+    "application/xml",
+    { uploadId },
+  );
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`S3 CompleteMultipartUpload failed (${res.status}): ${text.slice(0, 240)}`);
+  }
+  return { key, publicUrl: getPublicMediaUrl(key) };
+}
+
+export async function abortS3MultipartUpload(rawKey: string, uploadId: string): Promise<void> {
+  const s3 = getS3Config();
+  if (!s3) return;
+  const key = normalizeStorageKey(rawKey);
+  await signedS3Fetch(s3, "DELETE", key, undefined, undefined, { uploadId }).catch(() => {});
+}
+
+export async function headMediaObject(rawKey: string): Promise<{
+  exists: boolean;
+  sizeBytes: number;
+  contentType: string;
+}> {
+  const key = normalizeStorageKey(rawKey);
+  const s3 = getS3Config();
+  if (s3) {
+    const res = await signedS3Fetch(s3, "HEAD", key);
+    if (!res.ok) {
+      return { exists: false, sizeBytes: 0, contentType: guessContentType(key) };
+    }
+    return {
+      exists: true,
+      sizeBytes: Number(res.headers.get("content-length") ?? "0") || 0,
+      contentType: res.headers.get("content-type") || guessContentType(key),
+    };
+  }
+  const localPath = resolveLocalMediaPath(key);
+  if (!existsSync(localPath)) {
+    return { exists: false, sizeBytes: 0, contentType: guessContentType(key) };
+  }
+  return {
+    exists: true,
+    sizeBytes: statSync(localPath).size,
+    contentType: guessContentType(key),
+  };
+}
+
+/**
+ * Streaming SHA-256 hash for content-addressed deduplication & render caching
+ * (constant ~64 KB RAM even on multi-gigabyte 4K60 video files).
+ */
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("end", () => resolvePromise(hash.digest("hex")));
+    stream.on("error", rejectPromise);
   });
 }
 

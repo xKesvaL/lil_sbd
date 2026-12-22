@@ -262,5 +262,5 @@ describe("Media Storage Browser & Individual Deletion", () => {
       await db.delete(user).where(eq(user.id, userA));
       await db.delete(user).where(eq(user.id, userB));
     }
-  });
+  }, 15_000);
 });

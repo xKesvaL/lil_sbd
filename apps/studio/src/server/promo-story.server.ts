@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -7,6 +8,13 @@ import {
   getScratchDir,
   putMediaObject,
 } from "./media-storage.server";
+import {
+  cleanupTempFiles,
+  createSafeDrawtextFileArg,
+  escapeFfmpegFilterPath,
+  isWithinManagedMediaDirs,
+  safeExternalFetchBuffer,
+} from "./security.server";
 import { resolvePublicWebAsset } from "./web-assets.server";
 
 export type PromoStoryTheme = "dark_purple" | "minimal_dark" | "raw_violet";
@@ -30,16 +38,6 @@ export interface RenderedPromoStory {
   sizeBytes: number;
   badgeText: string;
   themeVariant: PromoStoryTheme;
-}
-
-function escapeDrawtext(text: string): string {
-  return text
-    .replaceAll("\\", "\\\\")
-    .replaceAll(":", "\\:")
-    .replaceAll("'", "\\'")
-    .replaceAll("%", "\\%")
-    .replace(/[\r\n]+/g, " ")
-    .trim();
 }
 
 function wrapLines(rawText: string, maxCharsPerLine: number): string[] {
@@ -86,15 +84,31 @@ function findStoryFont(bold = true): string | null {
   return null;
 }
 
-function runFfmpegStory(args: string[]): Promise<void> {
+function runFfmpegStory(args: string[], timeoutMs = 60_000): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const proc = spawn("ffmpeg", args, { windowsHide: true });
+    const proc = spawn("ffmpeg", ["-protocol_whitelist", "file,pipe", ...args], {
+      windowsHide: true,
+    });
     let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, timeoutMs);
+
     proc.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < 16_000) stderr += chunk.toString("utf8");
     });
-    proc.on("error", (err) => rejectPromise(new Error(`FFmpeg story error: ${err.message}`)));
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      rejectPromise(new Error(`FFmpeg story error: ${err.message}`));
+    });
     proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectPromise(new Error(`FFmpeg story timed out after ${Math.round(timeoutMs / 1000)}s`));
+        return;
+      }
       if (code !== 0) {
         rejectPromise(new Error(`FFmpeg story exited (${code}): ${stderr.slice(-500).trim()}`));
         return;
@@ -118,20 +132,17 @@ async function resolveArtworkLocalPath(
       }
     } else if (raw.startsWith("http://") || raw.startsWith("https://")) {
       try {
-        const res = await fetch(raw);
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          const scratchPath = join(
-            getScratchDir(),
-            `story-art-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`,
-          );
-          writeFileSync(scratchPath, buf);
-          return { localPath: scratchPath, isTemporary: true };
-        }
+        const { buffer } = await safeExternalFetchBuffer(raw, {
+          timeoutMs: 12_000,
+          maxBytes: 15 * 1024 * 1024,
+        });
+        const scratchPath = join(getScratchDir(), `story-art-${randomUUID()}.png`);
+        writeFileSync(scratchPath, buffer);
+        return { localPath: scratchPath, isTemporary: true };
       } catch {
         // fall through
       }
-    } else if (existsSync(raw)) {
+    } else if (isWithinManagedMediaDirs(raw) && existsSync(raw)) {
       return { localPath: raw, isTemporary: false };
     } else {
       const resolved = await resolvePublicWebAsset(raw);
@@ -210,15 +221,13 @@ export async function renderPromoStoryCard(
 
   const artwork = await resolveArtworkLocalPath(input.artworkUrl);
   const scratch = getScratchDir();
-  const outPngPath = join(
-    scratch,
-    `promo-story-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.png`,
-  );
+  const outPngPath = join(scratch, `promo-story-${randomUUID()}.png`);
+  const drawtextTempFiles: string[] = [];
 
   const boldFont = findStoryFont(true);
   const regFont = findStoryFont(false) ?? boldFont;
-  const boldFontArg = boldFont ? `fontfile='${boldFont.replaceAll(":", "\\:")}':` : "";
-  const regFontArg = regFont ? `fontfile='${regFont.replaceAll(":", "\\:")}':` : "";
+  const boldFontArg = boldFont ? `fontfile='${escapeFfmpegFilterPath(boldFont)}':` : "";
+  const regFontArg = regFont ? `fontfile='${escapeFfmpegFilterPath(regFont)}':` : "";
 
   const artSize = theme.artSize;
   const artX = Math.round((1080 - artSize) / 2);
@@ -226,11 +235,12 @@ export async function renderPromoStoryCard(
   const borderPad = 6;
 
   // Build text & chrome draw commands (all kept inside IG Story safe zone: y=260..1680)
+  const brandWordmark = (input.artists?.[0] || "LIL SBD").trim().toUpperCase().slice(0, 28);
   const drawFilters: string[] = [
     // Subtle top brand wordmark inside safe zone
-    `drawtext=${boldFontArg}text='LIL SBD':fontcolor=${theme.accentHex}@0.88:fontsize=30:x=(w-text_w)/2:y=250`,
+    `drawtext=${boldFontArg}${createSafeDrawtextFileArg(brandWordmark, drawtextTempFiles).arg}:fontcolor=${theme.accentHex}@0.88:fontsize=30:x=(w-text_w)/2:y=250`,
     // Release badge pill
-    `drawtext=${boldFontArg}text='${escapeDrawtext(badgeText)}':fontcolor=${theme.badgeTextHex}:fontsize=36:box=1:boxcolor=${theme.badgeBgHex}@0.95:boxborderw=22:x=(w-text_w)/2:y=325`,
+    `drawtext=${boldFontArg}${createSafeDrawtextFileArg(badgeText, drawtextTempFiles).arg}:fontcolor=${theme.badgeTextHex}:fontsize=36:box=1:boxcolor=${theme.badgeBgHex}@0.95:boxborderw=22:x=(w-text_w)/2:y=325`,
     // Subtle violet border behind cover artwork
     `drawbox=x=${artX - borderPad}:y=${artY - borderPad}:w=${artSize + borderPad * 2}:h=${artSize + borderPad * 2}:color=${theme.frameHex}@0.65:t=fill`,
   ];
@@ -242,23 +252,23 @@ export async function renderPromoStoryCard(
   const postArtDrawFilters: string[] = [];
   titleLines.forEach((line, idx) => {
     postArtDrawFilters.push(
-      `drawtext=${boldFontArg}text='${escapeDrawtext(line)}':fontcolor=white:fontsize=${titleFontSize}:shadowcolor=black@0.65:shadowx=0:shadowy=4:x=(w-text_w)/2:y=${titleStartY + idx * titleStep}`,
+      `drawtext=${boldFontArg}${createSafeDrawtextFileArg(line, drawtextTempFiles).arg}:fontcolor=white:fontsize=${titleFontSize}:shadowcolor=black@0.65:shadowx=0:shadowy=4:x=(w-text_w)/2:y=${titleStartY + idx * titleStep}`,
     );
   });
 
   const artistY = titleStartY + Math.max(1, titleLines.length) * titleStep + 18;
   postArtDrawFilters.push(
-    `drawtext=${regFontArg}text='${escapeDrawtext(artistLine)}':fontcolor=${theme.accentHex}:fontsize=34:x=(w-text_w)/2:y=${artistY}`,
+    `drawtext=${regFontArg}${createSafeDrawtextFileArg(artistLine, drawtextTempFiles).arg}:fontcolor=${theme.accentHex}:fontsize=34:x=(w-text_w)/2:y=${artistY}`,
   );
 
   const metaLine = bpmMeta ? `${bpmMeta}  •  UPTEMPO HARDCORE` : "UPTEMPO HARDCORE";
   postArtDrawFilters.push(
-    `drawtext=${regFontArg}text='${escapeDrawtext(metaLine)}':fontcolor=white@0.68:fontsize=26:x=(w-text_w)/2:y=${artistY + 58}`,
+    `drawtext=${regFontArg}${createSafeDrawtextFileArg(metaLine, drawtextTempFiles).arg}:fontcolor=white@0.68:fontsize=26:x=(w-text_w)/2:y=${artistY + 58}`,
   );
 
   // Clean bottom link pill above IG Story reply bar safe zone
   postArtDrawFilters.push(
-    `drawtext=${boldFontArg}text='${escapeDrawtext(footerLine)}':fontcolor=white:fontsize=30:box=1:boxcolor=0x160f2b@0.88:boxborderw=20:x=(w-text_w)/2:y=1615`,
+    `drawtext=${boldFontArg}${createSafeDrawtextFileArg(footerLine, drawtextTempFiles).arg}:fontcolor=white:fontsize=30:box=1:boxcolor=0x160f2b@0.88:boxborderw=20:x=(w-text_w)/2:y=1615`,
   );
 
   try {
@@ -323,6 +333,7 @@ export async function renderPromoStoryCard(
       themeVariant,
     };
   } finally {
+    cleanupTempFiles(drawtextTempFiles);
     if (existsSync(outPngPath)) {
       try {
         unlinkSync(outPngPath);

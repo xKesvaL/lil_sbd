@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -17,6 +18,12 @@ import {
   getScratchDir,
   putMediaObject,
 } from "./media-storage.server";
+import {
+  cleanupTempFiles,
+  createSafeDrawtextFileArg,
+  escapeFfmpegFilterPath,
+  isWithinManagedMediaDirs,
+} from "./security.server";
 
 export interface SingleTakePlanInput {
   clipId: string;
@@ -498,16 +505,6 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
   };
 }
 
-function escapeDrawtext(text: string): string {
-  return text
-    .replaceAll("\\", "\\\\")
-    .replaceAll(":", "\\:")
-    .replaceAll("'", "\\'")
-    .replaceAll("%", "\\%")
-    .replace(/[\r\n]+/g, " ")
-    .trim();
-}
-
 /**
  * Splits a hook text line into at most 2 balanced lines for crisp 9:16 readability
  * so longer hooks never clip near the left/right edges of Reels/TikTok/Shorts.
@@ -611,6 +608,7 @@ export function buildSingleTakeFiltergraph(
   videoFilter: string;
   audioFilter: string;
   durationSec: number;
+  tempFiles: string[];
 } {
   const width = options?.width ?? 1080;
   const height = options?.height ?? 1920;
@@ -812,9 +810,10 @@ export function buildSingleTakeFiltergraph(
   // Optional burned-in hook text: crisp bold safe-zone pill with intro fade-in & timed fade-out
   if (recipe.burnHookOverlay && recipe.hookOverlayText) {
     const lines = wrapHookOverlayLines(recipe.hookOverlayText);
+    const tempFiles: string[] = [];
     if (lines.length > 0) {
       const fontFile = findDrawtextFontFile();
-      const fontArg = fontFile ? `fontfile='${fontFile.replaceAll(":", "\\:")}':` : "";
+      const fontArg = fontFile ? `fontfile='${escapeFfmpegFilterPath(fontFile)}':` : "";
       const fontSize = Math.max(26, Math.round(width * (lines.length > 1 ? 0.042 : 0.047)));
       const lineStepPx = Math.round(fontSize * 1.42);
       const fadeInEnd = 0.25;
@@ -826,16 +825,22 @@ export function buildSingleTakeFiltergraph(
         `if(lt(t,${fadeOutEnd}),(${fadeOutEnd}-t)/${Math.max(0.05, Number((fadeOutEnd - holdUntil).toFixed(2)))},0)))`;
 
       lines.forEach((line, idx) => {
-        const escaped = escapeDrawtext(line);
+        const { arg: textFileArg } = createSafeDrawtextFileArg(line, tempFiles);
         const yExpr = `h*0.165+${idx * lineStepPx}`;
         chain.push(
-          `drawtext=${fontArg}text='${escaped}':fontcolor=white:fontsize=${fontSize}:` +
+          `drawtext=${fontArg}${textFileArg}:fontcolor=white:fontsize=${fontSize}:` +
             `borderw=2:bordercolor=black@0.65:shadowcolor=black@0.75:shadowx=2:shadowy=3:` +
             `box=1:boxcolor=0x151124@0.72:boxborderw=20:` +
             `alpha='${alphaExpr}':x=(w-text_w)/2:y=${yExpr}`,
         );
       });
     }
+    return {
+      videoFilter: [...chain, "format=yuv420p"].join(","),
+      audioFilter: `volume=${recipe.audioHeadroomDb.toFixed(2)}dB,afade=t=in:st=0:d=${Math.min(0.12, durationSec * 0.1).toFixed(3)},afade=t=out:st=${Math.max(0, Number((durationSec - Math.min(0.35, durationSec * 0.18)).toFixed(3)))}:d=${Math.min(0.35, durationSec * 0.18).toFixed(3)}`,
+      durationSec,
+      tempFiles,
+    };
   }
 
   chain.push("format=yuv420p");
@@ -851,20 +856,39 @@ export function buildSingleTakeFiltergraph(
     videoFilter: chain.join(","),
     audioFilter,
     durationSec,
+    tempFiles: [] as string[],
   };
 }
 
-function runFfmpeg(args: string[]): Promise<void> {
+const DEFAULT_FFMPEG_TIMEOUT_MS = 10 * 60_000;
+
+function runFfmpeg(args: string[], timeoutMs = DEFAULT_FFMPEG_TIMEOUT_MS): Promise<void> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const proc = spawn("ffmpeg", args, { windowsHide: true });
+    const safeArgs = ["-protocol_whitelist", "file,pipe", ...args];
+    const proc = spawn("ffmpeg", safeArgs, { windowsHide: true });
     let stderr = "";
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill("SIGKILL");
+    }, timeoutMs);
+
     proc.stderr.on("data", (chunk: Buffer) => {
       if (stderr.length < 24_000) {
         stderr += chunk.toString("utf8");
       }
     });
-    proc.on("error", (err) => rejectPromise(new Error(`FFmpeg spawn failed: ${err.message}`)));
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      rejectPromise(new Error(`FFmpeg spawn failed: ${err.message}`));
+    });
     proc.on("close", (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        rejectPromise(new Error(`FFmpeg timed out after ${Math.round(timeoutMs / 1000)}s`));
+        return;
+      }
       if (code !== 0) {
         rejectPromise(new Error(`FFmpeg exited (${code}): ${stderr.slice(-500).trim()}`));
         return;
@@ -1638,26 +1662,32 @@ export async function renderMultiTakeVideo(params: {
   // Ensure every unique raw clip referenced is locally readable
   const resolvedLocalClips = new Map<string, { localPath: string; isTemporary: boolean }>();
   const scratch = getScratchDir();
-  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const stamp = randomUUID();
   const outMp4Path = join(scratch, `mashup-${stamp}.mp4`);
   const outThumbPath = join(scratch, `mashup-thumb-${stamp}.jpg`);
+  const drawtextTempFiles: string[] = [];
 
   try {
     for (const seg of params.recipe.segments) {
       if (resolvedLocalClips.has(seg.clipId)) continue;
       const source = params.clipsById.get(seg.clipId);
       if (!source) throw new Error(`Missing clip source for ${seg.clipId}`);
-      const loc = existsSync(source)
-        ? { localPath: source, isTemporary: false }
-        : await ensureLocalMediaFile(source);
+      const loc =
+        isWithinManagedMediaDirs(source) && existsSync(source)
+          ? { localPath: source, isTemporary: false }
+          : await ensureLocalMediaFile(source);
       resolvedLocalClips.set(seg.clipId, loc);
     }
 
-    const { videoFilter, audioFilter, durationSec } = buildSingleTakeFiltergraph(params.recipe, {
-      width,
-      height,
-      fps,
-    });
+    const { videoFilter, audioFilter, durationSec, tempFiles } = buildSingleTakeFiltergraph(
+      params.recipe,
+      {
+        width,
+        height,
+        fps,
+      },
+    );
+    drawtextTempFiles.push(...tempFiles);
 
     // Quantize cumulative cut boundaries onto the exact constant-fps frame grid so each
     // segment emits an exact integer frameCount and cuts never drift behind the master audio.
@@ -1804,6 +1834,7 @@ export async function renderMultiTakeVideo(params: {
       durationSec,
     };
   } finally {
+    cleanupTempFiles(drawtextTempFiles);
     for (const p of [outMp4Path, outThumbPath]) {
       if (existsSync(p)) {
         try {
@@ -1929,15 +1960,15 @@ export async function renderCustomCoverFrame(params: {
   titleText?: string;
   outputSlug: string;
 }): Promise<{ storageKey: string; url: string; offsetSec: number }> {
-  const localVideo = existsSync(params.videoStorageKeyOrPath)
-    ? { localPath: params.videoStorageKeyOrPath, isTemporary: false }
-    : await ensureLocalMediaFile(params.videoStorageKeyOrPath);
+  const localVideo =
+    isWithinManagedMediaDirs(params.videoStorageKeyOrPath) &&
+    existsSync(params.videoStorageKeyOrPath)
+      ? { localPath: params.videoStorageKeyOrPath, isTemporary: false }
+      : await ensureLocalMediaFile(params.videoStorageKeyOrPath);
 
   const scratch = getScratchDir();
-  const outThumbPath = join(
-    scratch,
-    `custom-cover-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.jpg`,
-  );
+  const outThumbPath = join(scratch, `custom-cover-${randomUUID()}.jpg`);
+  const drawtextTempFiles: string[] = [];
 
   try {
     const safeOffset = Math.max(0, Number(params.offsetSec.toFixed(3)));
@@ -1947,14 +1978,14 @@ export async function renderCustomCoverFrame(params: {
       const lines = wrapHookOverlayLines(cleanTitle, 22);
       if (lines.length > 0) {
         const fontFile = findDrawtextFontFile();
-        const fontArg = fontFile ? `fontfile='${fontFile.replaceAll(":", "\\:")}':` : "";
+        const fontArg = fontFile ? `fontfile='${escapeFfmpegFilterPath(fontFile)}':` : "";
         const fontSize = lines.length > 1 ? 52 : 60;
         const lineStepPx = Math.round(fontSize * 1.42);
         const startY = lines.length > 1 ? "h*0.44" : "h*0.47";
         lines.forEach((line, idx) => {
-          const escaped = escapeDrawtext(line);
+          const { arg: textFileArg } = createSafeDrawtextFileArg(line, drawtextTempFiles);
           vfParts.push(
-            `drawtext=${fontArg}text='${escaped}':fontcolor=white:fontsize=${fontSize}:` +
+            `drawtext=${fontArg}${textFileArg}:fontcolor=white:fontsize=${fontSize}:` +
               `borderw=2:bordercolor=black@0.7:shadowcolor=black@0.8:shadowx=2:shadowy=3:` +
               `box=1:boxcolor=0x130e24@0.76:boxborderw=24:` +
               `x=(w-text_w)/2:y=${startY}+${idx * lineStepPx}`,
@@ -1994,6 +2025,7 @@ export async function renderCustomCoverFrame(params: {
       offsetSec: safeOffset,
     };
   } finally {
+    cleanupTempFiles(drawtextTempFiles);
     if (existsSync(outThumbPath)) {
       try {
         unlinkSync(outThumbPath);
@@ -2029,21 +2061,28 @@ export async function renderSingleTakeVideo(params: {
     throw new Error("Edit recipe contains no video segment to render.");
   }
 
-  const clipLocal = existsSync(params.rawClipStorageKeyOrPath)
-    ? { localPath: params.rawClipStorageKeyOrPath, isTemporary: false }
-    : await ensureLocalMediaFile(params.rawClipStorageKeyOrPath);
+  const clipLocal =
+    isWithinManagedMediaDirs(params.rawClipStorageKeyOrPath) &&
+    existsSync(params.rawClipStorageKeyOrPath)
+      ? { localPath: params.rawClipStorageKeyOrPath, isTemporary: false }
+      : await ensureLocalMediaFile(params.rawClipStorageKeyOrPath);
 
   const scratch = getScratchDir();
-  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const stamp = randomUUID();
   const outMp4Path = join(scratch, `render-${stamp}.mp4`);
   const outThumbPath = join(scratch, `thumb-${stamp}.jpg`);
+  const drawtextTempFiles: string[] = [];
 
   try {
-    const { videoFilter, audioFilter, durationSec } = buildSingleTakeFiltergraph(params.recipe, {
-      width: params.width,
-      height: params.height,
-      fps: params.fps,
-    });
+    const { videoFilter, audioFilter, durationSec, tempFiles } = buildSingleTakeFiltergraph(
+      params.recipe,
+      {
+        width: params.width,
+        height: params.height,
+        fps: params.fps,
+      },
+    );
+    drawtextTempFiles.push(...tempFiles);
 
     // 1. Render vertical H.264 + direct master AAC
     await runFfmpeg([
@@ -2146,6 +2185,7 @@ export async function renderSingleTakeVideo(params: {
       durationSec,
     };
   } finally {
+    cleanupTempFiles(drawtextTempFiles);
     for (const p of [outMp4Path, outThumbPath]) {
       if (existsSync(p)) {
         try {

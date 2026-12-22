@@ -5,14 +5,17 @@ import type {
   BrollVibeTag,
   CampaignType,
   ColorGradePreset,
+  ContentMode,
   ContentPillar,
   IdeaCategory,
   IdeaDifficulty,
+  OrganizationKind,
   PerformanceRating,
   PlatformDeliveries,
   PostStatus,
   PublishablePlatform,
   SocialPlatform,
+  WorkspaceKind,
 } from "@lilsbd/db/schema";
 
 // ============================================================================
@@ -34,6 +37,61 @@ export const getStudioDashboardServerFn = createServerFn({ method: "GET" }).hand
 });
 
 // ============================================================================
+// 2B. Multi-Tenant Workspaces & Guided Onboarding
+// ============================================================================
+
+export const createWorkspaceServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      name: z.string().min(1).max(80),
+      kind: z.enum(["artist", "creator", "label_roster"]).optional(),
+      primaryGenre: z.string().max(80).optional(),
+      brandVoice: z.string().max(400).optional(),
+      defaultContentMode: z.enum(["music", "creator_brand"]).optional(),
+      defaultBioLink: z.string().max(240).optional(),
+      organizationKind: z.enum(["solo_artist", "label", "agency"]).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { createWorkspaceImpl } = await import("./socials.server");
+    return createWorkspaceImpl({
+      ...data,
+      kind: data.kind as WorkspaceKind | undefined,
+      defaultContentMode: data.defaultContentMode as ContentMode | undefined,
+      organizationKind: data.organizationKind as OrganizationKind | undefined,
+    });
+  });
+
+export const switchWorkspaceServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ workspaceId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { switchWorkspaceImpl } = await import("./socials.server");
+    return switchWorkspaceImpl(data);
+  });
+
+export const completeOnboardingServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      stageName: z.string().min(1).max(80),
+      genre: z.string().min(1).max(80),
+      tagline: z.string().max(240).optional(),
+      brandVoice: z.string().max(400).optional(),
+      defaultBioLink: z.string().max(240).optional(),
+      defaultContentMode: z.enum(["music", "creator_brand"]).optional(),
+      organizationKind: z.enum(["solo_artist", "label", "agency"]).optional(),
+      timezone: z.string().max(80).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { completeOnboardingImpl } = await import("./socials.server");
+    return completeOnboardingImpl({
+      ...data,
+      defaultContentMode: data.defaultContentMode as ContentMode | undefined,
+      organizationKind: data.organizationKind as OrganizationKind | undefined,
+    });
+  });
+
+// ============================================================================
 // 3. Producer Profile, Connected Social Accounts & Catalog Mutations
 // ============================================================================
 
@@ -41,6 +99,8 @@ const updateProfileSchema = z.object({
   stageName: z.string().min(1),
   genre: z.string().min(1),
   tagline: z.string(),
+  brandVoice: z.string().max(500).optional(),
+  defaultContentMode: z.enum(["music", "creator_brand"]).optional(),
   primaryLanguage: z.enum(["en", "fr", "bilingual"]),
   defaultBioLink: z.string(),
   weeklyPostTarget: z.number().int().min(1).max(21),
@@ -61,7 +121,7 @@ const updateProfileSchema = z.object({
   audioHeadroomDb: z.number().min(-6).max(0).optional(),
   rawRetentionDays: z.number().int().min(1).max(90).optional(),
   renderedRetentionDays: z.number().int().min(7).max(3650).optional(),
-  storageCapGb: z.number().int().min(1).max(500).optional(),
+  storageCapGb: z.number().int().min(1).max(2000).optional(),
   geminiModel: z.string().optional(),
   discordWebhookUrl: z.string().optional(),
 });
@@ -103,6 +163,9 @@ export const createAutopilotDraftServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
       catalogItemId: z.string().nullable().optional(),
+      contentMode: z.enum(["music", "creator_brand"]).optional(),
+      creatorNotes: z.string().max(600).optional(),
+      useAiCopy: z.boolean().optional(),
       title: z.string().optional(),
       videoUrl: z.string().min(1),
       videoFileName: z.string().nullable().optional(),
@@ -117,6 +180,7 @@ export const createAutopilotDraftServerFn = createServerFn({ method: "POST" })
     const { createAutopilotDraftImpl } = await import("./socials.server");
     return createAutopilotDraftImpl({
       ...data,
+      contentMode: data.contentMode as ContentMode | undefined,
       platforms: data.platforms as PublishablePlatform[] | undefined,
     });
   });
@@ -1036,3 +1100,212 @@ export const publishPromoStoryToInstagramServerFn = createServerFn({ method: "PO
     const { publishPromoStoryToInstagramImpl } = await import("./socials.server");
     return publishPromoStoryToInstagramImpl(data);
   });
+
+// ============================================================================
+// 11. Phase 3 — Notifications, Approval Links, Analytics, Bulk Queue/Vault & PLG
+// ============================================================================
+
+export const markNotificationReadServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      notificationId: z.string().optional(),
+      markAll: z.boolean().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { markNotificationReadImpl } = await import("./socials.server");
+    return markNotificationReadImpl(data);
+  });
+
+export const bulkShiftAutopilotQueueServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      shiftDays: z.number().int().min(-30).max(30),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { bulkShiftAutopilotQueueImpl } = await import("./socials.server");
+    return bulkShiftAutopilotQueueImpl(data);
+  });
+
+export const bulkUpdateBrollClipsServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      clipIds: z.array(z.string().min(1)).min(1).max(100),
+      addTag: z
+        .enum(["rave", "studio", "dark_night", "performance", "crowd", "behind_the_scenes"])
+        .optional(),
+      energyLevel: z.enum(["high", "medium", "low"]).optional(),
+      deleteAll: z.boolean().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { bulkUpdateBrollClipsImpl } = await import("./socials.server");
+    return bulkUpdateBrollClipsImpl(data);
+  });
+
+export const createReviewLinkServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      postId: z.string().min(1),
+      label: z.string().max(120).optional(),
+      allowApproval: z.boolean().optional(),
+      expiresInDays: z.number().int().min(1).max(90).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { createReviewLinkImpl } = await import("./socials.server");
+    return createReviewLinkImpl(data);
+  });
+
+export const revokeReviewLinkServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ linkId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { revokeReviewLinkImpl } = await import("./socials.server");
+    return revokeReviewLinkImpl(data);
+  });
+
+export const getPublicReviewLinkServerFn = createServerFn({ method: "GET" })
+  .validator(z.object({ token: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { getPublicReviewLinkImpl } = await import("./socials.server");
+    return getPublicReviewLinkImpl(data);
+  });
+
+export const submitPublicReviewCommentServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      token: z.string().min(1),
+      authorName: z.string().min(1).max(80),
+      body: z.string().max(1200).default(""),
+      timestampSec: z.number().min(0).nullable().optional(),
+      decision: z.enum(["comment", "approved", "changes_requested"]).optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { submitPublicReviewCommentImpl } = await import("./socials.server");
+    return submitPublicReviewCommentImpl(data);
+  });
+
+export const getAnalyticsGrowthDashboardServerFn = createServerFn({ method: "GET" }).handler(
+  async () => {
+    const { getAnalyticsGrowthDashboardImpl } = await import("./socials.server");
+    return getAnalyticsGrowthDashboardImpl();
+  },
+);
+
+export const recordManualPostMetricsServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      postId: z.string().min(1),
+      platform: z.enum([
+        "instagram_reels",
+        "instagram_carousel",
+        "instagram_story",
+        "tiktok",
+        "youtube_shorts",
+      ]),
+      views: z.number().int().min(0),
+      likes: z.number().int().min(0).optional(),
+      comments: z.number().int().min(0).optional(),
+      shares: z.number().int().min(0).optional(),
+      saves: z.number().int().min(0).optional(),
+      completionRatePct: z.number().min(0).max(100).nullable().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { recordManualPostMetricsImpl } = await import("./socials.server");
+    return recordManualPostMetricsImpl({
+      ...data,
+      platform: data.platform as SocialPlatform,
+    });
+  });
+
+export const syncWorkspaceAnalyticsServerFn = createServerFn({ method: "POST" }).handler(
+  async () => {
+    const { syncWorkspaceAnalyticsImpl } = await import("./socials.server");
+    return syncWorkspaceAnalyticsImpl();
+  },
+);
+
+// ============================================================================
+// 12. Phase 4 — Stripe Billing, Developer API Keys, Webhooks & Compliance Export
+// ============================================================================
+
+export const getDeveloperBillingPanelServerFn = createServerFn({ method: "GET" }).handler(
+  async () => {
+    const { getDeveloperBillingPanelImpl } = await import("./socials.server");
+    return getDeveloperBillingPanelImpl();
+  },
+);
+
+export const createStripeCheckoutServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ planTier: z.enum(["creator_pro", "label_studio"]) }))
+  .handler(async ({ data }) => {
+    const { createStripeCheckoutImpl } = await import("./socials.server");
+    return createStripeCheckoutImpl(data);
+  });
+
+export const createStripePortalServerFn = createServerFn({ method: "POST" }).handler(async () => {
+  const { createStripePortalImpl } = await import("./socials.server");
+  return createStripePortalImpl();
+});
+
+export const createApiKeyServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      name: z.string().min(1).max(80),
+      scopes: z
+        .array(z.enum(["posts:read", "posts:write", "analytics:read", "vault:read", "webhooks:manage"]))
+        .min(1),
+      expiresInDays: z.number().int().min(1).max(365).nullable().optional(),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { createApiKeyImpl } = await import("./socials.server");
+    return createApiKeyImpl(data);
+  });
+
+export const revokeApiKeyServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ keyId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { revokeApiKeyImpl } = await import("./socials.server");
+    return revokeApiKeyImpl(data);
+  });
+
+export const createOutboundWebhookServerFn = createServerFn({ method: "POST" })
+  .validator(
+    z.object({
+      label: z.string().min(1).max(80),
+      url: z.string().url(),
+      events: z
+        .array(
+          z.enum([
+            "render.completed",
+            "render.failed",
+            "post.published",
+            "post.approved",
+            "review.commented",
+          ]),
+        )
+        .min(1),
+    }),
+  )
+  .handler(async ({ data }) => {
+    const { createOutboundWebhookImpl } = await import("./socials.server");
+    return createOutboundWebhookImpl(data);
+  });
+
+export const deleteOutboundWebhookServerFn = createServerFn({ method: "POST" })
+  .validator(z.object({ webhookId: z.string().min(1) }))
+  .handler(async ({ data }) => {
+    const { deleteOutboundWebhookImpl } = await import("./socials.server");
+    return deleteOutboundWebhookImpl(data);
+  });
+
+export const exportComplianceBundleServerFn = createServerFn({ method: "POST" }).handler(
+  async () => {
+    const { exportComplianceBundleImpl } = await import("./socials.server");
+    return exportComplianceBundleImpl();
+  },
+);

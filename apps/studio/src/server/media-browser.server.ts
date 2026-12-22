@@ -100,7 +100,7 @@ function getMediaKind(contentType: string): StorageMediaKind {
 }
 
 function stripGeneratedKeyPrefix(fileName: string): string {
-  const cleaned = fileName.replace(/^\d{10,15}-[a-z0-9]{4,8}-/, "");
+  const cleaned = fileName.replace(/^\d{10,15}-[a-z0-9]{4,16}-/, "");
   return cleaned || fileName;
 }
 

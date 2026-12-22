@@ -4,13 +4,15 @@ import type {
   ReleasesSection,
   SettingsSection,
 } from "#/containers/socials/social-constants";
+import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 
 export const Route = createFileRoute("/socials/queue")({
+  pendingComponent: StudioPageSkeleton,
   head: () => ({
     meta: [
-      { title: "Autopilot Queue · LIL SBD Studio" },
+      { title: "Autopilot Queue · Social Autopilot Studio" },
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),

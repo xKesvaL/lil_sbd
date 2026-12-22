@@ -11,6 +11,7 @@ type DrizzleDb = ReturnType<typeof drizzlePostgres<typeof schema>>;
 
 const globalForDb = globalThis as unknown as {
   __lilSbdDb?: DrizzleDb;
+  __lilSbdPgClient?: ReturnType<typeof postgres>;
   __lilSbdSchemaInitPromise?: Promise<void>;
 };
 
@@ -31,9 +32,20 @@ function createDatabaseConnection(): DrizzleDb {
   if (hasRemoteDatabaseUrl()) {
     const client = postgres(process.env.DATABASE_URL!, {
       prepare: false,
-      max: 10,
+      max: Number(process.env.DB_POOL_MAX ?? "10") || 10,
+      idle_timeout: 20,
+      max_lifetime: 60 * 30,
+      connect_timeout: 10,
+      onnotice: () => {},
     });
+    globalForDb.__lilSbdPgClient = client;
     return drizzlePostgres(client, { schema });
+  }
+
+  if (process.env.NODE_ENV === "production" && process.env.ALLOW_LOCAL_PGLITE !== "true") {
+    throw new Error(
+      "DATABASE_URL is not configured for production. Set DATABASE_URL to your Postgres instance (or explicitly set ALLOW_LOCAL_PGLITE=true for single-node local testing).",
+    );
   }
 
   const dataDir = process.env.SOCIAL_DATA_DIR?.trim() || ".data";
@@ -44,10 +56,7 @@ function createDatabaseConnection(): DrizzleDb {
 }
 
 export const db: DrizzleDb = globalForDb.__lilSbdDb ?? createDatabaseConnection();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForDb.__lilSbdDb = db;
-}
+globalForDb.__lilSbdDb = db;
 
 const BOOTSTRAP_DDL = `
 CREATE TABLE IF NOT EXISTS "user" (
@@ -96,16 +105,99 @@ CREATE TABLE IF NOT EXISTS "verification" (
   "updated_at" timestamp DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS "organizations" (
+  "id" text PRIMARY KEY NOT NULL,
+  "name" text NOT NULL,
+  "slug" text NOT NULL UNIQUE,
+  "kind" text DEFAULT 'solo_artist' NOT NULL,
+  "owner_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "plan_tier" text DEFAULT 'free' NOT NULL,
+  "subscription_status" text DEFAULT 'active' NOT NULL,
+  "stripe_customer_id" text,
+  "stripe_subscription_id" text,
+  "billing_period_end" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "workspaces" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "owner_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "name" text NOT NULL,
+  "slug" text NOT NULL,
+  "kind" text DEFAULT 'artist' NOT NULL,
+  "avatar_url" text,
+  "primary_genre" text DEFAULT 'Electronic / Pop' NOT NULL,
+  "brand_voice" text DEFAULT '' NOT NULL,
+  "bpm_min" integer DEFAULT 65 NOT NULL,
+  "bpm_max" integer DEFAULT 240 NOT NULL,
+  "default_content_mode" text DEFAULT 'music' NOT NULL,
+  "is_personal_default" boolean DEFAULT false NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "workspace_memberships" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "role" text DEFAULT 'owner' NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "usage_events" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "event_type" text NOT NULL,
+  "quantity" double precision DEFAULT 1 NOT NULL,
+  "unit" text DEFAULT 'count' NOT NULL,
+  "metadata" jsonb DEFAULT '{}'::jsonb NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "audit_logs" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "actor_user_id" text REFERENCES "user"("id") ON DELETE SET NULL,
+  "action" text NOT NULL,
+  "resource_type" text NOT NULL,
+  "resource_id" text,
+  "metadata" jsonb DEFAULT '{}'::jsonb NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "media_objects" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "storage_key" text NOT NULL UNIQUE,
+  "namespace" text NOT NULL,
+  "file_name" text NOT NULL,
+  "mime_type" text DEFAULT 'application/octet-stream' NOT NULL,
+  "size_bytes" bigint DEFAULT 0 NOT NULL,
+  "sha256" text,
+  "s3_upload_id" text,
+  "lifecycle_tier" text DEFAULT 'hot' NOT NULL,
+  "status" text DEFAULT 'ready' NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS "artist_profiles" (
   "id" text PRIMARY KEY NOT NULL,
-  "user_id" text NOT NULL UNIQUE REFERENCES "user"("id") ON DELETE CASCADE,
-  "stage_name" text DEFAULT 'LIL SBD' NOT NULL,
-  "genre" text DEFAULT 'Uptempo Hardcore / Hard Dance' NOT NULL,
-  "tagline" text DEFAULT 'Zaag-driven uptempo hardcore that still feels like music.' NOT NULL,
-  "primary_language" text DEFAULT 'bilingual' NOT NULL,
-  "default_bio_link" text DEFAULT 'https://lilsbd.com' NOT NULL,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "stage_name" text DEFAULT 'New Artist' NOT NULL,
+  "genre" text DEFAULT 'Electronic / Pop' NOT NULL,
+  "tagline" text DEFAULT '' NOT NULL,
+  "primary_language" text DEFAULT 'en' NOT NULL,
+  "default_bio_link" text DEFAULT '' NOT NULL,
   "weekly_post_target" integer DEFAULT 5 NOT NULL,
-  "target_platforms" jsonb DEFAULT '["instagram_reels","tiktok","youtube_shorts","instagram_carousel","instagram_story"]'::jsonb NOT NULL,
+  "target_platforms" jsonb DEFAULT '["instagram_reels","tiktok","youtube_shorts"]'::jsonb NOT NULL,
   "created_at" timestamp DEFAULT now() NOT NULL,
   "updated_at" timestamp DEFAULT now() NOT NULL
 );
@@ -240,7 +332,12 @@ ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "platform_copy" jsonb DEFAUL
 ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "auto_first_comment" boolean DEFAULT true NOT NULL;
 ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "first_comment_text" text DEFAULT '' NOT NULL;
 
-ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "timezone" text DEFAULT 'Europe/Paris' NOT NULL;
+ALTER TABLE "artist_profiles" DROP CONSTRAINT IF EXISTS "artist_profiles_user_id_key";
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "brand_voice" text DEFAULT '' NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_content_mode" text DEFAULT 'music' NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "onboarding_completed_at" timestamp;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "timezone" text DEFAULT 'UTC' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_days" jsonb DEFAULT '[1,3,5,0]'::jsonb NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_time" text DEFAULT '18:00' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "avoid_consecutive_track" boolean DEFAULT true NOT NULL;
@@ -325,10 +422,6 @@ CREATE TABLE IF NOT EXISTS "social_broll_clips" (
   "updated_at" timestamp DEFAULT now() NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS "background_jobs_status_run_after_idx" ON "background_jobs" ("status", "run_after");
-CREATE INDEX IF NOT EXISTS "social_raw_clips_post_id_idx" ON "social_raw_clips" ("post_id");
-CREATE INDEX IF NOT EXISTS "social_broll_clips_user_id_idx" ON "social_broll_clips" ("user_id");
-
 CREATE TABLE IF NOT EXISTS "hashtag_presets" (
   "id" text PRIMARY KEY NOT NULL,
   "user_id" text REFERENCES "user"("id") ON DELETE CASCADE,
@@ -339,23 +432,200 @@ CREATE TABLE IF NOT EXISTS "hashtag_presets" (
   "created_at" timestamp DEFAULT now() NOT NULL
 );
 
-DELETE FROM "social_posts" WHERE "id" LIKE 'post-starter-%';
-DELETE FROM "idea_templates" WHERE "is_system" = true OR "id" LIKE 'sys-idea-%';
-DELETE FROM "hashtag_presets" WHERE "is_system" = true OR "id" LIKE 'sys-tags-%';
-DELETE FROM "artist_catalog_items" WHERE "id" LIKE 'cat-%-course-%';
-DELETE FROM "artist_catalog_items" WHERE "id" LIKE 'cat-%' AND "id" NOT LIKE 'cat-sync-%' AND "id" !~ '^cat-.*-[0-9]{13}$';
+ALTER TABLE "social_connections" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "release_campaigns" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "social_posts" ADD COLUMN IF NOT EXISTS "content_mode" text DEFAULT 'music' NOT NULL;
+ALTER TABLE "social_raw_clips" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "social_broll_clips" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+ALTER TABLE "background_jobs" ADD COLUMN IF NOT EXISTS "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE;
+
+CREATE UNIQUE INDEX IF NOT EXISTS "workspace_memberships_workspace_user_uidx" ON "workspace_memberships" ("workspace_id", "user_id");
+CREATE INDEX IF NOT EXISTS "organizations_owner_user_idx" ON "organizations" ("owner_user_id");
+CREATE INDEX IF NOT EXISTS "workspaces_org_idx" ON "workspaces" ("organization_id");
+CREATE INDEX IF NOT EXISTS "workspaces_owner_idx" ON "workspaces" ("owner_user_id");
+CREATE INDEX IF NOT EXISTS "workspace_memberships_user_idx" ON "workspace_memberships" ("user_id");
+CREATE UNIQUE INDEX IF NOT EXISTS "artist_profiles_workspace_uidx" ON "artist_profiles" ("workspace_id");
+CREATE INDEX IF NOT EXISTS "artist_profiles_user_idx" ON "artist_profiles" ("user_id");
+CREATE INDEX IF NOT EXISTS "usage_events_org_type_created_idx" ON "usage_events" ("organization_id", "event_type", "created_at");
+CREATE INDEX IF NOT EXISTS "usage_events_workspace_created_idx" ON "usage_events" ("workspace_id", "created_at");
+CREATE INDEX IF NOT EXISTS "audit_logs_workspace_created_idx" ON "audit_logs" ("workspace_id", "created_at");
+CREATE INDEX IF NOT EXISTS "audit_logs_actor_created_idx" ON "audit_logs" ("actor_user_id", "created_at");
+CREATE INDEX IF NOT EXISTS "media_objects_workspace_ns_created_idx" ON "media_objects" ("workspace_id", "namespace", "created_at");
+CREATE INDEX IF NOT EXISTS "media_objects_user_created_idx" ON "media_objects" ("user_id", "created_at");
+CREATE INDEX IF NOT EXISTS "media_objects_sha256_idx" ON "media_objects" ("sha256");
+CREATE INDEX IF NOT EXISTS "social_connections_workspace_platform_idx" ON "social_connections" ("workspace_id", "platform");
+CREATE INDEX IF NOT EXISTS "artist_catalog_items_workspace_release_idx" ON "artist_catalog_items" ("workspace_id", "release_date");
+CREATE INDEX IF NOT EXISTS "release_campaigns_workspace_release_idx" ON "release_campaigns" ("workspace_id", "release_date");
+CREATE INDEX IF NOT EXISTS "social_posts_workspace_sort_created_idx" ON "social_posts" ("workspace_id", "sort_order", "created_at");
+CREATE INDEX IF NOT EXISTS "social_raw_clips_workspace_idx" ON "social_raw_clips" ("workspace_id");
+CREATE INDEX IF NOT EXISTS "social_broll_clips_workspace_idx" ON "social_broll_clips" ("workspace_id");
+CREATE INDEX IF NOT EXISTS "background_jobs_workspace_created_idx" ON "background_jobs" ("workspace_id", "created_at");
+
+CREATE INDEX IF NOT EXISTS "session_user_id_idx" ON "session" ("user_id");
+CREATE INDEX IF NOT EXISTS "session_expires_at_idx" ON "session" ("expires_at");
+CREATE INDEX IF NOT EXISTS "account_user_id_idx" ON "account" ("user_id");
+CREATE INDEX IF NOT EXISTS "verification_identifier_idx" ON "verification" ("identifier");
+CREATE INDEX IF NOT EXISTS "social_connections_user_platform_idx" ON "social_connections" ("user_id", "platform");
+CREATE INDEX IF NOT EXISTS "artist_catalog_items_user_release_idx" ON "artist_catalog_items" ("user_id", "release_date");
+CREATE INDEX IF NOT EXISTS "release_campaigns_user_release_idx" ON "release_campaigns" ("user_id", "release_date");
+CREATE INDEX IF NOT EXISTS "idea_templates_user_created_idx" ON "idea_templates" ("user_id", "created_at");
+CREATE INDEX IF NOT EXISTS "hashtag_presets_user_name_idx" ON "hashtag_presets" ("user_id", "name");
+CREATE INDEX IF NOT EXISTS "social_posts_user_sort_created_idx" ON "social_posts" ("user_id", "sort_order", "created_at");
+CREATE INDEX IF NOT EXISTS "social_posts_autopilot_due_idx" ON "social_posts" ("auto_publish", "review_status", "status", "scheduled_for");
+CREATE INDEX IF NOT EXISTS "social_posts_campaign_id_idx" ON "social_posts" ("campaign_id");
+CREATE INDEX IF NOT EXISTS "social_posts_catalog_item_id_idx" ON "social_posts" ("catalog_item_id");
+CREATE INDEX IF NOT EXISTS "background_jobs_status_run_after_idx" ON "background_jobs" ("status", "run_after");
+CREATE INDEX IF NOT EXISTS "background_jobs_user_created_idx" ON "background_jobs" ("user_id", "created_at");
+CREATE INDEX IF NOT EXISTS "social_raw_clips_post_id_idx" ON "social_raw_clips" ("post_id");
+CREATE INDEX IF NOT EXISTS "social_raw_clips_user_id_idx" ON "social_raw_clips" ("user_id");
+CREATE INDEX IF NOT EXISTS "social_raw_clips_storage_key_idx" ON "social_raw_clips" ("storage_key");
+CREATE INDEX IF NOT EXISTS "social_broll_clips_user_id_idx" ON "social_broll_clips" ("user_id");
+CREATE INDEX IF NOT EXISTS "social_broll_clips_storage_key_idx" ON "social_broll_clips" ("storage_key");
+
+CREATE TABLE IF NOT EXISTS "notifications" (
+  "id" text PRIMARY KEY NOT NULL,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "category" text DEFAULT 'job_done' NOT NULL,
+  "title" text NOT NULL,
+  "body" text DEFAULT '' NOT NULL,
+  "href" text,
+  "read_at" timestamp,
+  "metadata" jsonb,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "review_links" (
+  "id" text PRIMARY KEY NOT NULL,
+  "token" text NOT NULL UNIQUE,
+  "post_id" text NOT NULL REFERENCES "social_posts"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "created_by_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "label" text DEFAULT 'Client / Label Review' NOT NULL,
+  "allow_approval" boolean DEFAULT true NOT NULL,
+  "expires_at" timestamp,
+  "revoked_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "review_comments" (
+  "id" text PRIMARY KEY NOT NULL,
+  "post_id" text NOT NULL REFERENCES "social_posts"("id") ON DELETE CASCADE,
+  "review_link_id" text REFERENCES "review_links"("id") ON DELETE SET NULL,
+  "author_name" text NOT NULL,
+  "author_role" text DEFAULT 'reviewer' NOT NULL,
+  "timestamp_sec" double precision,
+  "body" text NOT NULL,
+  "decision" text DEFAULT 'comment' NOT NULL,
+  "resolved_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "post_metrics_snapshots" (
+  "id" text PRIMARY KEY NOT NULL,
+  "post_id" text NOT NULL REFERENCES "social_posts"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "platform" text NOT NULL,
+  "views" integer DEFAULT 0 NOT NULL,
+  "likes" integer DEFAULT 0 NOT NULL,
+  "comments" integer DEFAULT 0 NOT NULL,
+  "shares" integer DEFAULT 0 NOT NULL,
+  "saves" integer DEFAULT 0 NOT NULL,
+  "watch_time_sec" double precision,
+  "completion_rate_pct" double precision,
+  "captured_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "referral_codes" (
+  "id" text PRIMARY KEY NOT NULL,
+  "code" text NOT NULL UNIQUE,
+  "organization_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "owner_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "signups_count" integer DEFAULT 0 NOT NULL,
+  "credits_awarded" integer DEFAULT 0 NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "notifications_user_created_idx" ON "notifications" ("user_id", "created_at");
+CREATE INDEX IF NOT EXISTS "notifications_workspace_read_idx" ON "notifications" ("workspace_id", "read_at");
+CREATE INDEX IF NOT EXISTS "review_links_post_idx" ON "review_links" ("post_id");
+CREATE INDEX IF NOT EXISTS "review_links_workspace_idx" ON "review_links" ("workspace_id");
+CREATE INDEX IF NOT EXISTS "review_comments_post_created_idx" ON "review_comments" ("post_id", "created_at");
+CREATE INDEX IF NOT EXISTS "post_metrics_workspace_captured_idx" ON "post_metrics_snapshots" ("workspace_id", "captured_at");
+CREATE INDEX IF NOT EXISTS "post_metrics_post_platform_idx" ON "post_metrics_snapshots" ("post_id", "platform", "captured_at");
+CREATE INDEX IF NOT EXISTS "referral_codes_org_idx" ON "referral_codes" ("organization_id");
+
+CREATE TABLE IF NOT EXISTS "api_keys" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "created_by_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "name" text NOT NULL,
+  "key_prefix" text NOT NULL,
+  "key_hash" text NOT NULL UNIQUE,
+  "scopes" jsonb DEFAULT '["posts:read","analytics:read"]'::jsonb NOT NULL,
+  "last_used_at" timestamp,
+  "expires_at" timestamp,
+  "revoked_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "outbound_webhooks" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text NOT NULL REFERENCES "organizations"("id") ON DELETE CASCADE,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "created_by_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "label" text DEFAULT 'Webhook' NOT NULL,
+  "url" text NOT NULL,
+  "secret" text NOT NULL,
+  "events" jsonb DEFAULT '["post.published","render.completed"]'::jsonb NOT NULL,
+  "active" boolean DEFAULT true NOT NULL,
+  "consecutive_failures" integer DEFAULT 0 NOT NULL,
+  "last_delivered_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "webhook_deliveries" (
+  "id" text PRIMARY KEY NOT NULL,
+  "webhook_id" text NOT NULL REFERENCES "outbound_webhooks"("id") ON DELETE CASCADE,
+  "workspace_id" text REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "event_type" text NOT NULL,
+  "status_code" integer,
+  "success" boolean DEFAULT false NOT NULL,
+  "duration_ms" integer DEFAULT 0 NOT NULL,
+  "error" text,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "api_keys_workspace_idx" ON "api_keys" ("workspace_id");
+CREATE INDEX IF NOT EXISTS "outbound_webhooks_workspace_active_idx" ON "outbound_webhooks" ("workspace_id", "active");
+CREATE INDEX IF NOT EXISTS "webhook_deliveries_webhook_created_idx" ON "webhook_deliveries" ("webhook_id", "created_at");
 `;
 
 export async function ensureSchemaInitialized(): Promise<void> {
   if (!globalForDb.__lilSbdSchemaInitPromise) {
     globalForDb.__lilSbdSchemaInitPromise = (async () => {
+      // On remote Postgres, execute the idempotent bootstrap DDL in a single round-trip
+      // instead of 110+ sequential WAN queries (~80ms vs ~11s on cold boot).
+      if (globalForDb.__lilSbdPgClient) {
+        await globalForDb.__lilSbdPgClient.unsafe(BOOTSTRAP_DDL);
+        return;
+      }
+
       const statements = BOOTSTRAP_DDL.split(";")
         .map((s) => s.trim())
         .filter(Boolean);
       for (const stmt of statements) {
         await db.execute(sql.raw(stmt));
       }
-    })();
+    })().catch((err) => {
+      // Clear failed promise so a transient boot blip does not permanently brick this replica
+      globalForDb.__lilSbdSchemaInitPromise = undefined;
+      throw err;
+    });
   }
   return globalForDb.__lilSbdSchemaInitPromise;
 }

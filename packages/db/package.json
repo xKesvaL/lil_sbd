@@ -8,9 +8,9 @@
     "./schema": "./src/schema.ts"
   },
   "scripts": {
-    "db:generate": "drizzle-kit generate",
-    "db:push": "drizzle-kit push",
-    "db:studio": "drizzle-kit studio",
+    "db:generate": "bun --env-file=../../.env x drizzle-kit generate",
+    "db:push": "bun --env-file=../../.env x drizzle-kit push",
+    "db:studio": "bun --env-file=../../.env x drizzle-kit studio",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

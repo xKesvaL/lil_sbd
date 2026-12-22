@@ -10,6 +10,7 @@ import {
 import { useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@lilsbd/ui/components/button";
+import { Input } from "@lilsbd/ui/components/input";
 import type { CoverFrameCandidate, TrackAudioAnalysis } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
 import {
@@ -18,6 +19,7 @@ import {
 } from "#/server/socials";
 
 export type SafeZoneMode = "off" | "instagram_reels" | "tiktok" | "youtube_shorts";
+export type SafeZonePlatform = SafeZoneMode;
 
 function formatSec(sec: number): string {
   const s = Math.max(0, Math.round(sec));
@@ -30,12 +32,25 @@ function formatSec(sec: number): string {
  * Semi-transparent 9:16 platform safe-zone overlay rendered directly over the Review video player
  * so you can verify hook text and framing before approving.
  */
-export function SafeZoneOverlay({ mode }: { mode: SafeZoneMode }) {
+export function SafeZoneOverlay({
+  mode,
+  captionPreview,
+  handlePreview,
+}: {
+  mode: SafeZoneMode;
+  captionPreview?: string;
+  handlePreview?: string;
+}) {
   if (mode === "off") return null;
 
   const isIg = mode === "instagram_reels";
   const isTikTok = mode === "tiktok";
   const label = isIg ? "IG Reels" : isTikTok ? "TikTok" : "YT Shorts";
+  const cleanHandle = handlePreview?.trim()
+    ? handlePreview.trim().startsWith("@")
+      ? handlePreview.trim()
+      : `@${handlePreview.trim()}`
+    : null;
 
   return (
     <div
@@ -44,7 +59,7 @@ export function SafeZoneOverlay({ mode }: { mode: SafeZoneMode }) {
     >
       {/* Top chrome bar safe-zone */}
       <div className="absolute inset-x-0 top-0 h-[12%] border-b border-dashed border-amber-400/55 bg-black/35">
-        <span className="absolute top-1.5 left-2 bg-black/70 px-1.5 py-0.5 text-[0.58rem] font-semibold uppercase tracking-wider text-amber-200">
+        <span className="absolute top-1.5 left-2 rounded bg-black/75 px-1.5 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wider text-amber-200">
           {label} Top UI
         </span>
       </div>
@@ -56,29 +71,43 @@ export function SafeZoneOverlay({ mode }: { mode: SafeZoneMode }) {
           isTikTok ? "h-[46%]" : "h-[40%]",
         )}
       >
-        <div className="flex h-full flex-col items-center justify-around py-3 opacity-60">
+        <div className="flex h-full flex-col items-center justify-around py-3 opacity-65">
           <span className="size-4 rounded-full border border-white/60" />
           <span className="size-4 rounded-full border border-white/60" />
           <span className="size-4 rounded-full border border-white/60" />
         </div>
       </div>
 
-      {/* Bottom caption / audio marquee safe-zone (lightened tint so native controls stay legible) */}
+      {/* Bottom caption / audio marquee safe-zone with live drafted copy preview */}
       <div
         className={cn(
-          "absolute inset-x-0 bottom-0 border-t border-dashed border-rose-400/65 bg-black/20",
+          "absolute inset-x-0 bottom-0 flex flex-col justify-between border-t border-dashed border-rose-400/65 bg-gradient-to-t from-black/75 via-black/40 to-black/20 p-2",
           isTikTok ? "h-[24%]" : isIg ? "h-[22%]" : "h-[20%]",
         )}
       >
-        <span className="absolute top-1.5 left-2 bg-black/75 px-1.5 py-0.5 text-[0.58rem] font-semibold uppercase tracking-wider text-rose-200">
+        <span className="w-fit rounded bg-black/75 px-1.5 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wider text-rose-200">
           Captions &amp; Audio Bar
         </span>
+        {cleanHandle || captionPreview?.trim() ? (
+          <div className="max-w-[82%] space-y-0.5 pb-1 text-left">
+            {cleanHandle ? (
+              <p className="truncate text-[0.68rem] font-bold text-white drop-shadow">
+                {cleanHandle}
+              </p>
+            ) : null}
+            {captionPreview?.trim() ? (
+              <p className="line-clamp-2 text-[0.64rem] leading-snug text-white/90 drop-shadow">
+                {captionPreview.trim()}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {/* IG 1:1 Profile Grid Crop Lines */}
       {isIg ? (
         <div className="absolute inset-x-0 top-[21.875%] bottom-[21.875%] border-y border-violet-300/65">
-          <span className="absolute top-1 right-2 bg-violet-950/80 px-1.5 py-0.5 text-[0.55rem] font-semibold uppercase tracking-wider text-violet-200">
+          <span className="absolute top-1 right-2 rounded bg-violet-950/85 px-1.5 py-0.5 text-[0.58rem] font-semibold uppercase tracking-wider text-violet-200">
             1:1 Grid Crop
           </span>
         </div>
@@ -206,7 +235,7 @@ export function WaveformTrimScrubber({
       const origEnd = dragOriginRef.current.startSec + dragOriginRef.current.durationSec;
       const nextStart = Math.max(
         0,
-        Math.min(origEnd - 4, Math.max(origEnd - 35, dragOriginRef.current.startSec + deltaSec)),
+        Math.min(origEnd - 4, Math.max(origEnd - 45, dragOriginRef.current.startSec + deltaSec)),
       );
       onChangeStartSec(Number(nextStart.toFixed(1)));
       onChangeDurationSec(Math.max(4, Math.min(45, Math.round(origEnd - nextStart))));
@@ -514,13 +543,13 @@ export function CoverFramePicker({
       {/* Optional 1:1 Grid-Safe Cover Title */}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
-          <input
+          <Input
             type="text"
             aria-label="Optional cover title text"
             value={coverTitle}
             onChange={(e) => setCoverTitle(e.target.value)}
             placeholder="Optional clean cover title (centered in IG 1:1 grid crop)..."
-            className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+            className="h-8 min-w-44 flex-1 text-xs"
           />
           <Button
             type="button"

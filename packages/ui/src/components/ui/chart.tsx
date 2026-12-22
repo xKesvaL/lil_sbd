@@ -369,3 +369,16 @@ export {
   ChartLegendContent,
   ChartStyle,
 }
+
+export {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Line,
+  LineChart,
+  XAxis,
+  YAxis,
+} from "recharts"

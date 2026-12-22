@@ -30,6 +30,7 @@ function makeTrack(id: string, title: string, dropTimes: number[]): ArtistCatalo
   return {
     id,
     userId: "u-test",
+    workspaceId: "ws-u-test",
     type: "track",
     slug: id,
     title,
@@ -84,6 +85,7 @@ function makeVaultClip(
   return {
     id,
     userId: "u-test",
+    workspaceId: "ws-u-test",
     storageKey: `vault/${id}.mp4`,
     thumbnailUrl: null,
     label: id,
@@ -107,6 +109,8 @@ function makePost(overrides: Partial<SocialPostRecord> & { id: string }): Social
   const now = new Date("2026-10-01T12:00:00Z");
   return {
     userId: "u-test",
+    workspaceId: "ws-u-test",
+    contentMode: "music",
     campaignId: null,
     catalogItemId: null,
     templateId: null,

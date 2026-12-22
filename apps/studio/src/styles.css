@@ -1,3 +1,44 @@
 @import "@lilsbd/ui/styles.css";
 @source "../../../packages/ui/src";
 @source "../../../packages/catalog/src";
+
+/* ============================================================================
+ * Studio SaaS Design Tokens (Scoped to apps/studio; keeps apps/web untouched)
+ * Preserves --primary and --accent purple brand identity from packages/ui.
+ * ============================================================================ */
+:root,
+.dark {
+  color-scheme: dark;
+
+  /* Crisp Linear/Vercel curvature scale (8px cards, 6px inputs/buttons, 10px dialogs) */
+  --radius: 0.5rem;
+
+  /* 4-Step Dark Purple-Tinted Elevation Hierarchy */
+  --background: oklch(0.125 0.008 286);
+  --sidebar: oklch(0.15 0.01 286);
+  --card: oklch(0.18 0.012 286);
+  --popover: oklch(0.215 0.015 286);
+  --muted: oklch(0.22 0.014 286);
+  --secondary: oklch(0.22 0.014 286);
+
+  /* Hairline neutral borders so purple accents glow only with intent */
+  --border: oklch(1 0 0 / 9%);
+  --input: oklch(1 0 0 / 12%);
+  --sidebar-border: oklch(1 0 0 / 8%);
+
+  /* Accessible WCAG AA purple text & focus ring */
+  --ring: oklch(0.68 0.21 293);
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+}
+
+/* Calm, distraction-free Studio canvas (replaces heavy marketing radial blobs) */
+body::before {
+  background:
+    radial-gradient(60% 40% at 15% 0%, oklch(0.52 0.24 293 / 11%) 0%, transparent 70%),
+    radial-gradient(45% 35% at 88% 10%, oklch(0.45 0.22 300 / 7%) 0%, transparent 65%);
+}
+
+/* Consistent focus ring & tabular-nums helpers */
+* {
+  outline-color: oklch(0.68 0.21 293 / 50%);
+}

@@ -66,10 +66,27 @@ export const COMMON_TIMEZONES = [
   "Europe/Amsterdam",
   "Europe/London",
   "Europe/Berlin",
-  "UTC",
+  "Europe/Madrid",
   "America/New_York",
+  "America/Chicago",
+  "America/Denver",
   "America/Los_Angeles",
+  "America/Sao_Paulo",
+  "Asia/Tokyo",
+  "Asia/Seoul",
+  "Asia/Singapore",
+  "Australia/Sydney",
+  "UTC",
 ];
+
+export const STATUS_TONE_CLASSES = {
+  brand: "border-primary/45 bg-primary/15 text-violet-200",
+  success: "border-emerald-500/35 bg-emerald-500/12 text-emerald-300",
+  warning: "border-amber-500/35 bg-amber-500/12 text-amber-200",
+  danger: "border-rose-500/35 bg-rose-500/12 text-rose-200",
+  info: "border-sky-500/35 bg-sky-500/12 text-sky-200",
+  neutral: "border-border bg-muted/50 text-muted-foreground",
+} as const;
 
 export const PUBLISHABLE_PLATFORMS: PublishablePlatform[] = [
   "instagram_reels",
@@ -244,22 +261,22 @@ export const PILLAR_META: Record<
     Icon: IconFlame,
   },
   sound_design_tutorial: {
-    label: "Zaag & Sound Design",
+    label: "Sound Design & Production",
     badgeClass: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300",
     Icon: IconWand,
   },
   behind_the_scenes: {
-    label: "Studio & Stem Breakdown",
+    label: "Studio & Behind the Scenes",
     badgeClass: "border-sky-500/40 bg-sky-500/15 text-sky-300",
     Icon: IconMicrophone2,
   },
   meme_relatable: {
-    label: "Hot Take / A-B Poll",
+    label: "Hot Take / Creator Story",
     badgeClass: "border-orange-500/40 bg-orange-500/15 text-orange-300",
     Icon: IconBolt,
   },
   course_funnel: {
-    label: "Production Workflow",
+    label: "Workflow Breakdown",
     badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     Icon: IconBooks,
   },
@@ -271,15 +288,23 @@ export const PILLAR_META: Record<
 };
 
 export const IDEA_CATEGORY_LABELS: Record<IdeaCategory, string> = {
-  kick_sound_design: "Zaag & Kick Surgery",
-  drop_reaction: "Fakeouts & Drop Switches",
-  gym_hard_edit: "Gym / SBD Heavy Edits",
-  producer_hot_take: "Producer Hot Takes",
+  kick_sound_design: "Sound Design & Production",
+  drop_reaction: "Hooks & Drop Switches",
+  gym_hard_edit: "High-Energy Performance Edits",
+  producer_hot_take: "Artist & Creator Takes",
   course_teaser: "Studio Workflow Clips",
   release_story: "Direct Release Storytelling",
 };
 
-export type SettingsSection = "catalog" | "channels" | "cadence" | "system";
+export type SettingsSection =
+  | "catalog"
+  | "channels"
+  | "cadence"
+  | "storage"
+  | "billing"
+  | "developers"
+  | "compliance"
+  | "system";
 export type ReleasesSection = "tracks" | "rollouts" | "stories" | "links";
 
 export function getStudioTimeZone(timeZone?: string | null): string {
@@ -474,7 +499,7 @@ export const COLOR_GRADE_META: Record<
   midnight_purple: {
     label: "Midnight Purple",
     shortLabel: "Midnight",
-    hint: "Very subtle cool-violet shadows with clean skin highlights (Lil SBD signature)",
+    hint: "Subtle cool-violet shadows with clean skin highlights",
     swatchClass: "bg-violet-400",
   },
   club_tungsten: {
@@ -484,9 +509,9 @@ export const COLOR_GRADE_META: Record<
     swatchClass: "bg-amber-400",
   },
   raw_hard: {
-    label: "Raw Hard",
+    label: "Raw Contrast",
     shortLabel: "Raw",
-    hint: "Crisp micro-contrast & slightly tightened saturation for gritty uptempo clips",
+    hint: "Crisp micro-contrast & tightened saturation for high-energy clips",
     swatchClass: "bg-rose-400",
   },
 };

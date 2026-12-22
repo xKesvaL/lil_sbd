@@ -142,9 +142,10 @@ export interface VideoPolicyInput {
   fps?: number | null;
   durationSec?: number | null;
   codec?: string | null;
+  isHdr?: boolean;
 }
 
-export type NormalizationReason = "resolution" | "frame_rate" | "bitrate" | "codec";
+export type NormalizationReason = "resolution" | "frame_rate" | "bitrate" | "codec" | "hdr_tonemap";
 
 export function estimateTotalBitrate(
   sizeBytes: number,
@@ -186,6 +187,10 @@ export function getVideoNormalizationReasons(
   const codec = normalizeVideoCodecName(meta.codec);
   if (profile.allowedCodecs && codec && !profile.allowedCodecs.includes(codec)) {
     reasons.push("codec");
+  }
+
+  if (meta.isHdr) {
+    reasons.push("hdr_tonemap");
   }
 
   return reasons;

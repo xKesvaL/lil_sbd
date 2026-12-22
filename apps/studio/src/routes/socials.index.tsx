@@ -11,6 +11,7 @@ import type {
   ReleasesSection,
   SettingsSection,
 } from "#/containers/socials/social-constants";
+import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 
@@ -23,10 +24,11 @@ const createSearchSchema = z.object({
 });
 
 export const Route = createFileRoute("/socials/")({
+  pendingComponent: StudioPageSkeleton,
   validateSearch: createSearchSchema,
   head: () => ({
     meta: [
-      { title: "Create & Review · LIL SBD Studio" },
+      { title: "Create & Review · Social Autopilot Studio" },
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),

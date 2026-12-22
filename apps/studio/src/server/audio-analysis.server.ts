@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync, unlinkSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
 import type { TrackAudioAnalysis, TrackDropSection } from "@lilsbd/db/schema";
 import { ensureLocalMediaFile } from "./media-storage.server";
+import { isWithinManagedMediaDirs } from "./security.server";
 import { resolvePublicWebAsset } from "./web-assets.server";
 
 const ANALYSIS_SAMPLE_RATE = 22050;
@@ -907,7 +907,13 @@ function evaluateBpmCandidateOnSlice(
   endFrame: number,
   frameRate: number,
   bpm: number,
-): { score: number; phaseSec: number; evenOddRatio: number } {
+): {
+  score: number;
+  phaseSec: number;
+  evenOddRatio: number;
+  offBeatRatio: number;
+  lowOffBeatRatio: number;
+} {
   const periodFrames = (60 * frameRate) / bpm;
   // Use 48 phase bins across 1 beat (~6–9ms per bin!) for high-precision alignment
   const numBins = 48;
@@ -931,7 +937,7 @@ function evaluateBpmCandidateOnSlice(
   }
 
   if (totalOnset <= 1e-6) {
-    return { score: 0, phaseSec: 0, evenOddRatio: 1 };
+    return { score: 0, phaseSec: 0, evenOddRatio: 1, offBeatRatio: 0, lowOffBeatRatio: 0 };
   }
 
   // Circular 3-bin window sum (tolerates ±10ms micro-jitter) to find peak beat phase
@@ -971,11 +977,19 @@ function evaluateBpmCandidateOnSlice(
     hist[halfBin]! +
     hist[(halfBin + 1) % numBins]! * 0.6;
   const beatDominance = bestWindow / Math.max(bestWindow + offBeatVal * 0.55, 1e-6);
+  const offBeatRatio = offBeatVal / Math.max(bestWindow, 1e-6);
+
+  // Measure low-end kick energy specifically on the half-beat (off-beat 8th note):
+  // High lowOffBeatRatio proves real kicks hit on every 2x beat (half-time subharmonic),
+  // whereas off-beat hi-hats in House/Hip-Hop keep lowOffBeatRatio near 0!
+  const lowMain = sumAround(lowHistEven, bestBin) + sumAround(lowHistOdd, bestBin);
+  const lowHalf = sumAround(lowHistEven, halfBin) + sumAround(lowHistOdd, halfBin);
+  const lowOffBeatRatio = lowMain > 1e-6 ? lowHalf / lowMain : 0;
 
   const score = concentration * symmetryFactor * (0.65 + 0.35 * beatDominance);
   const phaseSec = ((bestBin + 0.5) / numBins) * (60 / bpm);
 
-  return { score, phaseSec, evenOddRatio };
+  return { score, phaseSec, evenOddRatio, offBeatRatio, lowOffBeatRatio };
 }
 
 /**
@@ -1019,7 +1033,16 @@ function estimateTempoForSlice(
   let scoreSum = 0;
   let scoreCount = 0;
 
-  const scoresByBpm = new Map<number, { score: number; phaseSec: number; evenOddRatio: number }>();
+  const scoresByBpm = new Map<
+    number,
+    {
+      score: number;
+      phaseSec: number;
+      evenOddRatio: number;
+      offBeatRatio: number;
+      lowOffBeatRatio: number;
+    }
+  >();
 
   for (let bpm = minBpm; bpm <= maxBpm; bpm++) {
     const res = evaluateCandidate(bpm);
@@ -1033,22 +1056,35 @@ function estimateTempoForSlice(
     }
   }
 
-  // Guard against sub-harmonic / half-time: if 2*bestBpm is in [minBpm, maxBpm] and scores nearly as high with good symmetry, prefer true tempo
+  // Guard against sub-harmonic / half-time: if 2*bestBpm is in [minBpm, maxBpm] and either
+  // scores closely with strong even/odd kick symmetry OR bestBpm has strong low-end kick energy
+  // directly on the half-beat (proving kicks land on every 2x beat, not off-beat hi-hats), prefer true tempo.
   const doubleBpm = bestBpm * 2;
+  const bestMetaPre = scoresByBpm.get(bestBpm);
   if (doubleBpm <= maxBpm) {
     const dbl = scoresByBpm.get(doubleBpm);
-    if (dbl && dbl.evenOddRatio >= 0.72 && dbl.score >= bestScore * 0.88) {
+    const strongScoreMatch = Boolean(dbl && dbl.evenOddRatio >= 0.72 && dbl.score >= bestScore * 0.75);
+    const strongKickHalfBeat = Boolean(
+      dbl &&
+        bestMetaPre &&
+        bestMetaPre.lowOffBeatRatio >= 0.50 &&
+        dbl.evenOddRatio >= 0.45 &&
+        dbl.score >= bestScore * 0.48,
+    );
+    if (dbl && (strongScoreMatch || strongKickHalfBeat)) {
       bestBpm = doubleBpm;
       bestScore = dbl.score;
       bestPhaseSec = dbl.phaseSec;
     }
   }
-  // Guard against double-time: if bestBpm/2 is in [minBpm, maxBpm] and bestBpm had low symmetry
+  // Guard against double-time: only halve bestBpm -> bestBpm/2 when bestBpm has low even/odd
+  // low-end symmetry AND the half-beat of halfBpm has quiet low-end (lowOffBeatRatio < 0.35),
+  // avoiding false halving of fast tracks with alternating kick timbres (e.g., 220 BPM).
   const halfBpm = Math.round(bestBpm / 2);
   const bestMeta = scoresByBpm.get(bestBpm);
   if (halfBpm >= minBpm && bestMeta && bestMeta.evenOddRatio < 0.55) {
     const half = scoresByBpm.get(halfBpm);
-    if (half && half.score >= bestScore * 0.72) {
+    if (half && half.lowOffBeatRatio < 0.35 && half.score >= bestScore * 0.72) {
       bestBpm = halfBpm;
       bestScore = half.score;
       bestPhaseSec = half.phaseSec;
@@ -1293,12 +1329,68 @@ function detectKickrolls(
  * - Splits continuous verse -> drop transitions and bridges mid-drop fakeouts (<= 4.2s) into Highlights
  * - Scopes Kick Switches & Kickrolls strictly to real Drops
  */
+/**
+ * Resolves an intelligent BPM search range for any music genre (55–270 BPM)
+ * so Hip-Hop, Pop, R&B, House, Techno, DnB, Rock, Latin, Hardstyle, and Uptempo
+ * all detect cleanly without octave/half-time drift.
+ */
+export function resolveGenreBpmBounds(
+  genreTag?: string | null,
+  hintBpm?: number | null,
+  explicitRange?: { minBpm?: number; maxBpm?: number },
+): { minBpm: number; maxBpm: number } {
+  if (
+    explicitRange?.minBpm &&
+    explicitRange?.maxBpm &&
+    explicitRange.minBpm >= 50 &&
+    explicitRange.maxBpm <= 320 &&
+    explicitRange.maxBpm > explicitRange.minBpm
+  ) {
+    return {
+      minBpm: Math.round(explicitRange.minBpm),
+      maxBpm: Math.round(explicitRange.maxBpm),
+    };
+  }
+
+  const g = (genreTag ?? "").trim().toLowerCase();
+  if (g) {
+    if (/(uptempo|hardcore|gabber|frenchcore|terror|speedcore|rawstyle|hardstyle|hard\s*dance|zaag)/.test(g)) {
+      return { minBpm: 135, maxBpm: 270 };
+    }
+    if (/(dnb|drum\s*&?\s*bass|jungle|neurofunk|liquid\s*dnb)/.test(g)) {
+      return { minBpm: 150, maxBpm: 195 };
+    }
+    if (/(house|techno|trance|edm|progressive|electro|dubstep|melodic|future\s*bass|psytrance)/.test(g)) {
+      return { minBpm: 105, maxBpm: 155 };
+    }
+    if (/(hip[\s-]*hop|rap|trap|drill|r&b|rnb|lo[\s-]*fi|afro|reggaeton|dancehall|pop|rock|indie|acoustic|folk|jazz|soul|country|latin)/.test(g)) {
+      return { minBpm: 65, maxBpm: 165 };
+    }
+  }
+
+  if (hintBpm && Number.isFinite(hintBpm)) {
+    if (hintBpm >= 145) return { minBpm: 135, maxBpm: 270 };
+    if (hintBpm >= 55 && hintBpm < 145) {
+      return {
+        minBpm: Math.max(55, Math.floor(hintBpm * 0.72)),
+        maxBpm: Math.min(185, Math.ceil(hintBpm * 1.4)),
+      };
+    }
+  }
+
+  // Universal fallback: covers slow grooves through uptempo/hardcore with double-time harmonic resolution
+  return { minBpm: 65, maxBpm: 270 };
+}
+
 export function analyzePcmSamples(
   samples: Float32Array,
   options?: {
     sampleRate?: number;
     hintBpm?: number | null;
     lockedBpm?: number | null;
+    genreTag?: string | null;
+    minBpm?: number;
+    maxBpm?: number;
     leftSamples?: Float32Array | null;
     rightSamples?: Float32Array | null;
   },
@@ -1328,33 +1420,66 @@ export function analyzePcmSamples(
     sampleRate,
     env,
   );
-  const lockedBpm = options?.lockedBpm && options.lockedBpm >= 60 ? options.lockedBpm : null;
+  const lockedBpm = options?.lockedBpm && options.lockedBpm >= 55 ? options.lockedBpm : null;
+  const { minBpm, maxBpm } = resolveGenreBpmBounds(options?.genreTag, options?.hintBpm, {
+    minBpm: options?.minBpm,
+    maxBpm: options?.maxBpm,
+  });
 
   // First establish the authoritative global tempo across the whole track
-  const globalTempo = estimateTempoForSlice(
+  let globalTempo = estimateTempoForSlice(
     onset,
     lowOnset,
     0,
     onset.length,
     frameRate,
-    135,
-    270,
+    minBpm,
+    maxBpm,
     lockedBpm,
   );
 
-  // Estimate tempo for each classified drop section, rejecting rational aliases (3/4, 4/3, 5/3, etc.)
-  // while preserving genuine multi-BPM switches (e.g. CAFFEINE 140 -> 220 -> 260 BPM)
-  const rawSectionTempos = rawDropRegions.map((r) => {
-    const localTempo = estimateTempoForSlice(
+  // Estimate local tempo for each classified drop section first so long half-time intros/verses
+  // (e.g. 110 BPM intro -> 220 BPM drops) cannot pull the track's global tempo down by an octave
+  const localDropTempos = rawDropRegions.map((r) =>
+    estimateTempoForSlice(
       onset,
       lowOnset,
       r.impactFrame,
       r.endFrame,
       frameRate,
-      135,
-      270,
+      minBpm,
+      maxBpm,
       lockedBpm,
-    );
+    ),
+  );
+
+  if (!lockedBpm && rawDropRegions.length > 0 && globalTempo.bpm * 2 <= maxBpm) {
+    const dblTarget = globalTempo.bpm * 2;
+    const dropVotesForDouble = localDropTempos.filter(
+      (t) => Math.abs(t.bpm - dblTarget) <= 3,
+    ).length;
+    if (dropVotesForDouble >= Math.ceil(rawDropRegions.length / 2)) {
+      const alignedDbl = evaluateBpmCandidateOnSlice(
+        onset,
+        lowOnset,
+        rawDropRegions[0]!.impactFrame,
+        rawDropRegions[rawDropRegions.length - 1]!.endFrame,
+        frameRate,
+        dblTarget,
+      );
+      globalTempo = {
+        bpm: dblTarget,
+        confidence: globalTempo.confidence,
+        phaseSec: Number(alignedDbl.phaseSec.toFixed(4)),
+        rawScore: alignedDbl.score,
+      };
+    }
+  }
+
+  // Estimate tempo for each classified drop section, rejecting rational aliases (3/4, 4/3, 5/3, etc.)
+  // while preserving genuine multi-BPM switches (e.g. CAFFEINE 140 -> 220 -> 260 BPM)
+  const rawSectionTempos = rawDropRegions.map((r, idx) => {
+    const localTempo = localDropTempos[idx]!;
 
     if (lockedBpm || Math.abs(localTempo.bpm - globalTempo.bpm) < 6) {
       const alignedGlobal = evaluateBpmCandidateOnSlice(
@@ -1752,10 +1877,6 @@ export async function resolveCatalogAudioFile(item: {
       }
     }
 
-    if (isAbsolute(trimmed) && existsSync(trimmed)) {
-      return { localPath: trimmed, isTemporary: false };
-    }
-
     if (
       trimmed.startsWith("/api/socials/media/") ||
       trimmed.startsWith("masters/") ||
@@ -1764,9 +1885,8 @@ export async function resolveCatalogAudioFile(item: {
       return ensureLocalMediaFile(trimmed);
     }
 
-    const relPath = join(process.cwd(), trimmed);
-    if (existsSync(relPath)) {
-      return { localPath: relPath, isTemporary: false };
+    if (isWithinManagedMediaDirs(trimmed) && existsSync(trimmed)) {
+      return { localPath: trimmed, isTemporary: false };
     }
   }
 
@@ -1781,7 +1901,12 @@ export async function resolveCatalogAudioFile(item: {
 export async function analyzeAudioFile(
   filePath: string,
   hintBpm?: number | null,
-  options?: { lockedBpm?: number | null },
+  options?: {
+    lockedBpm?: number | null;
+    genreTag?: string | null;
+    minBpm?: number;
+    maxBpm?: number;
+  },
 ): Promise<TrackAudioAnalysis> {
   const { left, right, mono } = await decodeAudioToStereoPcm(filePath, ANALYSIS_SAMPLE_RATE);
   if (mono.length === 0) {
@@ -1791,6 +1916,9 @@ export async function analyzeAudioFile(
     sampleRate: ANALYSIS_SAMPLE_RATE,
     hintBpm,
     lockedBpm: options?.lockedBpm,
+    genreTag: options?.genreTag,
+    minBpm: options?.minBpm,
+    maxBpm: options?.maxBpm,
     leftSamples: left,
     rightSamples: right,
   });
@@ -1800,12 +1928,16 @@ export async function analyzeCatalogItemAudio(item: {
   masterAudioPath?: string | null;
   audioPreviewUrl?: string | null;
   bpm?: number | null;
+  genreTag?: string | null;
   audioAnalysis?: TrackAudioAnalysis | null;
 }): Promise<TrackAudioAnalysis> {
   const { localPath, isTemporary } = await resolveCatalogAudioFile(item);
   const lockedBpm = item.audioAnalysis?.bpmLocked && item.bpm ? item.bpm : null;
   try {
-    return await analyzeAudioFile(localPath, item.bpm, { lockedBpm });
+    return await analyzeAudioFile(localPath, item.bpm, {
+      lockedBpm,
+      genreTag: item.genreTag,
+    });
   } finally {
     if (isTemporary && existsSync(localPath)) {
       try {

@@ -82,6 +82,353 @@ const FINALIZE_TIMEOUT_MS = 180_000;
 const FAST_CHUNK_THRESHOLD_MS = 2_000;
 const SLOW_CHUNK_THRESHOLD_MS = 12_000;
 const MAX_BACKOFF_MS = 30_000;
+const DIRECT_S3_CONCURRENCY = 3;
+const CHECKPOINT_DB_NAME = "studio-upload-checkpoints-v1";
+const CHECKPOINT_STORE_NAME = "checkpoints";
+const CHECKPOINT_TTL_MS = 23 * 60 * 60 * 1000;
+
+export interface ResumableUploadCheckpoint {
+  fingerprint: string;
+  objectId: string;
+  uploadId: string;
+  storageKey: string;
+  partSize: number;
+  parts: Array<{ partNumber: number; url: string }>;
+  completedParts: Record<number, string>;
+  updatedAt: number;
+}
+
+export function buildUploadFingerprint(file: Pick<File, "name" | "size" | "lastModified">, purpose: UploadPurpose): string {
+  return `${purpose}:${file.name}:${file.size}:${file.lastModified}`;
+}
+
+function openCheckpointDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(CHECKPOINT_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(CHECKPOINT_STORE_NAME)) {
+          db.createObjectStore(CHECKPOINT_STORE_NAME, { keyPath: "fingerprint" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function loadUploadCheckpoint(
+  fingerprint: string,
+): Promise<ResumableUploadCheckpoint | null> {
+  const db = await openCheckpointDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(CHECKPOINT_STORE_NAME, "readonly");
+      const req = tx.objectStore(CHECKPOINT_STORE_NAME).get(fingerprint);
+      req.onsuccess = () => {
+        const row = req.result as ResumableUploadCheckpoint | undefined;
+        db.close();
+        if (!row || Date.now() - row.updatedAt > CHECKPOINT_TTL_MS) {
+          resolve(null);
+          return;
+        }
+        resolve(row);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function saveUploadCheckpoint(checkpoint: ResumableUploadCheckpoint): Promise<void> {
+  const db = await openCheckpointDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(CHECKPOINT_STORE_NAME, "readwrite");
+      tx.objectStore(CHECKPOINT_STORE_NAME).put(checkpoint);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export async function clearUploadCheckpoint(fingerprint: string): Promise<void> {
+  const db = await openCheckpointDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(CHECKPOINT_STORE_NAME, "readwrite");
+      tx.objectStore(CHECKPOINT_STORE_NAME).delete(fingerprint);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function tryDirectS3MultipartUpload<TResult>(params: {
+  file: File;
+  purpose: UploadPurpose;
+  clientDurationSec?: number | null;
+  vault?: UploadMediaOptions["vault"];
+  signal: AbortSignal;
+  emit: (
+    stage: UploadStage,
+    stagePct: number,
+    label: string,
+    extra?: { canSkip?: boolean; uploadSizeBytes?: number; uploadedBytes?: number },
+  ) => void;
+}): Promise<{ handled: true; result: TResult } | { handled: false }> {
+  const { file, purpose, clientDurationSec, vault, signal, emit } = params;
+  const fingerprint = buildUploadFingerprint(file, purpose);
+
+  let checkpoint = await loadUploadCheckpoint(fingerprint);
+  let objectId: string;
+  let uploadId: string;
+  let storageKey: string;
+  let partSize: number;
+  let parts: Array<{ partNumber: number; url: string }>;
+  let completedParts: Record<number, string> = {};
+
+  if (checkpoint && checkpoint.parts.length > 0 && checkpoint.partSize > 0) {
+    objectId = checkpoint.objectId;
+    uploadId = checkpoint.uploadId;
+    storageKey = checkpoint.storageKey;
+    partSize = checkpoint.partSize;
+    parts = checkpoint.parts;
+    completedParts = { ...checkpoint.completedParts };
+  } else {
+    let presignRes: Response;
+    try {
+      presignRes = await fetchWithTimeout(
+        "/api/socials/uploads/presign-init",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            purpose,
+            fileName: file.name,
+            totalSize: file.size,
+            mimeType: file.type,
+            clientDurationSec: clientDurationSec ?? null,
+          }),
+        },
+        signal,
+        20_000,
+      );
+    } catch (err) {
+      if (isUploadAbortError(err) || signal.aborted) throw makeAbortError();
+      return { handled: false };
+    }
+
+    if (!presignRes.ok) {
+      // Fallback cleanly to proxy chunked upload if presign endpoint is unavailable or non-S3
+      return { handled: false };
+    }
+
+    const presignJson = (await presignRes.json().catch(() => null)) as {
+      strategy?: string;
+      objectId?: string;
+      uploadId?: string;
+      storageKey?: string;
+      partSize?: number;
+      parts?: Array<{ partNumber: number; url: string }>;
+    } | null;
+
+    if (
+      !presignJson ||
+      presignJson.strategy !== "direct_s3" ||
+      !presignJson.objectId ||
+      !presignJson.uploadId ||
+      !presignJson.storageKey ||
+      !presignJson.partSize ||
+      !Array.isArray(presignJson.parts) ||
+      presignJson.parts.length === 0
+    ) {
+      return { handled: false };
+    }
+
+    objectId = presignJson.objectId;
+    uploadId = presignJson.uploadId;
+    storageKey = presignJson.storageKey;
+    partSize = presignJson.partSize;
+    parts = presignJson.parts;
+    checkpoint = {
+      fingerprint,
+      objectId,
+      uploadId,
+      storageKey,
+      partSize,
+      parts,
+      completedParts: {},
+      updatedAt: Date.now(),
+    };
+    await saveUploadCheckpoint(checkpoint);
+  }
+
+  let uploadedBytes = 0;
+  for (const part of parts) {
+    if (completedParts[part.partNumber]) {
+      const start = (part.partNumber - 1) * partSize;
+      const end = Math.min(file.size, start + partSize);
+      uploadedBytes += Math.max(0, end - start);
+    }
+  }
+
+  const remainingQueue = parts.filter((p) => !completedParts[p.partNumber]);
+  let cursor = 0;
+
+  try {
+    const worker = async () => {
+      while (true) {
+        if (signal.aborted) throw makeAbortError();
+        const myIndex = cursor++;
+        if (myIndex >= remainingQueue.length) break;
+        const part = remainingQueue[myIndex]!;
+        const start = (part.partNumber - 1) * partSize;
+        const end = Math.min(file.size, start + partSize);
+        const blob = file.slice(start, end);
+
+        let etag: string | null = null;
+        let attempt = 0;
+        while (!etag) {
+          if (signal.aborted) throw makeAbortError();
+          await waitForOnline(signal, () => {
+            const pct = Math.min(99, Math.round((uploadedBytes / file.size) * 100));
+            emit("uploading", pct, "Offline — waiting for connection...", {
+              uploadSizeBytes: file.size,
+              uploadedBytes,
+            });
+          });
+
+          try {
+            const putRes = await fetchWithTimeout(
+              part.url,
+              { method: "PUT", body: blob },
+              signal,
+              CHUNK_RESPONSE_TIMEOUT_MS,
+            );
+            if (putRes.ok) {
+              etag = putRes.headers.get("etag") || putRes.headers.get("ETag") || `"part-${part.partNumber}"`;
+              break;
+            }
+            if (!isRetryableStatus(putRes.status) || attempt >= MAX_CHUNK_RETRIES) {
+              throw new Error(`Direct upload part ${part.partNumber} failed (${putRes.status})`);
+            }
+          } catch (err) {
+            if (isUploadAbortError(err) || signal.aborted) throw makeAbortError();
+            if (attempt >= MAX_CHUNK_RETRIES) throw err;
+          }
+          attempt++;
+          await sleep(computeBackoffMs(attempt), signal);
+        }
+
+        completedParts[part.partNumber] = etag;
+        uploadedBytes = Math.min(file.size, uploadedBytes + blob.size);
+        const pct = Math.min(99, Math.round((uploadedBytes / file.size) * 100));
+        emit("uploading", pct, `Uploading directly to edge (${pct}%)...`, {
+          uploadSizeBytes: file.size,
+          uploadedBytes,
+        });
+
+        await saveUploadCheckpoint({
+          fingerprint,
+          objectId,
+          uploadId,
+          storageKey,
+          partSize,
+          parts,
+          completedParts: { ...completedParts },
+          updatedAt: Date.now(),
+        });
+      }
+    };
+
+    const workerCount = Math.min(DIRECT_S3_CONCURRENCY, Math.max(1, remainingQueue.length));
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    emit("finalizing", 100, "Finalizing direct upload...", {
+      uploadSizeBytes: file.size,
+      uploadedBytes: file.size,
+    });
+
+    const orderedParts = parts.map((p) => ({
+      partNumber: p.partNumber,
+      etag: completedParts[p.partNumber]!,
+    }));
+
+    const completeRes = await fetchJsonWithRetry<{
+      status?: string;
+      result?: TResult;
+      error?: string;
+    }>(
+      "/api/socials/uploads/presign-complete",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          objectId,
+          purpose,
+          parts: orderedParts,
+          clientDurationSec: clientDurationSec ?? null,
+          ...(purpose === "vault" && vault ? { vault } : {}),
+        }),
+      },
+      {
+        signal,
+        maxRetries: MAX_FINALIZE_RETRIES,
+        timeoutMs: FINALIZE_TIMEOUT_MS,
+        fallbackError: "Could not complete direct upload",
+      },
+    );
+
+    if (!completeRes.ok || completeRes.body.status !== "ready") {
+      throw new Error(completeRes.body.error || "Could not finalize direct upload");
+    }
+
+    await clearUploadCheckpoint(fingerprint);
+    return { handled: true, result: completeRes.body.result as TResult };
+  } catch (err) {
+    if (isUploadAbortError(err) || signal.aborted) {
+      await clearUploadCheckpoint(fingerprint);
+      fetch("/api/socials/uploads/presign-abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ objectId }),
+        keepalive: true,
+      }).catch(() => {});
+    }
+    throw err;
+  }
+}
 
 function makeAbortError(): Error {
   const err = new Error("Upload cancelled");
@@ -556,6 +903,21 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       uploadedBytes: 0,
     });
 
+    // 1A. Prefer Direct-to-R2/S3 Parallel Multipart Upload (with IndexedDB checkpoint resume)
+    // whenever R2/S3 is configured on the server; falls back seamlessly to proxy chunked upload on local NVMe.
+    const directAttempt = await tryDirectS3MultipartUpload<TResult>({
+      file: uploadFile,
+      purpose,
+      clientDurationSec,
+      vault: options.vault,
+      signal: cancelController.signal,
+      emit,
+    });
+    if (directAttempt.handled) {
+      return directAttempt.result;
+    }
+
+    // 1B. Proxy Chunked Upload Fallback (local NVMe / single-node SSD)
     const initResponse = await fetchJsonWithRetry<{
       uploadId?: string;
       chunkSize?: number;

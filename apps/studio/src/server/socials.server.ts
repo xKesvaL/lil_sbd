@@ -9,12 +9,15 @@ import {
   type CampaignType,
   type CatalogItemType,
   type ColorGradePreset,
+  type ContentMode,
   type ContentPillar,
   type EditPreset,
   hashtagPresets,
   type IdeaCategory,
   type IdeaDifficulty,
   ideaTemplates,
+  type OrganizationKind,
+  organizations,
   type PerformanceRating,
   type PlatformCopyVariants,
   type PlatformDeliveries,
@@ -29,6 +32,9 @@ import {
   socialRawClips,
   type TrackDropSection,
   type TrackSectionKind,
+  type WorkspaceKind,
+  workspaceMemberships,
+  workspaces,
 } from "@lilsbd/db/schema";
 import { auth, getConfiguredAuthInfo } from "@lilsbd/auth";
 import { songs } from "@lilsbd/catalog/songs";
@@ -37,6 +43,12 @@ import {
   enqueueDueAutopilotPosts,
   findNextAvailableSlot,
 } from "./autopilot-scheduler.server";
+import {
+  decryptOptionalSecret,
+  decryptSecret,
+  encryptOptionalSecret,
+  encryptSecret,
+} from "./security.server";
 import {
   buildTrackDropCandidates,
   extractVaultThumbnail,
@@ -51,7 +63,61 @@ import {
   sendTestDiscordAlert,
   sendWeeklyDigestForUser,
 } from "./discord-alerts.server";
-import { rerollCopyWithGemini, resolveGeminiConfig } from "./gemini-director.server";
+import {
+  generateCreatorBrandCopyWithGemini,
+  rerollCopyWithGemini,
+  resolveGeminiConfig,
+} from "./gemini-director.server";
+import {
+  assertMonthlyQuota,
+  clampStorageCapToPlan,
+  isModelAllowedForPlan,
+  recordAuditLog,
+  recordUsageEvent,
+} from "./entitlements.server";
+import {
+  getWorkspaceAnalyticsSummary,
+  recordPostMetricsSnapshot,
+  syncWorkspaceAnalyticsSnapshots,
+} from "./analytics.server";
+import {
+  exportWorkspaceComplianceBundle,
+  listWorkspaceAuditLogs,
+} from "./compliance.server";
+import {
+  createOutboundWebhook,
+  createWorkspaceApiKey,
+  deleteOutboundWebhook,
+  listOutboundWebhooks,
+  listWorkspaceApiKeys,
+  revokeWorkspaceApiKey,
+} from "./developer-api.server";
+import {
+  createStripeBillingPortalSession,
+  createStripeCheckoutSession,
+  isStripeConfigured,
+  type PaidPlanTier,
+} from "./stripe-billing.server";
+import {
+  listWorkspaceNotifications,
+  markAllNotificationsRead,
+  markNotificationRead,
+} from "./notifications.server";
+import { emitWorkspaceEvent } from "./realtime.server";
+import { getOrCreateReferralCode } from "./referrals.server";
+import {
+  createReviewLink,
+  getPublicReviewByToken,
+  listWorkspaceReviewLinks,
+  revokeReviewLink,
+  submitPublicReviewComment,
+} from "./review-links.server";
+import {
+  buildWorkspaceCookieHeader,
+  createWorkspaceForUser,
+  ensureWorkspaceContext,
+  readActiveWorkspaceCookie,
+} from "./workspaces.server";
 import {
   enqueueJob,
   ensureBackgroundWorkerRunning,
@@ -88,6 +154,7 @@ import {
 } from "./social-publisher.server";
 import { type PromoStoryTheme, renderPromoStoryCard } from "./promo-story.server";
 import {
+  buildDateAtCadenceTime,
   buildReleaseRolloutPlan,
   buildTrackDownloadLink,
   buildTrackSmartLink,
@@ -121,23 +188,178 @@ export async function requireSessionImpl() {
   return session;
 }
 
+export async function requireWorkspaceSessionImpl() {
+  const session = await requireSessionImpl();
+  const { getRequestHeaders } = await import("@tanstack/react-start/server");
+  const headers = new Headers(getRequestHeaders() as unknown as HeadersInit);
+  const requestedWorkspaceId = readActiveWorkspaceCookie(headers);
+  const ctx = await ensureWorkspaceContext(session.user.id, session.user, requestedWorkspaceId);
+  return { session, ...ctx };
+}
+
+export async function createWorkspaceImpl(data: {
+  name: string;
+  kind?: WorkspaceKind;
+  primaryGenre?: string;
+  brandVoice?: string;
+  defaultContentMode?: ContentMode;
+  defaultBioLink?: string;
+  organizationKind?: OrganizationKind;
+}) {
+  const session = await requireSessionImpl();
+  const created = await createWorkspaceForUser({
+    userId: session.user.id,
+    userInfo: session.user,
+    name: data.name,
+    kind: data.kind,
+    primaryGenre: data.primaryGenre,
+    brandVoice: data.brandVoice,
+    defaultContentMode: data.defaultContentMode,
+    defaultBioLink: data.defaultBioLink,
+    organizationKind: data.organizationKind,
+  });
+
+  try {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    setResponseHeader("Set-Cookie", buildWorkspaceCookieHeader(created.workspace.id));
+  } catch {
+    // Non-HTTP test invocation
+  }
+
+  return {
+    ok: true,
+    workspace: created.workspace,
+    organization: created.organization,
+  };
+}
+
+export async function switchWorkspaceImpl(data: { workspaceId: string }) {
+  const session = await requireSessionImpl();
+  const membershipRows = await db
+    .select({
+      membership: workspaceMemberships,
+      workspace: workspaces,
+    })
+    .from(workspaceMemberships)
+    .innerJoin(workspaces, eq(workspaceMemberships.workspaceId, workspaces.id))
+    .where(
+      and(
+        eq(workspaceMemberships.workspaceId, data.workspaceId),
+        eq(workspaceMemberships.userId, session.user.id),
+      ),
+    )
+    .limit(1);
+
+  const match = membershipRows[0];
+  if (!match) {
+    throw new Error("FORBIDDEN: You do not have access to this workspace.");
+  }
+
+  try {
+    const { setResponseHeader } = await import("@tanstack/react-start/server");
+    setResponseHeader("Set-Cookie", buildWorkspaceCookieHeader(match.workspace.id));
+  } catch {
+    // Non-HTTP test invocation
+  }
+
+  await recordAuditLog({
+    organizationId: match.workspace.organizationId,
+    workspaceId: match.workspace.id,
+    actorUserId: session.user.id,
+    action: "workspace.switched",
+    resourceType: "workspace",
+    resourceId: match.workspace.id,
+  });
+
+  return { ok: true, workspaceId: match.workspace.id, name: match.workspace.name };
+}
+
+export async function completeOnboardingImpl(data: {
+  stageName: string;
+  genre: string;
+  tagline?: string;
+  brandVoice?: string;
+  defaultBioLink?: string;
+  defaultContentMode?: ContentMode;
+  organizationKind?: OrganizationKind;
+  timezone?: string;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const stageName = data.stageName.trim() || workspace.name;
+  const genre = data.genre.trim() || "Electronic / Pop";
+  const brandVoice = data.brandVoice?.trim() ?? "";
+  const defaultContentMode: ContentMode = data.defaultContentMode ?? "music";
+  const now = new Date();
+
+  await Promise.all([
+    db
+      .update(artistProfiles)
+      .set({
+        stageName,
+        genre,
+        ...(data.tagline !== undefined ? { tagline: data.tagline.trim() } : {}),
+        brandVoice,
+        defaultContentMode,
+        ...(data.defaultBioLink !== undefined ? { defaultBioLink: data.defaultBioLink.trim() } : {}),
+        ...(data.timezone?.trim() ? { timezone: data.timezone.trim() } : {}),
+        onboardingCompletedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(artistProfiles.workspaceId, workspace.id)),
+    db
+      .update(workspaces)
+      .set({
+        name: stageName,
+        primaryGenre: genre,
+        brandVoice,
+        defaultContentMode,
+        updatedAt: now,
+      })
+      .where(eq(workspaces.id, workspace.id)),
+    ...(data.organizationKind
+      ? [
+          db
+            .update(organizations)
+            .set({ kind: data.organizationKind, updatedAt: now })
+            .where(eq(organizations.id, organization.id)),
+        ]
+      : []),
+  ]);
+
+  await recordAuditLog({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    actorUserId: session.user.id,
+    action: "onboarding.completed",
+    resourceType: "workspace",
+    resourceId: workspace.id,
+    metadata: { stageName, genre, defaultContentMode },
+  });
+
+  return { ok: true };
+}
+
 export async function ensureArtistProfile(userId: string, userName?: string) {
   await ensureSchemaInitialized();
+  const ctx = await ensureWorkspaceContext(userId, { name: userName });
   const existingProfile = await db
     .select()
     .from(artistProfiles)
-    .where(eq(artistProfiles.userId, userId))
+    .where(eq(artistProfiles.workspaceId, ctx.workspace.id))
     .limit(1);
 
   if (existingProfile.length === 0) {
     await db.insert(artistProfiles).values({
-      id: `profile-${userId}`,
+      id: `profile-${ctx.workspace.id}`,
       userId,
-      stageName: userName?.trim() || "LIL SBD",
-      genre: "Uptempo Hardcore / Hard Dance",
-      tagline: "Zaag-driven uptempo hardcore that still feels like music.",
-      primaryLanguage: "bilingual",
-      defaultBioLink: "https://lilsbd.com",
+      workspaceId: ctx.workspace.id,
+      stageName: userName?.trim() || "New Artist",
+      genre: "Electronic / Pop",
+      tagline: "",
+      brandVoice: "",
+      defaultContentMode: "music",
+      primaryLanguage: "en",
+      defaultBioLink: "",
       weeklyPostTarget: 5,
       targetPlatforms: ["instagram_reels", "tiktok", "youtube_shorts"],
     });
@@ -172,16 +394,24 @@ export async function getAuthSessionImpl() {
   return {
     user: session?.user ?? null,
     authConfig: getConfiguredAuthInfo(),
-    databaseMode: getDatabaseMode(),
   };
 }
 
 export async function getStudioDashboardImpl() {
-  const session = await requireSessionImpl();
+  const {
+    session,
+    organization,
+    workspace,
+    membership,
+    allWorkspaces,
+    entitlements,
+    usage,
+    isPlatformAdmin,
+  } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   ensureBackgroundWorkerRunning();
-  await ensureArtistProfile(userId, session.user.name);
   await enqueueDueAutopilotPosts();
 
   const [
@@ -196,21 +426,25 @@ export async function getStudioDashboardImpl() {
     rawClips,
     brollClips,
   ] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     db
       .select()
       .from(artistCatalogItems)
-      .where(eq(artistCatalogItems.userId, userId))
+      .where(
+        and(eq(artistCatalogItems.userId, userId), eq(artistCatalogItems.workspaceId, workspaceId)),
+      )
       .orderBy(desc(artistCatalogItems.releaseDate)),
     db
       .select()
       .from(releaseCampaigns)
-      .where(eq(releaseCampaigns.userId, userId))
+      .where(
+        and(eq(releaseCampaigns.userId, userId), eq(releaseCampaigns.workspaceId, workspaceId)),
+      )
       .orderBy(desc(releaseCampaigns.releaseDate)),
     db
       .select()
       .from(socialPosts)
-      .where(eq(socialPosts.userId, userId))
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId)))
       .orderBy(asc(socialPosts.sortOrder), desc(socialPosts.createdAt)),
     db
       .select()
@@ -225,18 +459,22 @@ export async function getStudioDashboardImpl() {
     db
       .select()
       .from(socialConnections)
-      .where(eq(socialConnections.userId, userId))
+      .where(
+        and(eq(socialConnections.userId, userId), eq(socialConnections.workspaceId, workspaceId)),
+      )
       .orderBy(asc(socialConnections.platform)),
-    listUserJobs(userId, 20),
+    listUserJobs(userId, 20, workspaceId),
     db
       .select()
       .from(socialRawClips)
-      .where(eq(socialRawClips.userId, userId))
+      .where(and(eq(socialRawClips.userId, userId), eq(socialRawClips.workspaceId, workspaceId)))
       .orderBy(asc(socialRawClips.orderIndex)),
     db
       .select()
       .from(socialBrollClips)
-      .where(eq(socialBrollClips.userId, userId))
+      .where(
+        and(eq(socialBrollClips.userId, userId), eq(socialBrollClips.workspaceId, workspaceId)),
+      )
       .orderBy(desc(socialBrollClips.createdAt)),
   ]);
 
@@ -276,11 +514,16 @@ export async function getStudioDashboardImpl() {
   });
 
   const oauthEnvConfigured = {
-    instagram_reels: Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET),
-    tiktok: Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET),
+    instagram_reels: Boolean(
+      (process.env.META_APP_ID?.trim() || process.env.INSTAGRAM_APP_ID?.trim()) &&
+        process.env.META_APP_SECRET?.trim(),
+    ),
+    tiktok: Boolean(
+      process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim(),
+    ),
     youtube_shorts: Boolean(
-      (process.env.GOOGLE_CLIENT_ID || process.env.YOUTUBE_CLIENT_ID) &&
-        (process.env.GOOGLE_CLIENT_SECRET || process.env.YOUTUBE_CLIENT_SECRET),
+      (process.env.GOOGLE_CLIENT_ID?.trim() || process.env.YOUTUBE_CLIENT_ID?.trim()) &&
+        (process.env.GOOGLE_CLIENT_SECRET?.trim() || process.env.YOUTUBE_CLIENT_SECRET?.trim()),
     ),
   };
 
@@ -301,6 +544,31 @@ export async function getStudioDashboardImpl() {
 
   return {
     user: session.user,
+    organization: {
+      id: organization.id,
+      name: organization.name,
+      slug: organization.slug,
+      kind: organization.kind,
+      planTier: organization.planTier,
+      subscriptionStatus: organization.subscriptionStatus,
+      billingPeriodEnd: organization.billingPeriodEnd,
+    },
+    activeWorkspace: {
+      id: workspace.id,
+      organizationId: workspace.organizationId,
+      name: workspace.name,
+      slug: workspace.slug,
+      kind: workspace.kind,
+      primaryGenre: workspace.primaryGenre,
+      brandVoice: workspace.brandVoice,
+      defaultContentMode: workspace.defaultContentMode,
+      role: membership.role,
+      isPersonalDefault: workspace.isPersonalDefault,
+    },
+    workspaces: allWorkspaces,
+    entitlements,
+    usage,
+    isPlatformAdmin,
     profile: profileRows[0]!,
     catalog,
     campaigns,
@@ -309,7 +577,7 @@ export async function getStudioDashboardImpl() {
     hashtagPresets: presets,
     connections,
     oauthEnvConfigured,
-    databaseMode: getDatabaseMode(),
+    databaseMode: isPlatformAdmin ? getDatabaseMode() : undefined,
     storageStats: await getMediaStorageStats(),
     recentJobs,
     rawClips,
@@ -321,12 +589,18 @@ export async function getStudioDashboardImpl() {
       configured: Boolean(geminiCfg.apiKey),
       model: geminiCfg.model,
     },
-    diagnostics: getSystemReadinessDiagnostics(
-      Boolean(geminiCfg.apiKey),
-      geminiCfg.model,
-      discordWebhookConfigured,
-    ),
+    diagnostics: isPlatformAdmin
+      ? getSystemReadinessDiagnostics(
+          Boolean(geminiCfg.apiKey),
+          geminiCfg.model,
+          discordWebhookConfigured,
+        )
+      : undefined,
     setupReminders,
+    ...(await listWorkspaceNotifications(userId, workspace.id, 20).then((n) => ({
+      notifications: n.items,
+      unreadNotificationsCount: n.unreadCount,
+    }))),
   };
 }
 
@@ -334,6 +608,8 @@ export async function updateArtistProfileImpl(data: {
   stageName: string;
   genre: string;
   tagline: string;
+  brandVoice?: string;
+  defaultContentMode?: ContentMode;
   primaryLanguage: "en" | "fr" | "bilingual";
   defaultBioLink: string;
   weeklyPostTarget: number;
@@ -354,8 +630,7 @@ export async function updateArtistProfileImpl(data: {
   geminiModel?: string;
   discordWebhookUrl?: string;
 }) {
-  const session = await requireSessionImpl();
-  const userId = session.user.id;
+  const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
 
   if (data.discordWebhookUrl !== undefined && data.discordWebhookUrl.trim() !== "") {
     if (!isValidDiscordWebhookUrl(data.discordWebhookUrl)) {
@@ -365,46 +640,98 @@ export async function updateArtistProfileImpl(data: {
     }
   }
 
-  await db
-    .update(artistProfiles)
-    .set({
-      stageName: data.stageName,
-      genre: data.genre,
-      tagline: data.tagline,
-      primaryLanguage: data.primaryLanguage,
-      defaultBioLink: data.defaultBioLink,
-      weeklyPostTarget: data.weeklyPostTarget,
-      ...(data.targetPlatforms ? { targetPlatforms: data.targetPlatforms } : {}),
-      ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
-      ...(data.cadenceDays !== undefined ? { cadenceDays: data.cadenceDays } : {}),
-      ...(data.cadenceTime !== undefined ? { cadenceTime: data.cadenceTime } : {}),
-      ...(data.avoidConsecutiveTrack !== undefined
-        ? { avoidConsecutiveTrack: data.avoidConsecutiveTrack }
-        : {}),
-      ...(data.fullAutopilot !== undefined ? { fullAutopilot: data.fullAutopilot } : {}),
-      ...(data.defaultEditPreset !== undefined
-        ? { defaultEditPreset: data.defaultEditPreset }
-        : {}),
-      ...(data.defaultColorGrade !== undefined
-        ? { defaultColorGrade: data.defaultColorGrade }
-        : {}),
-      ...(data.burnHookOverlay !== undefined ? { burnHookOverlay: data.burnHookOverlay } : {}),
-      ...(data.autoFirstComment !== undefined ? { autoFirstComment: data.autoFirstComment } : {}),
-      ...(data.audioHeadroomDb !== undefined ? { audioHeadroomDb: data.audioHeadroomDb } : {}),
-      ...(data.rawRetentionDays !== undefined ? { rawRetentionDays: data.rawRetentionDays } : {}),
-      ...(data.renderedRetentionDays !== undefined
-        ? { renderedRetentionDays: data.renderedRetentionDays }
-        : {}),
-      ...(data.storageCapGb !== undefined ? { storageCapGb: data.storageCapGb } : {}),
-      ...(data.geminiModel !== undefined ? { geminiModel: data.geminiModel } : {}),
-      ...(data.discordWebhookUrl !== undefined
-        ? { discordWebhookUrl: data.discordWebhookUrl.trim() }
-        : {}),
-      updatedAt: new Date(),
-    })
-    .where(eq(artistProfiles.userId, userId));
+  // Enforce server-side SaaS plan entitlements (never trust client-submitted quotas or model overrides)
+  if (data.fullAutopilot === true && !entitlements.allowFullAutopilot) {
+    throw new Error(
+      `QUOTA_EXCEEDED: Full Autopilot requires Creator Pro or higher (current plan: ${entitlements.label}).`,
+    );
+  }
 
-  return { ok: true };
+  const trimmedModel = data.geminiModel?.trim() ?? "";
+  if (trimmedModel && !isModelAllowedForPlan(trimmedModel, organization.planTier)) {
+    throw new Error(
+      `QUOTA_EXCEEDED: Model "${trimmedModel}" is not included in your ${entitlements.label} plan.`,
+    );
+  }
+
+  const enforcedStorageCapGb =
+    data.storageCapGb !== undefined
+      ? clampStorageCapToPlan(data.storageCapGb, organization.planTier)
+      : undefined;
+
+  const now = new Date();
+  await Promise.all([
+    db
+      .update(artistProfiles)
+      .set({
+        stageName: data.stageName,
+        genre: data.genre,
+        tagline: data.tagline,
+        ...(data.brandVoice !== undefined ? { brandVoice: data.brandVoice.trim() } : {}),
+        ...(data.defaultContentMode !== undefined
+          ? { defaultContentMode: data.defaultContentMode }
+          : {}),
+        primaryLanguage: data.primaryLanguage,
+        defaultBioLink: data.defaultBioLink,
+        weeklyPostTarget: data.weeklyPostTarget,
+        ...(data.targetPlatforms ? { targetPlatforms: data.targetPlatforms } : {}),
+        ...(data.timezone !== undefined ? { timezone: data.timezone } : {}),
+        ...(data.cadenceDays !== undefined ? { cadenceDays: data.cadenceDays } : {}),
+        ...(data.cadenceTime !== undefined ? { cadenceTime: data.cadenceTime } : {}),
+        ...(data.avoidConsecutiveTrack !== undefined
+          ? { avoidConsecutiveTrack: data.avoidConsecutiveTrack }
+          : {}),
+        ...(data.fullAutopilot !== undefined ? { fullAutopilot: data.fullAutopilot } : {}),
+        ...(data.defaultEditPreset !== undefined
+          ? { defaultEditPreset: data.defaultEditPreset }
+          : {}),
+        ...(data.defaultColorGrade !== undefined
+          ? { defaultColorGrade: data.defaultColorGrade }
+          : {}),
+        ...(data.burnHookOverlay !== undefined ? { burnHookOverlay: data.burnHookOverlay } : {}),
+        ...(data.autoFirstComment !== undefined ? { autoFirstComment: data.autoFirstComment } : {}),
+        ...(data.audioHeadroomDb !== undefined ? { audioHeadroomDb: data.audioHeadroomDb } : {}),
+        ...(data.rawRetentionDays !== undefined ? { rawRetentionDays: data.rawRetentionDays } : {}),
+        ...(data.renderedRetentionDays !== undefined
+          ? { renderedRetentionDays: data.renderedRetentionDays }
+          : {}),
+        ...(enforcedStorageCapGb !== undefined ? { storageCapGb: enforcedStorageCapGb } : {}),
+        ...(data.geminiModel !== undefined ? { geminiModel: trimmedModel } : {}),
+        ...(data.discordWebhookUrl !== undefined
+          ? { discordWebhookUrl: data.discordWebhookUrl.trim() }
+          : {}),
+        updatedAt: now,
+      })
+      .where(eq(artistProfiles.workspaceId, workspace.id)),
+    db
+      .update(workspaces)
+      .set({
+        name: data.stageName.trim() || workspace.name,
+        primaryGenre: data.genre.trim() || workspace.primaryGenre,
+        ...(data.brandVoice !== undefined ? { brandVoice: data.brandVoice.trim() } : {}),
+        ...(data.defaultContentMode !== undefined
+          ? { defaultContentMode: data.defaultContentMode }
+          : {}),
+        updatedAt: now,
+      })
+      .where(eq(workspaces.id, workspace.id)),
+  ]);
+
+  await recordAuditLog({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    actorUserId: session.user.id,
+    action: "profile.updated",
+    resourceType: "artist_profile",
+    resourceId: workspace.id,
+    metadata: {
+      stageName: data.stageName,
+      storageCapGb: enforcedStorageCapGb ?? null,
+      fullAutopilot: data.fullAutopilot ?? null,
+    },
+  });
+
+  return { ok: true, enforcedStorageCapGb };
 }
 
 export async function testDiscordWebhookImpl(data: { webhookUrl?: string }) {
@@ -437,6 +764,9 @@ export async function sendWeeklyDigestNowImpl(data: { webhookUrl?: string }) {
 
 export async function createAutopilotDraftImpl(data: {
   catalogItemId?: string | null;
+  contentMode?: ContentMode;
+  creatorNotes?: string;
+  useAiCopy?: boolean;
   title?: string;
   videoUrl: string;
   videoFileName?: string | null;
@@ -446,12 +776,16 @@ export async function createAutopilotDraftImpl(data: {
   platforms?: PublishablePlatform[];
   editMode?: "single_take" | "multi_take" | "manual";
 }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, existingPosts, trackRows] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
     data.catalogItemId
       ? db
           .select()
@@ -468,6 +802,8 @@ export async function createAutopilotDraftImpl(data: {
 
   const profile = profileRows[0];
   const track = trackRows[0] ?? null;
+  const contentMode: ContentMode =
+    data.contentMode ?? (track ? "music" : "creator_brand");
 
   const nextSlot = findNextAvailableSlot({
     profile,
@@ -485,40 +821,104 @@ export async function createAutopilotDraftImpl(data: {
         ? defaultPlatforms
         : ["youtube_shorts", "instagram_reels", "tiktok"];
 
-  const resolvedTitle =
-    data.title?.trim() ||
-    (track ? `${track.title} — Drop Clip` : data.videoFileName?.replace(/\.[^/.]+$/, "") || "New Clip");
+  const stageTag = (profile?.stageName || workspace.name || "artist")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "")
+    .slice(0, 22);
+  const genericTags = [
+    ...(stageTag.length >= 2 ? [`#${stageTag}`] : []),
+    "#newmusic",
+    "#musicartist",
+    "#behindthescenes",
+  ].slice(0, 4);
 
-  const defaultCaption =
+  let resolvedTitle =
+    data.title?.trim() ||
+    (track
+      ? `${track.title} — Drop Clip`
+      : data.videoFileName?.replace(/\.[^/.]+$/, "") || `${profile?.stageName || "Artist"} — Creator Clip`);
+
+  let defaultCaption =
     data.caption?.trim() ||
     (track
-      ? `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`
-      : `New uptempo drop — ${profile?.defaultBioLink || "https://lilsbd.com"}`);
+      ? `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`
+      : data.creatorNotes?.trim() ||
+        `${resolvedTitle}${profile?.defaultBioLink ? ` — ${profile.defaultBioLink}` : ""}`);
 
-  const defaultHashtags =
-    data.hashtags && data.hashtags.length > 0
-      ? data.hashtags
-      : ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"];
+  let defaultHashtags =
+    data.hashtags && data.hashtags.length > 0 ? data.hashtags : genericTags;
+  let onScreenHook = "";
+  let platformCopy: PlatformCopyVariants = {};
+
+  if (contentMode === "creator_brand" && data.useAiCopy !== false && !data.caption?.trim()) {
+    try {
+      await assertMonthlyQuota({
+        organizationId: organization.id,
+        planTier: organization.planTier,
+        eventType: "ai_direct",
+        requestedQty: 1,
+      });
+      const aiCopy = await generateCreatorBrandCopyWithGemini({
+        stageName: profile?.stageName || workspace.name,
+        genre: profile?.genre || workspace.primaryGenre,
+        tagline: profile?.tagline,
+        brandVoice: profile?.brandVoice || workspace.brandVoice,
+        defaultBioLink: profile?.defaultBioLink,
+        topicOrTitle: resolvedTitle,
+        notes: data.creatorNotes,
+        profileGeminiModel: profile?.geminiModel,
+      });
+      resolvedTitle = aiCopy.copy.title || resolvedTitle;
+      defaultCaption = aiCopy.copy.caption || defaultCaption;
+      onScreenHook = aiCopy.copy.hookOverlayText || "";
+      if (!data.hashtags?.length && aiCopy.copy.hashtags.length > 0) {
+        defaultHashtags = aiCopy.copy.hashtags;
+      }
+      if (aiCopy.copy.platformCopy) {
+        platformCopy = aiCopy.copy.platformCopy;
+      }
+      if (aiCopy.source === "gemini") {
+        await recordUsageEvent({
+          organizationId: organization.id,
+          workspaceId,
+          userId,
+          eventType: "ai_direct",
+          quantity: 1,
+          unit: "calls",
+          metadata: {
+            mode: "creator_brand",
+            model: aiCopy.model,
+            totalTokens: aiCopy.tokenUsage?.totalTokens ?? 0,
+          },
+        });
+      }
+    } catch {
+      // Fallback gracefully to deterministic copy if quota reached or AI unavailable
+    }
+  }
 
   const id = `post-${userId}-${Date.now()}`;
   await db.insert(socialPosts).values({
     id,
     userId,
+    workspaceId,
+    contentMode,
     catalogItemId: track?.id ?? null,
     title: resolvedTitle,
     status: "ready",
     reviewStatus: "needs_review",
     editMode: data.editMode ?? "manual",
     platforms: chosenPlatforms,
-    pillar: "drop_showcase",
+    pillar: contentMode === "creator_brand" ? "behind_the_scenes" : "drop_showcase",
     scheduledFor: nextSlot,
     videoUrl: data.videoUrl,
     videoFileName: data.videoFileName ?? null,
     videoSizeBytes: data.videoSizeBytes ?? null,
     autoPublish: false,
     platformDeliveries: {},
-    onScreenHookEn: "",
-    onScreenHookFr: "",
+    platformCopy,
+    onScreenHookEn: onScreenHook,
+    onScreenHookFr: onScreenHook,
     captionEn: defaultCaption,
     captionFr: defaultCaption,
     ctaEn: "",
@@ -527,7 +927,7 @@ export async function createAutopilotDraftImpl(data: {
     shotList: [],
   });
 
-  return { id, scheduledFor: nextSlot.toISOString() };
+  return { id, scheduledFor: nextSlot.toISOString(), contentMode };
 }
 
 export async function approveReviewPostImpl(data: {
@@ -734,8 +1134,9 @@ export async function createAutoEditPostImpl(data: {
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
 }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const clipsToAttach: RawClipInput[] =
     data.rawClips && data.rawClips.length > 0
@@ -747,9 +1148,25 @@ export async function createAutoEditPostImpl(data: {
     throw new Error("Upload at least one raw clip to auto-edit.");
   }
 
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: 1,
+  });
+
+  if (data.fullAutopilot === true && !entitlements.allowFullAutopilot) {
+    throw new Error(
+      `QUOTA_EXCEEDED: Full Autopilot requires Creator Pro or higher (current plan: ${entitlements.label}).`,
+    );
+  }
+
   const [profileRows, existingPosts, trackRows] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
     db
       .select()
       .from(artistCatalogItems)
@@ -787,7 +1204,7 @@ export async function createAutoEditPostImpl(data: {
     ? existingPosts.find((p) => p.id === data.existingPostId)
     : undefined;
   const postId = existingPost ? existingPost.id : `post-${userId}-${Date.now()}`;
-  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+  const defaultCaption = `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
 
   if (existingPost) {
     await db
@@ -808,6 +1225,8 @@ export async function createAutoEditPostImpl(data: {
     await db.insert(socialPosts).values({
       id: postId,
       userId,
+      workspaceId,
+      contentMode: "music",
       catalogItemId: track.id,
       title: isMultiTake
         ? `${track.title} — ${clipsToAttach.length}-Angle Mashup`
@@ -829,7 +1248,7 @@ export async function createAutoEditPostImpl(data: {
       captionFr: defaultCaption,
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      hashtags: ["#newmusic", "#musicproducer"],
       shotList: [],
     });
   }
@@ -839,6 +1258,7 @@ export async function createAutoEditPostImpl(data: {
     await db.insert(socialRawClips).values({
       id: `raw-${userId}-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
       userId,
+      workspaceId,
       postId,
       storageKey: clip.storageKey,
       fileName: clip.fileName,
@@ -861,6 +1281,7 @@ export async function createAutoEditPostImpl(data: {
 
   const job = await enqueueJob({
     userId,
+    workspaceId,
     postId,
     catalogItemId: track.id,
     jobType: "render_video",
@@ -872,7 +1293,9 @@ export async function createAutoEditPostImpl(data: {
       preset,
       burnHookOverlay: data.burnHookOverlay ?? profile?.burnHookOverlay ?? false,
       hookOverlayText: data.hookOverlayText?.trim() || "",
-      fullAutopilot: data.fullAutopilot ?? profile?.fullAutopilot ?? false,
+      fullAutopilot:
+        entitlements.allowFullAutopilot &&
+        (data.fullAutopilot ?? profile?.fullAutopilot ?? false),
       ...(typeof data.overrideMasterStartSec === "number" &&
       Number.isFinite(data.overrideMasterStartSec)
         ? { overrideMasterStartSec: data.overrideMasterStartSec }
@@ -907,8 +1330,9 @@ export async function createContentPackImpl(data: {
   hookOverlayText?: string;
   fullAutopilot?: boolean;
 }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const clipsToAttach = data.rawClips.slice(0, 6);
   if (clipsToAttach.length === 0) {
@@ -916,8 +1340,11 @@ export async function createContentPackImpl(data: {
   }
 
   const [profileRows, existingPosts, trackRows] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
     db
       .select()
       .from(artistCatalogItems)
@@ -974,9 +1401,16 @@ export async function createContentPackImpl(data: {
     plannedWindows?.length ??
     (typeof data.packCount === "number" ? Math.max(2, Math.min(8, data.packCount)) : 4);
 
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: packCount,
+  });
+
   const accumulatedPosts = [...existingPosts];
   const createdPostIds: string[] = [];
-  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+  const defaultCaption = `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
   const baseStamp = Date.now();
 
   for (let i = 0; i < packCount; i++) {
@@ -994,6 +1428,8 @@ export async function createContentPackImpl(data: {
     await db.insert(socialPosts).values({
       id: postId,
       userId,
+      workspaceId,
+      contentMode: "music",
       catalogItemId: track.id,
       title: postTitle,
       status: "editing",
@@ -1010,7 +1446,7 @@ export async function createContentPackImpl(data: {
       captionFr: defaultCaption,
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      hashtags: ["#newmusic", "#musicproducer"],
       shotList: [],
     });
 
@@ -1028,6 +1464,7 @@ export async function createContentPackImpl(data: {
       await db.insert(socialRawClips).values({
         id: `raw-${userId}-${baseStamp}-p${i}-c${cIdx}-${Math.random().toString(36).slice(2, 6)}`,
         userId,
+        workspaceId,
         postId,
         storageKey: clip.storageKey,
         fileName: clip.fileName,
@@ -1050,6 +1487,7 @@ export async function createContentPackImpl(data: {
 
     await enqueueJob({
       userId,
+      workspaceId,
       postId,
       catalogItemId: track.id,
       jobType: "render_video",
@@ -1059,7 +1497,9 @@ export async function createContentPackImpl(data: {
         preset,
         burnHookOverlay: data.burnHookOverlay ?? profile?.burnHookOverlay ?? false,
         hookOverlayText: data.hookOverlayText?.trim() || "",
-        fullAutopilot: data.fullAutopilot ?? profile?.fullAutopilot ?? false,
+        fullAutopilot:
+          entitlements.allowFullAutopilot &&
+          (data.fullAutopilot ?? profile?.fullAutopilot ?? false),
         packPlanIndex: i,
         packTotalCount: packCount,
         packSectionLabel: sectionLabel,
@@ -1321,8 +1761,16 @@ export async function rerenderPostImpl(data: {
 }
 
 export async function rerollPostCopyImpl(data: { postId: string }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "ai_direct",
+    requestedQty: 1,
+  });
 
   const [postRows, profileRows] = await Promise.all([
     db
@@ -1330,7 +1778,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
       .from(socialPosts)
       .where(and(eq(socialPosts.id, data.postId), eq(socialPosts.userId, userId)))
       .limit(1),
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
   ]);
 
   const post = postRows[0];
@@ -1341,39 +1789,71 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
     ? await db
         .select()
         .from(artistCatalogItems)
-        .where(eq(artistCatalogItems.id, post.catalogItemId))
+        .where(
+          and(
+            eq(artistCatalogItems.id, post.catalogItemId),
+            eq(artistCatalogItems.userId, userId),
+          ),
+        )
         .limit(1)
     : [];
   const track = trackRows[0];
 
-  const result = await rerollCopyWithGemini({
-    trackContext: {
-      title: track?.title || post.title,
-      slug: track?.slug ?? null,
-      bpm: Math.round(track?.audioAnalysis?.bpm || track?.bpm || 200),
-      albumOrChapter: track?.albumOrChapter,
-      releaseDate: track?.releaseDate,
-      scheduledFor: post.scheduledFor,
-      stageName: profile?.stageName || "LIL SBD",
-      defaultBioLink: profile?.defaultBioLink || "https://lilsbd.com",
-      streamingUrl: track?.streamingLinks?.spotify || track?.streamingLinks?.soundcloud || null,
-      smartLinkUrl: track?.slug
-        ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
-        : null,
-      downloadUrl: track?.slug
-        ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink)
-        : null,
-      artists: track?.artists ?? [],
-      collaboratorHandles: track?.collaboratorHandles ?? [],
-      isFreeDownload: track ? isFreeDownloadBootleg(track) : false,
-    },
-    sceneSummary: post.editRecipe?.aiDirector?.sceneSummary,
-    previousCaption: post.captionEn,
-    profileGeminiModel: profile?.geminiModel,
-    variationSeed: Math.floor(Date.now() / 1000) % 997,
-  });
+  const result =
+    !track && post.contentMode === "creator_brand"
+      ? await generateCreatorBrandCopyWithGemini({
+          stageName: profile?.stageName || workspace.name,
+          genre: profile?.genre || workspace.primaryGenre,
+          tagline: profile?.tagline,
+          brandVoice: profile?.brandVoice || workspace.brandVoice,
+          defaultBioLink: profile?.defaultBioLink,
+          topicOrTitle: post.title,
+          notes: post.captionEn,
+          profileGeminiModel: profile?.geminiModel,
+        })
+      : await rerollCopyWithGemini({
+          trackContext: {
+            title: track?.title || post.title,
+            slug: track?.slug ?? null,
+            bpm: Math.round(track?.audioAnalysis?.bpm || track?.bpm || 128),
+            albumOrChapter: track?.albumOrChapter,
+            releaseDate: track?.releaseDate,
+            scheduledFor: post.scheduledFor,
+            stageName: profile?.stageName || workspace.name,
+            genre: track?.genreTag || profile?.genre || workspace.primaryGenre,
+            tagline: profile?.tagline,
+            brandVoice: profile?.brandVoice || workspace.brandVoice,
+            defaultBioLink: profile?.defaultBioLink || "",
+            streamingUrl: track?.streamingLinks?.spotify || track?.streamingLinks?.soundcloud || null,
+            smartLinkUrl: track?.slug
+              ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
+              : null,
+            downloadUrl: track?.slug
+              ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink)
+              : null,
+            artists: track?.artists ?? [],
+            collaboratorHandles: track?.collaboratorHandles ?? [],
+            isFreeDownload: track ? isFreeDownloadBootleg(track) : false,
+          },
+          sceneSummary: post.editRecipe?.aiDirector?.sceneSummary,
+          previousCaption: post.captionEn,
+          profileGeminiModel: profile?.geminiModel,
+          variationSeed: Math.floor(Date.now() / 1000) % 997,
+        });
 
-    await db
+  if (result.source === "gemini") {
+    await recordUsageEvent({
+      organizationId: organization.id,
+      workspaceId,
+      userId,
+      eventType: "ai_copy_reroll",
+      quantity: 1,
+      unit: "calls",
+      metadata: { postId: post.id, model: result.model },
+    });
+  }
+
+  await db
     .update(socialPosts)
     .set({
       title: result.copy.title,
@@ -1453,7 +1933,10 @@ export async function deleteStoredMediaImpl(data: { storageKeys: string[] }) {
 }
 
 export async function runReadinessProbesImpl(data?: { probeIds?: ReadinessProbeId[] }) {
-  const session = await requireSessionImpl();
+  const { session, isPlatformAdmin } = await requireWorkspaceSessionImpl();
+  if (!isPlatformAdmin && process.env.NODE_ENV === "production") {
+    throw new Error("FORBIDDEN: System readiness diagnostics are restricted to platform administrators.");
+  }
   const results = await runLiveReadinessProbes({
     userId: session.user.id,
     probeIds: data?.probeIds,
@@ -1473,29 +1956,43 @@ export async function upsertSocialConnectionImpl(data: {
   refreshToken?: string;
   metadata?: SocialConnectionMetadata;
 }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
-  const existing = await db
-    .select()
-    .from(socialConnections)
-    .where(
-      and(
-        eq(socialConnections.userId, userId),
-        eq(socialConnections.platform, data.platform),
-      ),
-    )
-    .limit(1);
+  const [existing, allOrgConnections] = await Promise.all([
+    db
+      .select()
+      .from(socialConnections)
+      .where(
+        and(
+          eq(socialConnections.userId, userId),
+          eq(socialConnections.workspaceId, workspaceId),
+          eq(socialConnections.platform, data.platform),
+        ),
+      )
+      .limit(1),
+    db
+      .select({ id: socialConnections.id })
+      .from(socialConnections)
+      .where(eq(socialConnections.userId, userId)),
+  ]);
+
+  if (existing.length === 0 && allOrgConnections.length >= entitlements.maxSocialConnections) {
+    throw new Error(
+      `QUOTA_EXCEEDED: Your ${entitlements.label} plan supports up to ${entitlements.maxSocialConnections} connected social accounts. Upgrade your plan to connect more channels.`,
+    );
+  }
 
   let tokenToSave =
     data.accessToken === "__KEEP_EXISTING__" && existing[0]
-      ? existing[0].accessToken
+      ? decryptSecret(existing[0].accessToken)
       : data.accessToken.trim();
 
   const refreshToSave =
     data.refreshToken === "__KEEP_EXISTING__" && existing[0]
-      ? existing[0].refreshToken
-      : data.refreshToken?.trim() || existing[0]?.refreshToken || null;
+      ? decryptOptionalSecret(existing[0].refreshToken)
+      : data.refreshToken?.trim() || decryptOptionalSecret(existing[0]?.refreshToken) || null;
 
   let resolvedAccountId = data.externalAccountId.trim();
   let resolvedAccountName = data.accountName.trim();
@@ -1535,8 +2032,9 @@ export async function upsertSocialConnectionImpl(data: {
         "fields",
         "id,name,instagram_business_account{id,username,name}",
       );
-      pagesUrl.searchParams.set("access_token", tokenToSave);
-      const pagesRes = await fetch(pagesUrl);
+      const pagesRes = await fetch(pagesUrl, {
+        headers: { Authorization: `Bearer ${tokenToSave}` },
+      });
       const pagesJson = (await pagesRes.json()) as {
         data?: Array<{
           instagram_business_account?: {
@@ -1603,45 +2101,72 @@ export async function upsertSocialConnectionImpl(data: {
     }
   }
 
-  await db
-    .delete(socialConnections)
-    .where(
-      and(
-        eq(socialConnections.userId, userId),
-        eq(socialConnections.platform, data.platform),
-      ),
-    );
+  const id = `conn-${workspaceId}-${data.platform}`;
+  const encryptedAccess = encryptSecret(tokenToSave);
+  const encryptedRefresh = encryptOptionalSecret(refreshToSave);
 
-  const id = `conn-${userId}-${data.platform}`;
-  await db.insert(socialConnections).values({
-    id,
-    userId,
-    platform: data.platform,
-    accountName: resolvedAccountName || data.platform,
-    externalAccountId: resolvedAccountId || "auto",
-    accessToken: tokenToSave,
-    refreshToken: refreshToSave,
-    tokenExpiresAt,
-    metadata: {
-      ...(existing[0]?.metadata ?? {}),
-      ...(data.metadata ?? {}),
-    },
-    updatedAt: new Date(),
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(socialConnections)
+      .where(
+        and(
+          eq(socialConnections.userId, userId),
+          eq(socialConnections.workspaceId, workspaceId),
+          eq(socialConnections.platform, data.platform),
+        ),
+      );
+
+    await tx.insert(socialConnections).values({
+      id,
+      userId,
+      workspaceId,
+      platform: data.platform,
+      accountName: resolvedAccountName || data.platform,
+      externalAccountId: resolvedAccountId || "auto",
+      accessToken: encryptedAccess,
+      refreshToken: encryptedRefresh,
+      tokenExpiresAt,
+      metadata: {
+        ...(existing[0]?.metadata ?? {}),
+        ...(data.metadata ?? {}),
+      },
+      updatedAt: new Date(),
+    });
+  });
+
+  await recordAuditLog({
+    organizationId: organization.id,
+    workspaceId,
+    actorUserId: userId,
+    action: "social_connection.connected",
+    resourceType: "social_connection",
+    resourceId: id,
+    metadata: { platform: data.platform, accountName: resolvedAccountName || data.platform },
   });
 
   return { id };
 }
 
 export async function disconnectSocialAccountImpl(data: { platform: PublishablePlatform }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
   await db
     .delete(socialConnections)
     .where(
       and(
         eq(socialConnections.userId, session.user.id),
+        eq(socialConnections.workspaceId, workspace.id),
         eq(socialConnections.platform, data.platform),
       ),
     );
+  await recordAuditLog({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    actorUserId: session.user.id,
+    action: "social_connection.disconnected",
+    resourceType: "social_connection",
+    resourceId: `${workspace.id}:${data.platform}`,
+    metadata: { platform: data.platform },
+  });
   return { ok: true };
 }
 
@@ -1678,15 +2203,25 @@ export async function testSocialConnectionImpl(data: { platform: PublishablePlat
 }
 
 export async function syncLilSbdCatalogImpl() {
-  const session = await requireSessionImpl();
+  const { session, workspace, isPlatformAdmin } = await requireWorkspaceSessionImpl();
+  if (!isPlatformAdmin && process.env.NODE_ENV === "production") {
+    throw new Error("FORBIDDEN: Personal catalog sync is restricted to the site owner.");
+  }
   const userId = session.user.id;
+  const workspaceId = workspace.id;
   let syncedCount = 0;
 
   for (const song of songs) {
     const existing = await db
       .select()
       .from(artistCatalogItems)
-      .where(and(eq(artistCatalogItems.userId, userId), eq(artistCatalogItems.slug, song.slug)))
+      .where(
+        and(
+          eq(artistCatalogItems.userId, userId),
+          eq(artistCatalogItems.workspaceId, workspaceId),
+          eq(artistCatalogItems.slug, song.slug),
+        ),
+      )
       .limit(1);
 
     const hasSpotify = "spotify" in song.links && Boolean(song.links.spotify);
@@ -1700,8 +2235,9 @@ export async function syncLilSbdCatalogImpl() {
 
     if (existing.length === 0) {
       await db.insert(artistCatalogItems).values({
-        id: `cat-sync-${userId}-${song.slug}`,
+        id: `cat-sync-${workspaceId}-${song.slug}`,
         userId,
+        workspaceId,
         type: "track",
         slug: song.slug,
         title: song.title,
@@ -1774,8 +2310,9 @@ export async function upsertCatalogItemImpl(data: {
     customUrl?: string;
   };
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
   const slug = data.title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
@@ -1860,6 +2397,7 @@ export async function upsertCatalogItemImpl(data: {
   await db.insert(artistCatalogItems).values({
     id,
     userId,
+    workspaceId,
     type: data.type as CatalogItemType,
     slug,
     title: data.title,
@@ -1872,19 +2410,20 @@ export async function upsertCatalogItemImpl(data: {
     keySignature: data.keySignature,
     genreTag: data.genreTag,
     description: data.description ?? null,
-    artists: cleanArtists && cleanArtists.length > 0 ? cleanArtists : ["LIL SBD"],
+    artists: cleanArtists && cleanArtists.length > 0 ? cleanArtists : [workspace.name || "Artist"],
     collaboratorHandles: cleanHandles ?? [],
     isFreeDownload: Boolean(data.isFreeDownload),
     streamingLinks: data.streamingLinks,
     hookTimestamps: [
       { label: "1st Drop", startSec: 40, endSec: 56 },
-      { label: "2nd Kick Switch", startSec: 72, endSec: 88 },
+      { label: "2nd Section", startSec: 72, endSec: 88 },
     ],
   });
 
   if (data.masterAudioPath || data.audioPreviewUrl) {
     await enqueueJob({
       userId,
+      workspaceId,
       catalogItemId: id,
       jobType: "analyze_track",
       stageLabel: `Queued audio analysis for ${data.title}`,
@@ -2241,6 +2780,47 @@ export async function upsertSocialPostImpl(data: {
     return next;
   };
 
+  // Verify tenant ownership on any linked foreign keys to prevent cross-tenant IDORs
+  const [verifiedCatalog, verifiedCampaign, verifiedTemplate] = await Promise.all([
+    data.catalogItemId
+      ? db
+          .select({ id: artistCatalogItems.id })
+          .from(artistCatalogItems)
+          .where(
+            and(
+              eq(artistCatalogItems.id, data.catalogItemId),
+              eq(artistCatalogItems.userId, userId),
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+    data.campaignId
+      ? db
+          .select({ id: releaseCampaigns.id })
+          .from(releaseCampaigns)
+          .where(
+            and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, userId)),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+    data.templateId
+      ? db
+          .select({ id: ideaTemplates.id })
+          .from(ideaTemplates)
+          .where(
+            and(
+              eq(ideaTemplates.id, data.templateId),
+              or(eq(ideaTemplates.userId, userId), isNull(ideaTemplates.userId)),
+            ),
+          )
+          .limit(1)
+      : Promise.resolve([]),
+  ]);
+
+  const safeCatalogItemId = data.catalogItemId ? (verifiedCatalog[0]?.id ?? null) : null;
+  const safeCampaignId = data.campaignId ? (verifiedCampaign[0]?.id ?? null) : null;
+  const safeTemplateId = data.templateId ? (verifiedTemplate[0]?.id ?? null) : null;
+
   if (data.id) {
     const existingRows = await db
       .select({ platformDeliveries: socialPosts.platformDeliveries })
@@ -2253,9 +2833,9 @@ export async function upsertSocialPostImpl(data: {
     await db
       .update(socialPosts)
       .set({
-        campaignId: data.campaignId ?? null,
-        catalogItemId: data.catalogItemId ?? null,
-        templateId: data.templateId ?? null,
+        campaignId: safeCampaignId,
+        catalogItemId: safeCatalogItemId,
+        templateId: safeTemplateId,
         title: data.title,
         status: data.status,
         platforms: data.platforms,
@@ -2298,9 +2878,9 @@ export async function upsertSocialPostImpl(data: {
   await db.insert(socialPosts).values({
     id,
     userId,
-    campaignId: data.campaignId ?? null,
-    catalogItemId: data.catalogItemId ?? null,
-    templateId: data.templateId ?? null,
+    campaignId: safeCampaignId,
+    catalogItemId: safeCatalogItemId,
+    templateId: safeTemplateId,
     title: data.title,
     status: data.status,
     platforms: data.platforms,
@@ -2392,7 +2972,16 @@ export async function instantiateIdeaTemplateImpl(data: {
   const userId = session.user.id;
 
   const [tplRows, profileRows, catalogRows] = await Promise.all([
-    db.select().from(ideaTemplates).where(eq(ideaTemplates.id, data.templateId)).limit(1),
+    db
+      .select()
+      .from(ideaTemplates)
+      .where(
+        and(
+          eq(ideaTemplates.id, data.templateId),
+          or(eq(ideaTemplates.userId, userId), isNull(ideaTemplates.userId)),
+        ),
+      )
+      .limit(1),
     db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
     data.catalogItemId
       ? db
@@ -2520,12 +3109,7 @@ export async function createCustomIdeaTemplateImpl(data: {
         suggestedHashtags: data.suggestedHashtags,
         whyItWorks: data.whyItWorks,
       })
-      .where(
-        and(
-          eq(ideaTemplates.id, data.id),
-          or(eq(ideaTemplates.userId, userId), isNull(ideaTemplates.userId)),
-        ),
-      );
+      .where(and(eq(ideaTemplates.id, data.id), eq(ideaTemplates.userId, userId)));
     return { id: data.id };
   }
 
@@ -2561,12 +3145,7 @@ export async function deleteCustomIdeaTemplateImpl(data: { id: string }) {
   const session = await requireSessionImpl();
   await db
     .delete(ideaTemplates)
-    .where(
-      and(
-        eq(ideaTemplates.id, data.id),
-        or(eq(ideaTemplates.userId, session.user.id), isNull(ideaTemplates.userId)),
-      ),
-    );
+    .where(and(eq(ideaTemplates.id, data.id), eq(ideaTemplates.userId, session.user.id)));
   return { ok: true };
 }
 
@@ -2577,11 +3156,12 @@ export async function generateReleaseCampaignImpl(data: {
   releaseDate: string;
   notes?: string;
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, catalogRows] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     data.catalogItemId
       ? db
           .select()
@@ -2617,20 +3197,20 @@ export async function generateReleaseCampaignImpl(data: {
     title: data.title.trim(),
     campaignType: data.campaignType === "course_promo" ? "single_release" : data.campaignType,
     releaseDate: anchorDate,
-    stageName: profile?.stageName ?? "LIL SBD",
-    defaultBioLink: profile?.defaultBioLink ?? "https://lilsbd.com",
+    stageName: profile?.stageName ?? workspace.name,
+    defaultBioLink: profile?.defaultBioLink ?? "",
     cadenceTime: profile?.cadenceTime ?? "18:00",
+    timezone: profile?.timezone ?? "UTC",
   });
 
   const campaignId = `camp-${userId}-${Date.now()}`;
-  const dayMs = 86_400_000;
-  const [hStr, mStr] = (profile?.cadenceTime ?? "18:00").split(":");
-  const cadenceH = Number.isFinite(Number(hStr)) ? Number(hStr) : 18;
-  const cadenceM = Number.isFinite(Number(mStr)) ? Number(mStr) : 0;
+  const cadenceTime = profile?.cadenceTime ?? "18:00";
+  const timezone = profile?.timezone ?? "UTC";
 
   await db.insert(releaseCampaigns).values({
     id: campaignId,
     userId,
+    workspaceId,
     catalogItemId: catalogItem?.id ?? null,
     title: data.title.trim(),
     campaignType: data.campaignType === "course_promo" ? "single_release" : data.campaignType,
@@ -2647,12 +3227,13 @@ export async function generateReleaseCampaignImpl(data: {
 
   for (let i = 0; i < rollout.steps.length; i++) {
     const step = rollout.steps[i]!;
-    const scheduledFor = new Date(anchorDate.getTime() + step.dayOffset * dayMs);
-    scheduledFor.setUTCHours(cadenceH, cadenceM, 0, 0);
+    const scheduledFor = buildDateAtCadenceTime(anchorDate, step.dayOffset, cadenceTime, timezone);
 
     await db.insert(socialPosts).values({
       id: `post-${campaignId}-${i + 1}`,
       userId,
+      workspaceId,
+      contentMode: "music",
       campaignId,
       catalogItemId: catalogItem?.id ?? null,
       title: `${trackTitle} — ${step.titleSuffix}`,
@@ -2772,12 +3353,7 @@ export async function updateHashtagPresetImpl(data: {
       platform: data.platform,
       tags: data.tags.map((t) => (t.startsWith("#") ? t : `#${t}`)),
     })
-    .where(
-      and(
-        eq(hashtagPresets.id, data.id),
-        or(eq(hashtagPresets.userId, session.user.id), isNull(hashtagPresets.userId)),
-      ),
-    );
+    .where(and(eq(hashtagPresets.id, data.id), eq(hashtagPresets.userId, session.user.id)));
   return { ok: true };
 }
 
@@ -2785,12 +3361,7 @@ export async function deleteHashtagPresetImpl(data: { id: string }) {
   const session = await requireSessionImpl();
   await db
     .delete(hashtagPresets)
-    .where(
-      and(
-        eq(hashtagPresets.id, data.id),
-        or(eq(hashtagPresets.userId, session.user.id), isNull(hashtagPresets.userId)),
-      ),
-    );
+    .where(and(eq(hashtagPresets.id, data.id), eq(hashtagPresets.userId, session.user.id)));
   return { ok: true };
 }
 
@@ -2892,8 +3463,9 @@ export async function saveRawClipToVaultImpl(data: {
   tags?: BrollVibeTag[];
   energyLevel?: BrollEnergyLevel;
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const rawRows = await db
     .select()
@@ -2965,6 +3537,7 @@ export async function saveRawClipToVaultImpl(data: {
     .values({
       id: `broll-${userId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       userId,
+      workspaceId,
       storageKey: rawClip.storageKey,
       thumbnailUrl,
       label,
@@ -2999,23 +3572,38 @@ export async function generateVaultFillBatchImpl(data: {
   preset?: EditPreset;
   platforms?: PublishablePlatform[];
 }) {
-  const session = await requireSessionImpl();
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, catalog, brollClips, existingPosts] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     db
       .select()
       .from(artistCatalogItems)
-      .where(eq(artistCatalogItems.userId, userId))
+      .where(
+        and(eq(artistCatalogItems.userId, userId), eq(artistCatalogItems.workspaceId, workspaceId)),
+      )
       .orderBy(desc(artistCatalogItems.releaseDate)),
     db
       .select()
       .from(socialBrollClips)
-      .where(eq(socialBrollClips.userId, userId))
+      .where(
+        and(eq(socialBrollClips.userId, userId), eq(socialBrollClips.workspaceId, workspaceId)),
+      )
       .orderBy(desc(socialBrollClips.createdAt)),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
   ]);
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: Math.max(1, data.slotCount ?? 1),
+  });
 
   const profile = profileRows[0];
   if (brollClips.length === 0) {
@@ -3091,6 +3679,8 @@ export async function generateVaultFillBatchImpl(data: {
     await db.insert(socialPosts).values({
       id: postId,
       userId,
+      workspaceId,
+      contentMode: "music",
       catalogItemId: track.id,
       title: `${track.title} — ${item.dropLabel}`,
       status: "editing",
@@ -3107,7 +3697,7 @@ export async function generateVaultFillBatchImpl(data: {
       captionFr: defaultCaption,
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+      hashtags: ["#newmusic", "#musicproducer"],
       shotList: [],
     });
 
@@ -3116,6 +3706,7 @@ export async function generateVaultFillBatchImpl(data: {
       await db.insert(socialRawClips).values({
         id: `raw-${userId}-${baseStamp}-${i}-${cIdx}-${Math.random().toString(36).slice(2, 5)}`,
         userId,
+        workspaceId,
         postId,
         storageKey: placement.storageKey,
         fileName: placement.fileName,
@@ -3136,6 +3727,7 @@ export async function generateVaultFillBatchImpl(data: {
 
     await enqueueJob({
       userId,
+      workspaceId,
       postId,
       catalogItemId: track.id,
       jobType: "render_video",
@@ -3880,4 +4472,302 @@ export async function publishPromoStoryToInstagramImpl(data: {
     mode: "published" as const,
     delivery,
   };
+}
+
+// ============================================================================
+// 11. Phase 3 — Notifications, Approval Links, Analytics, Bulk Queue/Vault & PLG
+// ============================================================================
+
+export async function markNotificationReadImpl(data: { notificationId?: string; markAll?: boolean }) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  if (data.markAll) {
+    return markAllNotificationsRead(session.user.id, workspace.id);
+  }
+  if (data.notificationId) {
+    return markNotificationRead(session.user.id, data.notificationId);
+  }
+  return { ok: true };
+}
+
+export async function bulkShiftAutopilotQueueImpl(data: { shiftDays: number }) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  const shiftDays = Math.max(-30, Math.min(30, Math.round(data.shiftDays)));
+  if (shiftDays === 0) return { shiftedCount: 0 };
+
+  const queued = await db
+    .select()
+    .from(socialPosts)
+    .where(
+      and(
+        eq(socialPosts.userId, session.user.id),
+        eq(socialPosts.workspaceId, workspace.id),
+        ne(socialPosts.status, "posted"),
+      ),
+    );
+
+  const shiftMs = shiftDays * 86_400_000;
+  let shiftedCount = 0;
+  for (const post of queued) {
+    if (!post.scheduledFor) continue;
+    if (post.reviewStatus !== "approved" && !post.autoPublish) continue;
+    const nextDate = new Date(new Date(post.scheduledFor).getTime() + shiftMs);
+    await db
+      .update(socialPosts)
+      .set({ scheduledFor: nextDate, updatedAt: new Date() })
+      .where(eq(socialPosts.id, post.id));
+    shiftedCount++;
+  }
+
+  emitWorkspaceEvent({
+    type: "post.updated",
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    payload: { action: "bulk_shift", shiftDays, shiftedCount },
+  });
+
+  return { shiftedCount };
+}
+
+export async function bulkUpdateBrollClipsImpl(data: {
+  clipIds: string[];
+  addTag?: BrollVibeTag;
+  energyLevel?: BrollEnergyLevel;
+  deleteAll?: boolean;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  const uniqueIds = Array.from(new Set(data.clipIds.filter(Boolean))).slice(0, 100);
+  if (uniqueIds.length === 0) return { affectedCount: 0 };
+
+  const existing = await db
+    .select()
+    .from(socialBrollClips)
+    .where(
+      and(
+        eq(socialBrollClips.userId, session.user.id),
+        eq(socialBrollClips.workspaceId, workspace.id),
+      ),
+    );
+  const ownedMap = new Map(existing.map((c) => [c.id, c]));
+  const targets = uniqueIds
+    .map((id) => ownedMap.get(id))
+    .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+  if (data.deleteAll) {
+    for (const clip of targets) {
+      await db
+        .delete(socialBrollClips)
+        .where(and(eq(socialBrollClips.id, clip.id), eq(socialBrollClips.userId, session.user.id)));
+    }
+    return { affectedCount: targets.length };
+  }
+
+  for (const clip of targets) {
+    const nextTags = data.addTag
+      ? Array.from(new Set([...(clip.tags ?? []), data.addTag]))
+      : clip.tags;
+    await db
+      .update(socialBrollClips)
+      .set({
+        ...(data.addTag ? { tags: nextTags } : {}),
+        ...(data.energyLevel ? { energyLevel: data.energyLevel } : {}),
+        updatedAt: new Date(),
+      })
+      .where(and(eq(socialBrollClips.id, clip.id), eq(socialBrollClips.userId, session.user.id)));
+  }
+
+  return { affectedCount: targets.length };
+}
+
+export async function createReviewLinkImpl(data: {
+  postId: string;
+  label?: string;
+  allowApproval?: boolean;
+  expiresInDays?: number;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return createReviewLink({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    postId: data.postId,
+    label: data.label,
+    allowApproval: data.allowApproval,
+    expiresInDays: data.expiresInDays,
+  });
+}
+
+export async function revokeReviewLinkImpl(data: { linkId: string }) {
+  const { session } = await requireWorkspaceSessionImpl();
+  return revokeReviewLink(session.user.id, data.linkId);
+}
+
+export async function getPublicReviewLinkImpl(data: { token: string }) {
+  return getPublicReviewByToken(data.token);
+}
+
+export async function submitPublicReviewCommentImpl(data: {
+  token: string;
+  authorName: string;
+  body: string;
+  timestampSec?: number | null;
+  decision?: "comment" | "approved" | "changes_requested";
+}) {
+  return submitPublicReviewComment(data);
+}
+
+export async function getAnalyticsGrowthDashboardImpl() {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const [analytics, reviewLinksList, referral] = await Promise.all([
+    getWorkspaceAnalyticsSummary(session.user.id, workspace.id),
+    listWorkspaceReviewLinks(session.user.id, workspace.id),
+    getOrCreateReferralCode({
+      organizationId: organization.id,
+      ownerUserId: session.user.id,
+      slugHint: workspace.slug || organization.slug,
+    }),
+  ]);
+  return { analytics, reviewLinks: reviewLinksList, referral };
+}
+
+export async function recordManualPostMetricsImpl(data: {
+  postId: string;
+  platform: SocialPlatform;
+  views: number;
+  likes?: number;
+  comments?: number;
+  shares?: number;
+  saves?: number;
+  completionRatePct?: number | null;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  const [owned] = await db
+    .select({ id: socialPosts.id })
+    .from(socialPosts)
+    .where(and(eq(socialPosts.id, data.postId), eq(socialPosts.userId, session.user.id)))
+    .limit(1);
+  if (!owned) {
+    throw new Error("Post not found");
+  }
+  return recordPostMetricsSnapshot({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    postId: data.postId,
+    platform: data.platform,
+    views: data.views,
+    likes: data.likes,
+    comments: data.comments,
+    shares: data.shares,
+    saves: data.saves,
+    completionRatePct: data.completionRatePct,
+  });
+}
+
+export async function syncWorkspaceAnalyticsImpl() {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return syncWorkspaceAnalyticsSnapshots(session.user.id, workspace.id);
+}
+
+// ============================================================================
+// 12. Phase 4 — Stripe Billing, Developer API Keys, Webhooks & Compliance Export
+// ============================================================================
+
+export async function getDeveloperBillingPanelImpl() {
+  const { organization, workspace } = await requireWorkspaceSessionImpl();
+  const [keys, webhooks, auditTrail] = await Promise.all([
+    listWorkspaceApiKeys(workspace.id),
+    listOutboundWebhooks(workspace.id),
+    listWorkspaceAuditLogs(workspace.id, 30),
+  ]);
+  return {
+    stripeConfigured: isStripeConfigured(),
+    hasStripeCustomer: Boolean(organization.stripeCustomerId),
+    planTier: organization.planTier,
+    subscriptionStatus: organization.subscriptionStatus,
+    apiKeys: keys,
+    webhooks,
+    auditTrail,
+  };
+}
+
+export async function createStripeCheckoutImpl(data: { planTier: PaidPlanTier }) {
+  const { session, organization } = await requireWorkspaceSessionImpl();
+  return createStripeCheckoutSession({
+    organizationId: organization.id,
+    userId: session.user.id,
+    userEmail: session.user.email,
+    planTier: data.planTier,
+    stripeCustomerId: organization.stripeCustomerId,
+  });
+}
+
+export async function createStripePortalImpl() {
+  const { organization } = await requireWorkspaceSessionImpl();
+  if (!organization.stripeCustomerId) {
+    throw new Error("No active Stripe billing profile found for this organization yet.");
+  }
+  return createStripeBillingPortalSession({
+    stripeCustomerId: organization.stripeCustomerId,
+  });
+}
+
+export async function createApiKeyImpl(data: {
+  name: string;
+  scopes: Array<"posts:read" | "posts:write" | "analytics:read" | "vault:read" | "webhooks:manage">;
+  expiresInDays?: number | null;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  return createWorkspaceApiKey({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    userId: session.user.id,
+    name: data.name,
+    scopes: data.scopes,
+    expiresInDays: data.expiresInDays,
+  });
+}
+
+export async function revokeApiKeyImpl(data: { keyId: string }) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  return revokeWorkspaceApiKey({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    userId: session.user.id,
+    keyId: data.keyId,
+  });
+}
+
+export async function createOutboundWebhookImpl(data: {
+  label: string;
+  url: string;
+  events: Array<
+    "render.completed" | "render.failed" | "post.published" | "post.approved" | "review.commented"
+  >;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  return createOutboundWebhook({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    userId: session.user.id,
+    label: data.label,
+    url: data.url,
+    events: data.events,
+  });
+}
+
+export async function deleteOutboundWebhookImpl(data: { webhookId: string }) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  return deleteOutboundWebhook({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    userId: session.user.id,
+    webhookId: data.webhookId,
+  });
+}
+
+export async function exportComplianceBundleImpl() {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  return exportWorkspaceComplianceBundle({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    actorUserId: session.user.id,
+  });
 }

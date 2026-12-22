@@ -2,6 +2,7 @@ import { existsSync, unlinkSync } from "node:fs";
 import type { TrackAudioAnalysis } from "@lilsbd/db/schema";
 import { computeOnsetAndEnergyEnvelopes, decodeAudioToMonoPcm } from "./audio-analysis.server";
 import { ensureLocalMediaFile } from "./media-storage.server";
+import { isWithinManagedMediaDirs } from "./security.server";
 
 export interface AudioSyncResult {
   /** Timestamp in the master track (seconds) corresponding to t = 0 of the raw clip. */
@@ -298,9 +299,10 @@ export async function syncRawClipFilesToMasterFile(params: {
 
   return Promise.all(
     params.rawClipStorageKeysOrPaths.map(async (storageKeyOrPath) => {
-      const clipLocal = existsSync(storageKeyOrPath)
-        ? { localPath: storageKeyOrPath, isTemporary: false }
-        : await ensureLocalMediaFile(storageKeyOrPath);
+      const clipLocal =
+        isWithinManagedMediaDirs(storageKeyOrPath) && existsSync(storageKeyOrPath)
+          ? { localPath: storageKeyOrPath, isTemporary: false }
+          : await ensureLocalMediaFile(storageKeyOrPath);
 
       try {
         let clipSamples: Float32Array;

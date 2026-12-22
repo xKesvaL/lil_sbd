@@ -170,9 +170,14 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
       accessToken: "tok",
     });
 
-    expect(withPublicCover.get("cover_url")).toBe(
+    const coverUrl = withPublicCover.get("cover_url");
+    expect(coverUrl).toBeTruthy();
+    const parsedCover = new URL(coverUrl!);
+    expect(`${parsedCover.origin}${parsedCover.pathname}`).toBe(
       "https://lilsbd.com/api/socials/media/thumbs/phonkyzaag-cover.jpg",
     );
+    expect(parsedCover.searchParams.get("exp")).toBeTruthy();
+    expect(parsedCover.searchParams.get("sig")).toBeTruthy();
     expect(withPublicCover.get("thumb_offset")).toBeNull();
 
     // Without a public cover URL, should fall back cleanly to thumb_offset in ms

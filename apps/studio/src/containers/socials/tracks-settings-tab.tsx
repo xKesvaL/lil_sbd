@@ -50,6 +50,10 @@ import type {
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
 import type {
+  MonthlyUsageSummary,
+  PlanEntitlements,
+} from "#/server/entitlements.server";
+import type {
   ReadinessProbeId,
   ReadinessProbeResult,
   StudioReminder,
@@ -105,10 +109,16 @@ interface TracksSettingsTabProps {
   oauthEnvConfigured: Record<PublishablePlatform, boolean>;
   storageStats?: StorageStatsSummary;
   diagnostics?: SystemDiagnostics;
+  entitlements?: PlanEntitlements;
+  usage?: MonthlyUsageSummary;
+  workspaceCount?: number;
+  isPlatformAdmin?: boolean;
   setupReminders?: StudioReminder[];
   recentJobs?: BackgroundJobRecord[];
   activeSection?: SettingsSection;
   hideCatalogTab?: boolean;
+  hideSubNav?: boolean;
+  hideStorageInSystem?: boolean;
   oauthErrorBanner?: string | null;
   onDismissOAuthError?: () => void;
   initialSetupPlatform?: PublishablePlatform | null;
@@ -225,10 +235,16 @@ export function TracksSettingsTab({
   oauthEnvConfigured,
   storageStats,
   diagnostics,
+  entitlements,
+  usage,
+  workspaceCount = 1,
+  isPlatformAdmin,
   setupReminders = [],
   recentJobs = [],
   activeSection,
   hideCatalogTab = false,
+  hideSubNav = false,
+  hideStorageInSystem = false,
   oauthErrorBanner = null,
   onDismissOAuthError,
   initialSetupPlatform = null,
@@ -249,11 +265,13 @@ export function TracksSettingsTab({
 
   // Autopilot Cadence & Defaults state (REC-49, REC-54)
   const [stageName, setStageName] = useState(profile.stageName);
+  const [genre, setGenre] = useState(profile.genre || "Electronic / Pop");
+  const [brandVoice, setBrandVoice] = useState(profile.brandVoice ?? "");
   const [primaryLanguage, setPrimaryLanguage] = useState<"en" | "fr" | "bilingual">(
     (profile.primaryLanguage as "en" | "fr" | "bilingual") || "en",
   );
   const [defaultBioLink, setDefaultBioLink] = useState(profile.defaultBioLink);
-  const [timezone, setTimezone] = useState(profile.timezone || "Europe/Paris");
+  const [timezone, setTimezone] = useState(profile.timezone || "UTC");
   const [cadenceDays, setCadenceDays] = useState<number[]>(
     profile.cadenceDays?.length ? profile.cadenceDays : [1, 3, 5, 0],
   );
@@ -287,9 +305,11 @@ export function TracksSettingsTab({
 
   const resetCadenceForm = useCallback((nextProfile: ArtistProfileRecord) => {
     setStageName(nextProfile.stageName);
+    setGenre(nextProfile.genre || "Electronic / Pop");
+    setBrandVoice(nextProfile.brandVoice ?? "");
     setPrimaryLanguage((nextProfile.primaryLanguage as "en" | "fr" | "bilingual") || "en");
     setDefaultBioLink(nextProfile.defaultBioLink);
-    setTimezone(nextProfile.timezone || "Europe/Paris");
+    setTimezone(nextProfile.timezone || "UTC");
     setCadenceDays(nextProfile.cadenceDays?.length ? nextProfile.cadenceDays : [1, 3, 5, 0]);
     setCadenceTime(nextProfile.cadenceTime || "18:00");
     setTargetPlatforms(getProfilePublishablePlatforms(nextProfile));
@@ -329,9 +349,11 @@ export function TracksSettingsTab({
 
   const isSettingsDirty =
     stageName !== profile.stageName ||
+    genre !== (profile.genre || "Electronic / Pop") ||
+    brandVoice !== (profile.brandVoice ?? "") ||
     primaryLanguage !== ((profile.primaryLanguage as "en" | "fr" | "bilingual") || "en") ||
     defaultBioLink !== profile.defaultBioLink ||
-    timezone !== (profile.timezone || "Europe/Paris") ||
+    timezone !== (profile.timezone || "UTC") ||
     JSON.stringify([...cadenceDays].sort()) !== JSON.stringify([...initialCadenceDays].sort()) ||
     JSON.stringify([...targetPlatforms].sort()) !==
       JSON.stringify([...initialTargetPlatforms].sort()) ||
@@ -487,8 +509,11 @@ export function TracksSettingsTab({
       7,
       Math.min(3650, Math.round(Number(renderedRetentionDays) || 90)),
     );
-    const parsedCapGb = Math.max(1, Math.min(500, Math.round(Number(storageCapGb) || 8)));
-    const normalizedStage = stageName.trim() || "LIL SBD";
+    const maxPlanCapGb = entitlements?.maxStorageCapGb ?? 500;
+    const parsedCapGb = Math.max(1, Math.min(maxPlanCapGb, Math.round(Number(storageCapGb) || 2)));
+    const normalizedStage = stageName.trim() || "Artist";
+    const normalizedGenre = genre.trim() || "Electronic / Pop";
+    const normalizedVoice = brandVoice.trim();
     const normalizedBioLink = defaultBioLink.trim();
     const normalizedGemini = geminiModel.trim();
     const normalizedDiscord = discordWebhookUrl.trim();
@@ -497,8 +522,9 @@ export function TracksSettingsTab({
       await updateArtistProfileServerFn({
         data: {
           stageName: normalizedStage,
-          genre: profile.genre,
+          genre: normalizedGenre,
           tagline: profile.tagline,
+          brandVoice: normalizedVoice,
           primaryLanguage,
           defaultBioLink: normalizedBioLink,
           weeklyPostTarget: cadenceDays.length,
@@ -522,6 +548,8 @@ export function TracksSettingsTab({
       });
       // Normalize inputs to match persisted values cleanly
       setStageName(normalizedStage);
+      setGenre(normalizedGenre);
+      setBrandVoice(normalizedVoice);
       setDefaultBioLink(normalizedBioLink);
       setAudioHeadroomDb(String(clampedHeadroom));
       setRawRetentionDays(String(parsedRawDays));
@@ -987,59 +1015,72 @@ export function TracksSettingsTab({
       ) : null}
 
       {/* Section Sub-Navigation Bar (WAI-ARIA Tabs: REC-01, REC-02, REC-56) */}
-      <div
-        role="tablist"
-        aria-label="Settings sections"
-        className={cn(
-          "grid gap-1.5 border border-border/75 bg-card/55 p-1.5 backdrop-blur-md",
-          sectionTabs.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2 sm:grid-cols-4",
-        )}
-      >
-        {sectionTabs.map((tab, idx) => {
-          const active = currentSection === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                tabButtonRefs.current[idx] = el;
-              }}
-              id={`${idPrefix}-settings-tab-${tab.id}`}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              aria-controls={`${idPrefix}-settings-panel-${tab.id}`}
-              tabIndex={active ? 0 : -1}
-              onClick={() => setSection(tab.id)}
-              onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
-              className={cn(
-                "flex min-h-10 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-violet-400 focus-visible:outline-none",
-                active
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-              )}
-            >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <tab.Icon className="size-4 shrink-0" />
-                <span className="truncate">{tab.label}</span>
-              </span>
-              {tab.meta ? (
-                <span
-                  className={cn(
-                    "shrink-0 px-1.5 py-0.5 text-[0.68rem] font-bold tabular-nums",
-                    tab.warning
-                      ? "bg-amber-500/25 text-amber-200"
-                      : active
-                        ? "bg-black/25 text-primary-foreground"
-                        : "bg-background/80 text-muted-foreground",
-                  )}
-                >
-                  {tab.meta}
+      {!hideSubNav ? (
+        <div
+          role="tablist"
+          aria-label="Settings sections"
+          className={cn(
+            "grid gap-1.5 rounded-xl border border-border/80 bg-card/70 p-1.5 backdrop-blur-md",
+            sectionTabs.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2 sm:grid-cols-4",
+          )}
+        >
+          {sectionTabs.map((tab, idx) => {
+            const active = currentSection === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[idx] = el;
+                }}
+                id={`${idPrefix}-settings-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`${idPrefix}-settings-panel-${tab.id}`}
+                tabIndex={active ? 0 : -1}
+                onClick={() => setSection(tab.id)}
+                onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+                className={cn(
+                  "flex min-h-10 cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  active
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                )}
+              >
+                <span className="inline-flex min-w-0 items-center gap-2">
+                  <tab.Icon className="size-4 shrink-0" />
+                  <span className="truncate">{tab.label}</span>
                 </span>
-              ) : null}
-            </button>
-          );
-        })}
-      </div>
+                {tab.meta ? (
+                  <span
+                    className={cn(
+                      "shrink-0 rounded px-1.5 py-0.5 text-[0.68rem] font-bold tabular-nums",
+                      tab.warning
+                        ? "bg-amber-500/25 text-amber-200"
+                        : active
+                          ? "bg-black/25 text-primary-foreground"
+                          : "bg-background/80 text-muted-foreground",
+                    )}
+                  >
+                    {tab.meta}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {currentSection === "storage" && storageStats ? (
+        <MediaStoragePanel
+          storageStats={storageStats}
+          savedCapGb={savedCapGb}
+          rawRetentionDays={profile.rawRetentionDays ?? 7}
+          renderedRetentionDays={profile.renderedRetentionDays ?? 90}
+          timeZone={profile.timezone}
+          onRefreshDashboard={onRefresh}
+        />
+      ) : null}
 
       {/* ====================================================================
           SECTION 1 (OPTIONAL FALLBACK): TRACK & UNRELEASED DEMO CATALOG
@@ -1253,7 +1294,8 @@ export function TracksSettingsTab({
                               variant={conn ? "outline" : "default"}
                               onClick={() => setPendingOAuthHref(oauthHref)}
                             >
-                              {conn ? "Reconnect OAuth" : "Connect OAuth"}
+                              <IconPlugConnected className="size-3.5" />
+                              <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
                             </Button>
                           ) : (
                             <Button
@@ -1262,7 +1304,8 @@ export function TracksSettingsTab({
                               nativeButton={false}
                               render={<a href={oauthHref} />}
                             >
-                              {conn ? "Reconnect OAuth" : "Connect OAuth"}
+                              <IconPlugConnected className="size-3.5" />
+                              <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
                             </Button>
                           )
                         ) : null}
@@ -1306,6 +1349,42 @@ export function TracksSettingsTab({
                     </div>
                   );
                 })}
+              </div>
+
+              {/* OAuth Callback URI Quick-Reference */}
+              <div className="mt-4 rounded-lg border border-border/70 bg-background/55 p-3 text-xs">
+                <p className="font-medium text-foreground">OAuth Callback Redirect URIs</p>
+                <p className="mt-0.5 text-[0.7rem] text-muted-foreground">
+                  Make sure these exact URLs are whitelisted in your Meta, TikTok, and Google Cloud
+                  developer apps:
+                </p>
+                <div className="mt-2 grid gap-1.5 sm:grid-cols-3">
+                  {PUBLISHABLE_PLATFORMS.map((platform) => {
+                    const uri = `${redirectBaseUrl}/api/socials/oauth/${platform}`;
+                    return (
+                      <button
+                        key={platform}
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(uri);
+                          toast.success(`Copied ${PLATFORM_META[platform].shortLabel} redirect URI`);
+                        }}
+                        title="Click to copy redirect URI"
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border/70 bg-card/70 px-2.5 py-1.5 text-left transition-colors hover:border-primary/50"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-[0.6875rem] font-medium text-foreground">
+                            {PLATFORM_META[platform].label}
+                          </p>
+                          <p className="truncate font-mono text-[0.65rem] text-muted-foreground">
+                            {uri}
+                          </p>
+                        </div>
+                        <IconCopy className="size-3.5 shrink-0 text-muted-foreground" />
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </CardContent>
           </Card>
@@ -1675,6 +1754,38 @@ export function TracksSettingsTab({
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
                     <label
+                      htmlFor={`${idPrefix}-genre`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Primary Genre (tunes Audio Brain BPM &amp; AI Copy)
+                    </label>
+                    <input
+                      id={`${idPrefix}-genre`}
+                      type="text"
+                      value={genre}
+                      onChange={(e) => setGenre(e.target.value)}
+                      placeholder="e.g. Melodic Techno, Hip-Hop / Trap, Pop, Uptempo Hardcore"
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <label
+                      htmlFor={`${idPrefix}-brand-voice`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Artist &amp; Creator Brand Voice
+                    </label>
+                    <textarea
+                      id={`${idPrefix}-brand-voice`}
+                      rows={2}
+                      value={brandVoice}
+                      onChange={(e) => setBrandVoice(e.target.value)}
+                      placeholder="Describe your voice for AI captions (e.g. direct, human, no hype clichés, highlight synth design & live energy)"
+                      className="w-full border border-border/80 bg-background/85 px-3 py-2 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <label
                       htmlFor={`${idPrefix}-bio-link`}
                       className="block text-xs font-medium text-muted-foreground"
                     >
@@ -1685,7 +1796,7 @@ export function TracksSettingsTab({
                       type="url"
                       value={defaultBioLink}
                       onChange={(e) => setDefaultBioLink(e.target.value)}
-                      placeholder="https://lilsbd.com"
+                      placeholder="https://yourartistlink.com"
                       className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                     />
                   </div>
@@ -1739,13 +1850,13 @@ export function TracksSettingsTab({
                       htmlFor={`${idPrefix}-cap-gb`}
                       className="block text-xs font-medium text-muted-foreground"
                     >
-                      Cap (GB)
+                      Cap (max {entitlements?.maxStorageCapGb ?? 500} GB)
                     </label>
                     <input
                       id={`${idPrefix}-cap-gb`}
                       type="number"
                       min={1}
-                      max={500}
+                      max={entitlements?.maxStorageCapGb ?? 500}
                       value={storageCapGb}
                       onChange={(e) => setStorageCapGb(e.target.value)}
                       className="h-9 w-full border border-border/80 bg-background/85 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
@@ -2011,7 +2122,100 @@ export function TracksSettingsTab({
           aria-labelledby={`${idPrefix}-settings-tab-system`}
           className="grid gap-6 lg:grid-cols-2"
         >
-          {storageStats ? (
+          {entitlements && usage ? (
+            <Card className="border border-violet-400/40 bg-card/55 lg:col-span-2">
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base">
+                      Plan, Quotas &amp; Monthly Usage — {entitlements.label}
+                    </CardTitle>
+                    <CardDescription className="text-xs">{entitlements.tagline}</CardDescription>
+                  </div>
+                  <Badge className="border-violet-400/50 bg-primary/20 text-xs text-violet-100">
+                    {entitlements.monthlyPriceUsd === 0
+                      ? "Free Tier"
+                      : `$${entitlements.monthlyPriceUsd}/mo`}
+                  </Badge>
+                </div>
+              </CardHeader>
+              <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <div className="space-y-1.5 border border-border/60 bg-background/60 p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Monthly Renders</span>
+                    <span className="font-semibold tabular-nums">
+                      {usage.rendersUsed}/{entitlements.monthlyRenders}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden bg-border/60">
+                    <div
+                      className="h-full bg-primary"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (usage.rendersUsed / Math.max(1, entitlements.monthlyRenders)) * 100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5 border border-border/60 bg-background/60 p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">AI Director Calls</span>
+                    <span className="font-semibold tabular-nums">
+                      {usage.aiDirectionsUsed}/{entitlements.monthlyAiDirections}
+                    </span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden bg-border/60">
+                    <div
+                      className="h-full bg-violet-400"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            (usage.aiDirectionsUsed /
+                              Math.max(1, entitlements.monthlyAiDirections)) *
+                              100,
+                          ),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  {usage.aiTokensUsed > 0 ? (
+                    <p className="text-[0.68rem] text-muted-foreground">
+                      {usage.aiTokensUsed.toLocaleString()} tokens metered this month
+                    </p>
+                  ) : null}
+                </div>
+                <div className="space-y-1.5 border border-border/60 bg-background/60 p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Artist Workspaces</span>
+                    <span className="font-semibold tabular-nums">
+                      {workspaceCount}/{entitlements.maxWorkspaces}
+                    </span>
+                  </div>
+                  <p className="text-[0.68rem] text-muted-foreground">
+                    Connected Channels: {connections.length}/{entitlements.maxSocialConnections}
+                  </p>
+                </div>
+                <div className="space-y-1.5 border border-border/60 bg-background/60 p-3 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">Plan Storage Cap</span>
+                    <span className="font-semibold tabular-nums">
+                      {entitlements.maxStorageCapGb} GB
+                    </span>
+                  </div>
+                  <p className="text-[0.68rem] text-muted-foreground">
+                    Full Autopilot: {entitlements.allowFullAutopilot ? "Included" : "Creator Pro+"}
+                  </p>
+                </div>
+              </CardContent>
+            </Card>
+          ) : null}
+
+          {storageStats && !hideStorageInSystem ? (
             <MediaStoragePanel
               storageStats={storageStats}
               savedCapGb={savedCapGb}
@@ -2022,7 +2226,7 @@ export function TracksSettingsTab({
             />
           ) : null}
 
-          {diagnostics ? (
+          {diagnostics && isPlatformAdmin !== false ? (
             <Card className="border border-border/75 bg-card/50 lg:col-span-2">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">

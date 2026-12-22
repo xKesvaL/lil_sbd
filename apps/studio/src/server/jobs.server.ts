@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { and, asc, desc, eq, isNull, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import {
   artistCatalogItems,
@@ -14,7 +15,14 @@ import {
   type PublishablePlatform,
   socialPosts,
   socialRawClips,
+  workspaces,
 } from "@lilsbd/db/schema";
+import { recordAuditLog, recordUsageEvent } from "./entitlements.server";
+import { getWorkspaceAnalyticsSummary } from "./analytics.server";
+import { dispatchOutboundWebhookEvent } from "./developer-api.server";
+import { createNotification } from "./notifications.server";
+import { recordJobMetric } from "./observability.server";
+import { emitWorkspaceEvent } from "./realtime.server";
 import {
   analyzeAudioFile,
   analyzeCatalogItemAudio,
@@ -54,6 +62,16 @@ import {
   renderMultiTakeVideo,
   renderSingleTakeVideo,
 } from "./video-editor.server";
+
+async function resolveJobOrgId(workspaceId?: string | null): Promise<string | null> {
+  if (!workspaceId) return null;
+  const rows = await db
+    .select({ organizationId: workspaces.organizationId })
+    .from(workspaces)
+    .where(eq(workspaces.id, workspaceId))
+    .limit(1);
+  return rows[0]?.organizationId ?? null;
+}
 
 export interface JobContext {
   job: BackgroundJobRecord;
@@ -140,6 +158,16 @@ export function ensureDefaultJobHandlersRegistered(): void {
 
     await setProgress(45, "Detecting BPM, LUFS drops, pre-drops & kick switches...");
     const analysis = await analyzeCatalogItemAudio(item);
+    const analyzeOrgId = await resolveJobOrgId(job.workspaceId ?? item.workspaceId);
+    await recordUsageEvent({
+      organizationId: analyzeOrgId,
+      workspaceId: job.workspaceId ?? item.workspaceId,
+      userId: job.userId,
+      eventType: "audio_analyze",
+      quantity: 1,
+      unit: "tracks",
+      metadata: { catalogItemId: item.id, bpm: analysis.bpm },
+    });
 
     // Preserve any user-created/promoted manual markers when re-analyzing
     const manualMarkers = (item.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
@@ -213,10 +241,10 @@ export function ensureDefaultJobHandlersRegistered(): void {
         )
       : (post.platforms ?? []).filter(isDirectlyDeliverablePlatform);
 
-    // Only attempt platforms not already published/inbox_ready so retries never double-post
+    // Only attempt platforms not already published/inbox_ready/in-flight so retries never double-post
     const pendingPlatforms = rawRequested.filter((p) => {
       const st = post.platformDeliveries?.[p]?.status;
-      return st !== "published" && st !== "inbox_ready";
+      return st !== "published" && st !== "inbox_ready" && st !== "publishing";
     });
 
     if (pendingPlatforms.length === 0) {
@@ -224,21 +252,30 @@ export function ensureDefaultJobHandlersRegistered(): void {
       return { postId, allSucceeded: true, anySucceeded: true, skipped: true };
     }
 
-    // Mark platforms as publishing so UI reflects live upload state
-    const publishingDeliveries = { ...(post.platformDeliveries ?? {}) };
-    for (const p of pendingPlatforms) {
-      publishingDeliveries[p] = {
-        status: "publishing",
-        updatedAt: new Date().toISOString(),
-      };
-    }
-    await db
-      .update(socialPosts)
-      .set({ platformDeliveries: publishingDeliveries, updatedAt: new Date() })
-      .where(eq(socialPosts.id, post.id));
-
     await setProgress(45, `Uploading to ${pendingPlatforms.join(", ")}...`);
     const result = await publishSocialPostToPlatforms(post.id, job.userId, pendingPlatforms);
+
+    if (result.anySucceeded) {
+      const pubOrgId = await resolveJobOrgId(job.workspaceId ?? post.workspaceId);
+      await recordUsageEvent({
+        organizationId: pubOrgId,
+        workspaceId: job.workspaceId ?? post.workspaceId,
+        userId: job.userId,
+        eventType: "publish_post",
+        quantity: 1,
+        unit: "posts",
+        metadata: { postId: post.id, platforms: pendingPlatforms },
+      });
+      await recordAuditLog({
+        organizationId: pubOrgId,
+        workspaceId: job.workspaceId ?? post.workspaceId,
+        actorUserId: job.userId,
+        action: "post.published",
+        resourceType: "social_post",
+        resourceId: post.id,
+        metadata: { platforms: pendingPlatforms, allSucceeded: result.allSucceeded },
+      });
+    }
 
     if (
       pendingPlatforms.includes("tiktok") &&
@@ -285,7 +322,11 @@ export function ensureDefaultJobHandlersRegistered(): void {
       db
         .select()
         .from(artistProfiles)
-        .where(eq(artistProfiles.userId, job.userId))
+        .where(
+          job.workspaceId
+            ? eq(artistProfiles.workspaceId, job.workspaceId)
+            : eq(artistProfiles.userId, job.userId),
+        )
         .limit(1),
       db
         .select()
@@ -323,7 +364,9 @@ export function ensureDefaultJobHandlersRegistered(): void {
       let trackAnalysis = track.audioAnalysis;
       if (!trackAnalysis) {
         await setProgress(20, `Analyzing beats & drops for ${track.title}...`);
-        trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm);
+        trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm, {
+          genreTag: track.genreTag || profile?.genre,
+        });
         await db
           .update(artistCatalogItems)
           .set({
@@ -474,6 +517,12 @@ export function ensureDefaultJobHandlersRegistered(): void {
       let aiDirectionResult: Awaited<ReturnType<typeof directClipWithGemini>> | null = null;
       if (!skipAiDirector) {
         await setProgress(48, "AI Director analyzing clip & writing copy...");
+        const closedLoopHint =
+          job.workspaceId
+            ? await getWorkspaceAnalyticsSummary(job.userId, job.workspaceId)
+                .then((a) => a.closedLoopPromptHint)
+                .catch(() => null)
+            : null;
         aiDirectionResult = await directClipWithGemini({
           rawClipStorageKeyOrPath: primarySynced.storageKey,
           clipDurationSec: primarySynced.durationSec,
@@ -487,8 +536,11 @@ export function ensureDefaultJobHandlersRegistered(): void {
             albumOrChapter: track.albumOrChapter,
             releaseDate: track.releaseDate,
             scheduledFor: post.scheduledFor,
-            stageName: profile?.stageName || "LIL SBD",
-            defaultBioLink: profile?.defaultBioLink || "https://lilsbd.com",
+            stageName: profile?.stageName || "Artist",
+            genre: track.genreTag || profile?.genre || "Electronic / Pop",
+            tagline: profile?.tagline || "",
+            brandVoice: profile?.brandVoice || "",
+            defaultBioLink: profile?.defaultBioLink || "",
             streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
             smartLinkUrl: track.slug
               ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
@@ -511,6 +563,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
           packSectionHint: plannedPackLabel,
           targetMasterStartSec: plannedPackMasterStart,
           targetDurationSec: plannedPackDuration,
+          closedLoopPerformanceHint: closedLoopHint,
         });
       }
 
@@ -673,6 +726,38 @@ export function ensureDefaultJobHandlersRegistered(): void {
       recipe.coverOffsetSec = rendered.coverOffsetSec;
       recipe.coverCandidates = rendered.coverCandidates;
 
+      const renderOrgId = await resolveJobOrgId(job.workspaceId ?? post.workspaceId);
+      await recordUsageEvent({
+        organizationId: renderOrgId,
+        workspaceId: job.workspaceId ?? post.workspaceId,
+        userId: job.userId,
+        eventType: "render_video",
+        quantity: 1,
+        unit: "renders",
+        metadata: {
+          postId: post.id,
+          durationSec: recipe.masterEndSec - recipe.masterStartSec,
+          isMultiTake,
+        },
+      });
+      if (aiDirectionResult && aiDirectionResult.source === "gemini") {
+        await recordUsageEvent({
+          organizationId: renderOrgId,
+          workspaceId: job.workspaceId ?? post.workspaceId,
+          userId: job.userId,
+          eventType: "ai_direct",
+          quantity: 1,
+          unit: "calls",
+          metadata: {
+            postId: post.id,
+            model: aiDirectionResult.model,
+            promptTokens: aiDirectionResult.tokenUsage?.promptTokens ?? 0,
+            outputTokens: aiDirectionResult.tokenUsage?.outputTokens ?? 0,
+            totalTokens: aiDirectionResult.tokenUsage?.totalTokens ?? 0,
+          },
+        });
+      }
+
       await setProgress(94, "Evaluating Autopilot safety net & finalizing...");
       const nextTitle = aiDirectionResult?.direction.title || post.title;
       const nextCaption = aiDirectionResult?.direction.caption || post.captionEn;
@@ -820,6 +905,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
 
 export async function enqueueJob(params: {
   userId: string;
+  workspaceId?: string | null;
   jobType: BackgroundJobType;
   postId?: string | null;
   catalogItemId?: string | null;
@@ -829,7 +915,7 @@ export async function enqueueJob(params: {
   stageLabel?: string;
 }): Promise<BackgroundJobRecord> {
   await ensureSchemaInitialized();
-  const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const id = `job-${randomUUID()}`;
   const now = new Date();
 
   const [created] = await db
@@ -837,6 +923,7 @@ export async function enqueueJob(params: {
     .values({
       id,
       userId: params.userId,
+      workspaceId: params.workspaceId ?? null,
       postId: params.postId ?? null,
       catalogItemId: params.catalogItemId ?? null,
       jobType: params.jobType,
@@ -861,25 +948,115 @@ export async function updateJobProgress(
   stageLabel: string,
 ): Promise<void> {
   const clamped = Math.max(0, Math.min(100, Math.round(progress)));
+  const now = new Date();
   await db
     .update(backgroundJobs)
     .set({
       progress: clamped,
       stageLabel,
-      updatedAt: new Date(),
+      lockedAt: now,
+      updatedAt: now,
     })
     .where(eq(backgroundJobs.id, jobId));
 }
 
+export type WorkerMode = "embedded" | "web_only" | "worker_all" | "worker_media" | "worker_io";
+
+export function resolveWorkerMode(): WorkerMode {
+  const raw = (process.env.STUDIO_WORKER_MODE ?? "embedded").trim().toLowerCase();
+  if (
+    raw === "web_only" ||
+    raw === "worker_all" ||
+    raw === "worker_media" ||
+    raw === "worker_io"
+  ) {
+    return raw;
+  }
+  return "embedded";
+}
+
+export function resolveAllowedJobTypesForMode(mode: WorkerMode): BackgroundJobType[] | null {
+  if (mode === "worker_media") {
+    return ["render_video", "analyze_track"];
+  }
+  if (mode === "worker_io") {
+    return ["publish_post", "sync_and_direct", "cleanup_media"];
+  }
+  return null;
+}
+
+const JOB_TYPE_PRIORITY: Record<BackgroundJobType, number> = {
+  publish_post: 0,
+  sync_and_direct: 1,
+  analyze_track: 2,
+  render_video: 3,
+  cleanup_media: 4,
+};
+
+const tenantLastServedAt = new Map<string, number>();
+
+export function resetFairShareSchedulerState(): void {
+  tenantLastServedAt.clear();
+}
+
 /**
- * Reclaims jobs stuck in "running" for > 15 minutes (e.g. after a Coolify redeploy/crash)
- * and atomically claims the next due queued job.
+ * Fair-share per-workspace selector:
+ * 1. Always serves time-critical publishing before heavy batch renders.
+ * 2. Among jobs of the same priority band, serves the least-recently-served tenant
+ *    (workspaceId || userId) so a label batching 50 clips never starves another artist.
  */
-export async function claimNextJob(now = new Date()): Promise<BackgroundJobRecord | null> {
+export function pickFairShareJob(candidates: BackgroundJobRecord[]): BackgroundJobRecord | null {
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+
+  const sorted = [...candidates].sort((a, b) => {
+    const prioDiff = (JOB_TYPE_PRIORITY[a.jobType] ?? 5) - (JOB_TYPE_PRIORITY[b.jobType] ?? 5);
+    if (prioDiff !== 0) return prioDiff;
+
+    const tenantA = a.workspaceId || a.userId;
+    const tenantB = b.workspaceId || b.userId;
+    const servedA = tenantLastServedAt.get(tenantA) ?? 0;
+    const servedB = tenantLastServedAt.get(tenantB) ?? 0;
+    if (servedA !== servedB) return servedA - servedB;
+
+    return a.createdAt.getTime() - b.createdAt.getTime();
+  });
+
+  return sorted[0] ?? null;
+}
+
+/**
+ * Reclaims jobs stuck in "running" for > 15 minutes (e.g. after a Coolify redeploy/crash),
+ * dead-letters poison pills that already exhausted maxAttempts, and atomically claims the next
+ * fair-share due job (optionally filtered by worker role job types).
+ */
+export async function claimNextJob(
+  now = new Date(),
+  options?: { allowedJobTypes?: BackgroundJobType[] | null },
+): Promise<BackgroundJobRecord | null> {
   await ensureSchemaInitialized();
   const staleCutoff = new Date(now.getTime() - 15 * 60_000);
 
-  // Reclaim stale running jobs so container restarts never leave orphaned jobs
+  // Dead-letter stale running jobs that already hit maxAttempts (prevents infinite OOM crash loops)
+  await db
+    .update(backgroundJobs)
+    .set({
+      status: "failed",
+      lockedAt: null,
+      stageLabel: "Failed (max attempts exceeded after worker timeout)",
+      error: "Worker terminated or timed out after exhausting maxAttempts.",
+      completedAt: now,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(backgroundJobs.status, "running"),
+        lte(backgroundJobs.lockedAt, staleCutoff),
+        gte(backgroundJobs.attempts, backgroundJobs.maxAttempts),
+      ),
+    );
+
+  // Reclaim stale running jobs that still have retry attempts remaining
   await db
     .update(backgroundJobs)
     .set({
@@ -889,34 +1066,65 @@ export async function claimNextJob(now = new Date()): Promise<BackgroundJobRecor
       updatedAt: now,
     })
     .where(
-      and(eq(backgroundJobs.status, "running"), lte(backgroundJobs.lockedAt, staleCutoff)),
+      and(
+        eq(backgroundJobs.status, "running"),
+        lte(backgroundJobs.lockedAt, staleCutoff),
+        lt(backgroundJobs.attempts, backgroundJobs.maxAttempts),
+      ),
     );
 
+  const allowedTypes = options?.allowedJobTypes ?? null;
   const candidates = await db
     .select()
     .from(backgroundJobs)
-    .where(and(eq(backgroundJobs.status, "queued"), lte(backgroundJobs.runAfter, now)))
+    .where(
+      and(
+        eq(backgroundJobs.status, "queued"),
+        lte(backgroundJobs.runAfter, now),
+        lt(backgroundJobs.attempts, backgroundJobs.maxAttempts),
+        ...(allowedTypes && allowedTypes.length > 0
+          ? [inArray(backgroundJobs.jobType, allowedTypes)]
+          : []),
+      ),
+    )
     .orderBy(asc(backgroundJobs.runAfter), asc(backgroundJobs.createdAt))
-    .limit(1);
+    .limit(24);
 
-  const next = candidates[0];
-  if (!next) return null;
+  const remaining = [...candidates];
+  while (remaining.length > 0) {
+    const next = pickFairShareJob(remaining);
+    if (!next) return null;
 
-  // Optimistic atomic claim (only succeeds if still queued)
-  const claimed = await db
-    .update(backgroundJobs)
-    .set({
-      status: "running",
-      attempts: next.attempts + 1,
-      lockedAt: now,
-      startedAt: next.startedAt ?? now,
-      stageLabel: "Starting...",
-      updatedAt: now,
-    })
-    .where(and(eq(backgroundJobs.id, next.id), eq(backgroundJobs.status, "queued")))
-    .returning();
+    // Optimistic atomic claim (only succeeds if still queued)
+    const claimed = await db
+      .update(backgroundJobs)
+      .set({
+        status: "running",
+        attempts: next.attempts + 1,
+        lockedAt: now,
+        startedAt: next.startedAt ?? now,
+        stageLabel: "Starting...",
+        updatedAt: now,
+      })
+      .where(and(eq(backgroundJobs.id, next.id), eq(backgroundJobs.status, "queued")))
+      .returning();
 
-  return claimed[0] ?? null;
+    if (claimed[0]) {
+      const tenantKey = claimed[0].workspaceId || claimed[0].userId;
+      tenantLastServedAt.set(tenantKey, Date.now());
+      if (tenantLastServedAt.size > 5000) {
+        const oldestKey = tenantLastServedAt.keys().next().value;
+        if (oldestKey) tenantLastServedAt.delete(oldestKey);
+      }
+      return claimed[0];
+    }
+
+    const idx = remaining.findIndex((c) => c.id === next.id);
+    if (idx >= 0) remaining.splice(idx, 1);
+    else break;
+  }
+
+  return null;
 }
 
 async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJobRecord> {
@@ -940,7 +1148,21 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
   try {
     const result = await handler({
       job,
-      setProgress: (progress, stageLabel) => updateJobProgress(job.id, progress, stageLabel),
+      setProgress: async (progress, stageLabel) => {
+        await updateJobProgress(job.id, progress, stageLabel);
+        emitWorkspaceEvent({
+          type: "job.progress",
+          userId: job.userId,
+          workspaceId: job.workspaceId,
+          payload: {
+            jobId: job.id,
+            jobType: job.jobType,
+            postId: job.postId,
+            progress,
+            stageLabel,
+          },
+        });
+      },
     });
 
     const [done] = await db
@@ -957,6 +1179,51 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
       })
       .where(eq(backgroundJobs.id, job.id))
       .returning();
+
+    emitWorkspaceEvent({
+      type: "job.completed",
+      userId: job.userId,
+      workspaceId: job.workspaceId,
+      payload: {
+        jobId: job.id,
+        jobType: job.jobType,
+        postId: job.postId,
+        catalogItemId: job.catalogItemId,
+      },
+    });
+
+    recordJobMetric(job.jobType, "succeeded");
+    if (job.jobType === "render_video") {
+      await createNotification({
+        userId: job.userId,
+        workspaceId: job.workspaceId,
+        category: "job_done",
+        title: "Auto-edit ready for review",
+        body: job.stageLabel || "Your beat-synced edit finished rendering.",
+        href: "/socials",
+        metadata: { jobId: job.id, postId: job.postId },
+      }).catch(() => {});
+      void dispatchOutboundWebhookEvent({
+        workspaceId: job.workspaceId,
+        eventType: "render.completed",
+        data: { jobId: job.id, postId: job.postId },
+      }).catch(() => {});
+    } else if (job.jobType === "publish_post") {
+      await createNotification({
+        userId: job.userId,
+        workspaceId: job.workspaceId,
+        category: "published",
+        title: "Post published to channels",
+        body: "Autopilot finished delivering your scheduled post.",
+        href: "/socials/queue",
+        metadata: { jobId: job.id, postId: job.postId },
+      }).catch(() => {});
+      void dispatchOutboundWebhookEvent({
+        workspaceId: job.workspaceId,
+        eventType: "post.published",
+        data: { jobId: job.id, postId: job.postId },
+      }).catch(() => {});
+    }
 
     return done ?? job;
   } catch (err) {
@@ -1019,6 +1286,42 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
       });
     }
 
+    emitWorkspaceEvent({
+      type: "job.failed",
+      userId: job.userId,
+      workspaceId: job.workspaceId,
+      payload: {
+        jobId: job.id,
+        jobType: job.jobType,
+        postId: job.postId,
+        retrying: shouldRetry,
+        error: message,
+      },
+    });
+
+    if (!shouldRetry) {
+      recordJobMetric(job.jobType, "failed");
+      await createNotification({
+        userId: job.userId,
+        workspaceId: job.workspaceId,
+        category: job.jobType === "publish_post" ? "publish_failed" : "job_failed",
+        title:
+          job.jobType === "publish_post"
+            ? "Scheduled publish failed"
+            : `${job.jobType.replace("_", " ")} failed`,
+        body: message.slice(0, 240),
+        href: job.jobType === "publish_post" ? "/socials/queue" : "/socials",
+        metadata: { jobId: job.id, postId: job.postId },
+      }).catch(() => {});
+      if (job.jobType === "render_video") {
+        void dispatchOutboundWebhookEvent({
+          workspaceId: job.workspaceId,
+          eventType: "render.failed",
+          data: { jobId: job.id, postId: job.postId, error: message.slice(0, 240) },
+        }).catch(() => {});
+      }
+    }
+
     return updated ?? job;
   }
 }
@@ -1053,24 +1356,38 @@ export async function processJobById(jobId: string): Promise<BackgroundJobRecord
   return executeClaimedJob(job);
 }
 
-export async function processNextJob(now = new Date()): Promise<BackgroundJobRecord | null> {
+export async function processNextJob(
+  now = new Date(),
+  options?: { allowedJobTypes?: BackgroundJobType[] | null },
+): Promise<BackgroundJobRecord | null> {
   ensureDefaultJobHandlersRegistered();
-  const job = await claimNextJob(now);
+  const job = await claimNextJob(now, options);
   if (!job) return null;
   return executeClaimedJob(job);
 }
 
-export async function listUserJobs(userId: string, limit = 25): Promise<BackgroundJobRecord[]> {
+export async function listUserJobs(
+  userId: string,
+  limit = 25,
+  workspaceId?: string | null,
+): Promise<BackgroundJobRecord[]> {
   await ensureSchemaInitialized();
   return db
     .select()
     .from(backgroundJobs)
-    .where(eq(backgroundJobs.userId, userId))
+    .where(
+      workspaceId
+        ? and(eq(backgroundJobs.userId, userId), eq(backgroundJobs.workspaceId, workspaceId))
+        : eq(backgroundJobs.userId, userId),
+    )
     .orderBy(desc(backgroundJobs.createdAt))
     .limit(limit);
 }
 
-export async function listActiveJobsForUser(userId: string): Promise<BackgroundJobRecord[]> {
+export async function listActiveJobsForUser(
+  userId: string,
+  workspaceId?: string | null,
+): Promise<BackgroundJobRecord[]> {
   await ensureSchemaInitialized();
   return db
     .select()
@@ -1078,6 +1395,7 @@ export async function listActiveJobsForUser(userId: string): Promise<BackgroundJ
     .where(
       and(
         eq(backgroundJobs.userId, userId),
+        ...(workspaceId ? [eq(backgroundJobs.workspaceId, workspaceId)] : []),
         or(eq(backgroundJobs.status, "queued"), eq(backgroundJobs.status, "running")),
       ),
     )
@@ -1160,9 +1478,10 @@ export async function runWorkerTickNow(options?: {
     }
 
     // Process up to maxJobs (default 3) per tick so queue drains smoothly
+    const allowedJobTypes = resolveAllowedJobTypesForMode(resolveWorkerMode());
     const maxJobs = Math.max(1, Math.min(10, options?.maxJobs ?? 3));
     for (let i = 0; i < maxJobs; i++) {
-      const processed = await processNextJob();
+      const processed = await processNextJob(new Date(), { allowedJobTypes });
       if (!processed) break;
       jobsProcessed++;
     }
@@ -1192,6 +1511,7 @@ globalForWorker.__lilSbdWorkerTick = workerTick;
 
 export function triggerWorkerTickSoon(): void {
   if (process.env.VITEST) return;
+  if (resolveWorkerMode() === "web_only") return;
   setTimeout(() => {
     void globalForWorker.__lilSbdWorkerTick?.();
   }, 50);
@@ -1201,6 +1521,7 @@ export function ensureBackgroundWorkerRunning(): void {
   ensureDefaultJobHandlersRegistered();
   globalForWorker.__lilSbdWorkerTick = workerTick;
   if (process.env.VITEST) return;
+  if (resolveWorkerMode() === "web_only") return;
   if (globalForWorker.__lilSbdWorkerTimerV2) return;
 
   globalForWorker.__lilSbdWorkerStarted = true;
@@ -1219,4 +1540,12 @@ export function stopBackgroundWorker(): void {
     globalForWorker.__lilSbdWorkerTimerV2 = undefined;
   }
   globalForWorker.__lilSbdWorkerStarted = false;
+}
+
+export async function waitForWorkerDrain(timeoutMs = 25_000): Promise<void> {
+  stopBackgroundWorker();
+  const deadline = Date.now() + timeoutMs;
+  while (globalForWorker.__lilSbdWorkerBusy && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
 }

@@ -1,4 +1,4 @@
-import { IconLoader2, IconSelector } from "@tabler/icons-react";
+import { IconAlertTriangle, IconLoader2, IconRefresh, IconSelector } from "@tabler/icons-react";
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type * as React from "react";
 import {
@@ -12,6 +12,7 @@ import {
   AlertDialogTitle,
 } from "@lilsbd/ui/components/alert-dialog";
 import { Button } from "@lilsbd/ui/components/button";
+import { Skeleton } from "@lilsbd/ui/components/skeleton";
 import { cn } from "@lilsbd/ui/lib/utils";
 
 interface ConfirmActionDialogProps {
@@ -27,6 +28,7 @@ interface ConfirmActionDialogProps {
   secondaryAction?: {
     label: string;
     variant?: "default" | "outline" | "secondary" | "destructive";
+    isPending?: boolean;
     onClick: () => void | Promise<void>;
   };
 }
@@ -43,19 +45,20 @@ export function ConfirmActionDialog({
   onConfirm,
   secondaryAction,
 }: ConfirmActionDialogProps) {
+  const anyPending = isPending || Boolean(secondaryAction?.isPending);
   return (
-    <AlertDialog open={open} onOpenChange={(next) => !isPending && onOpenChange(next)}>
-      <AlertDialogContent className="border border-border/80 bg-popover/98 shadow-2xl backdrop-blur-xl">
+    <AlertDialog open={open} onOpenChange={(next) => !anyPending && onOpenChange(next)}>
+      <AlertDialogContent className="rounded-xl border border-border bg-popover shadow-2xl">
         <AlertDialogHeader>
-          <AlertDialogTitle className="text-base font-bold text-foreground">
+          <AlertDialogTitle className="text-base font-semibold text-foreground">
             {title}
           </AlertDialogTitle>
-          <AlertDialogDescription className="text-xs leading-relaxed text-muted-foreground">
+          <AlertDialogDescription className="text-sm leading-relaxed text-muted-foreground">
             {description}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel size="sm" disabled={isPending}>
+          <AlertDialogCancel size="sm" disabled={anyPending}>
             {cancelLabel}
           </AlertDialogCancel>
           {secondaryAction ? (
@@ -63,17 +66,17 @@ export function ConfirmActionDialog({
               type="button"
               size="sm"
               variant={secondaryAction.variant ?? "outline"}
-              disabled={isPending}
+              disabled={anyPending}
               onClick={() => void secondaryAction.onClick()}
             >
-              {isPending ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
+              {secondaryAction.isPending ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
               <span>{secondaryAction.label}</span>
             </Button>
           ) : null}
           <AlertDialogAction
             size="sm"
             variant={variant === "destructive" ? "destructive" : "default"}
-            disabled={isPending}
+            disabled={anyPending}
             onClick={() => void onConfirm()}
           >
             {isPending ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
@@ -180,7 +183,7 @@ export function StudioSelect({
     <div className={cn("relative w-full", wrapperClassName)}>
       <select
         className={cn(
-          "h-9 w-full cursor-pointer appearance-none border border-border/80 bg-background/85 pr-8 pl-3 text-xs font-medium text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 [&>option]:bg-popover [&>option]:text-foreground",
+          "h-9 w-full cursor-pointer appearance-none rounded-md border border-input bg-input/30 pr-8 pl-3 text-base font-medium text-foreground transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm [&>option]:bg-popover [&>option]:text-foreground",
           className,
         )}
         {...props}
@@ -189,8 +192,122 @@ export function StudioSelect({
       </select>
       <IconSelector
         aria-hidden="true"
-        className="pointer-events-none absolute top-1/2 right-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+        className="pointer-events-none absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground"
       />
+    </div>
+  );
+}
+
+export function getWorkspaceInitials(name?: string | null): string {
+  const clean = (name || "Studio").trim();
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0]![0] ?? ""}${words[1]![0] ?? ""}`.toUpperCase();
+  }
+  return clean.slice(0, 2).toUpperCase() || "ST";
+}
+
+export function WorkspaceAvatar({
+  name,
+  avatarUrl,
+  size = "md",
+  className,
+}: {
+  name?: string | null;
+  avatarUrl?: string | null;
+  size?: "sm" | "md" | "lg";
+  className?: string;
+}) {
+  const sizeClass =
+    size === "sm" ? "size-6 text-[10px]" : size === "lg" ? "size-9 text-xs" : "size-8 text-xs";
+  if (avatarUrl) {
+    return (
+      <img
+        src={avatarUrl}
+        alt={name || "Workspace"}
+        className={cn("shrink-0 rounded-md border border-white/10 object-cover", sizeClass, className)}
+      />
+    );
+  }
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "inline-flex shrink-0 items-center justify-center rounded-md border border-primary/40 bg-gradient-to-br from-primary/90 via-purple-600/80 to-violet-900/90 font-bold tracking-tight text-white shadow-inner",
+        sizeClass,
+        className,
+      )}
+    >
+      {getWorkspaceInitials(name)}
+    </span>
+  );
+}
+
+export function StudioPageSkeleton() {
+  return (
+    <div className="space-y-6 py-2">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {Array.from({ length: 4 }).map((_, idx) => (
+          <div key={idx} className="space-y-2 rounded-lg border border-border bg-card/60 p-4">
+            <Skeleton className="h-3 w-20" />
+            <Skeleton className="h-7 w-28" />
+          </div>
+        ))}
+      </div>
+      <div className="space-y-3 rounded-lg border border-border bg-card/60 p-5">
+        <Skeleton className="h-5 w-48" />
+        <Skeleton className="h-32 w-full" />
+        <div className="grid gap-3 md:grid-cols-2">
+          <Skeleton className="h-24 w-full" />
+          <Skeleton className="h-24 w-full" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function StudioRouteErrorFallback({
+  error,
+  reset,
+}: {
+  error: unknown;
+  reset?: () => void;
+}) {
+  const message =
+    error instanceof Error && error.message
+      ? error.message
+      : "An unexpected error occurred while loading this studio view.";
+  return (
+    <div className="mx-auto my-8 max-w-lg space-y-4 rounded-xl border border-rose-500/35 bg-card p-6 shadow-xl">
+      <div className="flex items-start gap-3">
+        <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-300">
+          <IconAlertTriangle className="size-5" />
+        </div>
+        <div className="min-w-0 space-y-1">
+          <h2 className="text-base font-semibold text-foreground">This view hit a snag</h2>
+          <p className="text-sm text-muted-foreground">
+            Your workspace and sidebar are intact. You can retry loading this section or switch tabs.
+          </p>
+        </div>
+      </div>
+      <p className="rounded-md border border-border bg-background/70 px-3 py-2 font-mono text-xs text-rose-200 break-words">
+        {message}
+      </p>
+      <div className="flex items-center gap-2">
+        {reset ? (
+          <Button size="sm" onClick={reset}>
+            <IconRefresh className="size-3.5" />
+            <span>Retry Section</span>
+          </Button>
+        ) : null}
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => typeof window !== "undefined" && window.location.reload()}
+        >
+          Reload Studio
+        </Button>
+      </div>
     </div>
   );
 }

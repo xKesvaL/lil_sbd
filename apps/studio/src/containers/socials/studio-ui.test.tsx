@@ -87,9 +87,13 @@ const NOW = new Date("2026-12-08T12:00:00.000Z");
 const MOCK_PROFILE: ArtistProfileRecord = {
   id: "prof-1",
   userId: "u-1",
+  workspaceId: "ws-u-1",
   stageName: "LIL SBD",
   genre: "Uptempo Hardcore",
   tagline: "Zaag kicks with a real musical backbone.",
+  brandVoice: "",
+  defaultContentMode: "music",
+  onboardingCompletedAt: NOW,
   primaryLanguage: "en",
   defaultBioLink: "https://lilsbd.com",
   weeklyPostTarget: 4,
@@ -117,6 +121,7 @@ const MOCK_CATALOG: ArtistCatalogItemRecord[] = [
   {
     id: "track-1",
     userId: "u-1",
+    workspaceId: "ws-u-1",
     type: "track",
     slug: "phonkyzaag",
     title: "PHONKYZAAG",
@@ -141,6 +146,7 @@ const MOCK_CATALOG: ArtistCatalogItemRecord[] = [
   {
     id: "track-2",
     userId: "u-1",
+    workspaceId: "ws-u-1",
     type: "track",
     slug: "party-started",
     title: "PARTY STARTED",
@@ -679,6 +685,8 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     const postedPost: SocialPostRecord = {
       id: "post-pub-now",
       userId: "u1",
+      workspaceId: "ws-u1",
+      contentMode: "music",
       campaignId: null,
       catalogItemId: "track-1",
       templateId: null,

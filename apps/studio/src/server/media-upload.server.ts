@@ -55,6 +55,7 @@ export interface VaultUploadOptions {
 export interface UploadSessionMeta {
   id: string;
   userId: string;
+  workspaceId?: string | null;
   purpose: UploadPurpose;
   fileName: string;
   mimeType: string;
@@ -265,8 +266,26 @@ export interface UploadedVideoProbe {
   fps: number | null;
   videoCodec: string | null;
   audioCodec: string | null;
+  pixFmt?: string | null;
+  colorTransfer?: string | null;
+  colorPrimaries?: string | null;
+  isHdr?: boolean;
   hasVideo: boolean;
   hasAudio: boolean;
+}
+
+export function isHdrVideoStream(stream: {
+  pix_fmt?: string | null;
+  color_transfer?: string | null;
+  color_primaries?: string | null;
+}): boolean {
+  const transfer = (stream.color_transfer ?? "").toLowerCase();
+  const primaries = (stream.color_primaries ?? "").toLowerCase();
+  const pixFmt = (stream.pix_fmt ?? "").toLowerCase();
+  if (transfer === "smpte2084" || transfer === "arib-std-b67") return true;
+  if (primaries === "bt2020") return true;
+  if (pixFmt.includes("10le") || pixFmt.includes("10be") || pixFmt.includes("p010")) return true;
+  return false;
 }
 
 function runCapture(command: string, args: string[]): Promise<string> {
@@ -315,6 +334,9 @@ export async function probeUploadedVideo(filePath: string): Promise<UploadedVide
     streams?: Array<{
       codec_type?: string;
       codec_name?: string;
+      pix_fmt?: string;
+      color_transfer?: string;
+      color_primaries?: string;
       width?: number;
       height?: number;
       avg_frame_rate?: string;
@@ -346,6 +368,10 @@ export async function probeUploadedVideo(filePath: string): Promise<UploadedVide
     fps: parseFrameRate(video?.avg_frame_rate) ?? parseFrameRate(video?.r_frame_rate),
     videoCodec: video?.codec_name ?? null,
     audioCodec: audio?.codec_name ?? null,
+    pixFmt: video?.pix_fmt ?? null,
+    colorTransfer: video?.color_transfer ?? null,
+    colorPrimaries: video?.color_primaries ?? null,
+    isHdr: video ? isHdrVideoStream(video) : false,
     hasVideo: Boolean(video),
     hasAudio: Boolean(audio),
   };
@@ -380,7 +406,7 @@ function countActiveSessionsForUser(userId: string): number {
 
 export function initUploadSession(
   userId: string,
-  input: InitUploadInput,
+  input: InitUploadInput & { workspaceId?: string | null },
 ): { uploadId: string; chunkSize: number; minChunkSize: number; maxChunkSize: number } {
   if (!isUploadPurpose(input.purpose)) {
     throw new UploadError(400, "Unknown upload type");
@@ -461,6 +487,7 @@ export function initUploadSession(
   const meta: UploadSessionMeta = {
     id: uploadId,
     userId,
+    workspaceId: input.workspaceId ?? null,
     purpose,
     fileName,
     mimeType: typeof input.mimeType === "string" ? input.mimeType.slice(0, 100) : "",
@@ -621,6 +648,7 @@ async function storeFinalMedia(
     .values({
       id: `broll-${meta.userId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       userId: meta.userId,
+      workspaceId: meta.workspaceId ?? null,
       storageKey: stored.key,
       thumbnailUrl,
       label: meta.vault?.label || defaultLabel.slice(0, 80) || "B-Roll Clip",
@@ -659,7 +687,14 @@ export function buildNormalizeArgs(
   if (probe.fps && probe.fps > profile.maxFps) {
     filters.push(`fps=${profile.targetFps}`);
   }
-  filters.push("format=yuv420p");
+  if (probe.isHdr) {
+    // Broadcast-grade HDR (Dolby Vision / PQ / HLG / 10-bit BT.2020) -> SDR BT.709 tone-mapping
+    filters.push(
+      "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+    );
+  } else {
+    filters.push("format=yuv420p");
+  }
 
   const audioArgs =
     probe.audioCodec === "aac"
@@ -678,6 +713,8 @@ export function buildNormalizeArgs(
     "-hide_banner",
     "-nostdin",
     "-y",
+    "-protocol_whitelist",
+    "file,pipe",
     "-i",
     inputPath,
     "-map",
@@ -698,6 +735,11 @@ export function buildNormalizeArgs(
     String(profile.targetVideoBitrate * 2),
     "-profile:v",
     "high",
+    ...(probe.isHdr
+      ? ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+      : []),
+    "-vsync",
+    "cfr",
     ...audioArgs,
     "-movflags",
     "+faststart",
@@ -892,6 +934,7 @@ export async function finalizeUploadSession(
         fps: probe.fps,
         durationSec: probe.durationSec,
         codec: probe.videoCodec,
+        isHdr: probe.isHdr,
       },
       meta.totalSize,
       meta.purpose,

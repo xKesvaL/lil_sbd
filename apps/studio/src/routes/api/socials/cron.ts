@@ -8,11 +8,7 @@ function extractProvidedSecret(request: Request): string | null {
     return authHeader.slice(7).trim();
   }
   const headerSecret = request.headers.get("x-cron-secret")?.trim();
-  if (headerSecret) return headerSecret;
-
-  const url = new URL(request.url);
-  const querySecret = url.searchParams.get("secret")?.trim();
-  return querySecret || null;
+  return headerSecret || null;
 }
 
 function secretsMatch(expected: string, provided: string): boolean {
@@ -59,7 +55,6 @@ export const Route = createFileRoute("/api/socials/cron")({
   server: {
     handlers: {
       POST: async ({ request }) => handleAutopilotCronRequest(request),
-      GET: async ({ request }) => handleAutopilotCronRequest(request),
     },
   },
 });

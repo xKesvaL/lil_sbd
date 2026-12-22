@@ -8,6 +8,8 @@ import {
   IconFlipHorizontal,
   IconFrame,
   IconLoader2,
+  IconMicrophone,
+  IconMicrophoneOff,
   IconMusic,
   IconPlayerPause,
   IconPlayerPlay,
@@ -24,6 +26,7 @@ import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
 import { Switch } from "@lilsbd/ui/components/switch";
+import { Textarea } from "@lilsbd/ui/components/textarea";
 import { resolvePublicAssetUrl } from "@lilsbd/catalog/urls";
 import type { ArtistCatalogItemRecord, EditPreset } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
@@ -51,13 +54,15 @@ interface InternalTake {
   width?: number | null;
   height?: number | null;
   fixedDurationSec: number | null;
+  mirrored: boolean;
 }
 
 export type StudioOutputBehavior = "mashup" | "pack" | "separate";
 export type PackCountOption = "auto" | 2 | 4 | 6 | 8;
 
 interface InAppCameraStudioProps {
-  track: ArtistCatalogItemRecord;
+  track: ArtistCatalogItemRecord | null;
+  defaultCreatorMic?: boolean;
   preset: EditPreset;
   multiFileBehavior: StudioOutputBehavior;
   packCount?: PackCountOption;
@@ -73,6 +78,7 @@ interface InAppCameraStudioProps {
   onClose: () => void;
 }
 
+const MAX_TAKES = 6;
 const LATENCY_STORAGE_KEY = "lil-sbd:recorder-latency-ms:v1";
 const LENGTH_OPTIONS: Array<{ label: string; sec: number | null }> = [
   { label: "10s", sec: 10 },
@@ -124,6 +130,7 @@ const SAFE_ZONE_CYCLE: SafeZoneMode[] = ["instagram_reels", "tiktok", "youtube_s
 
 export function InAppCameraStudio({
   track,
+  defaultCreatorMic = !track,
   preset,
   multiFileBehavior: initialBehavior,
   packCount: initialPackCount = "auto",
@@ -131,8 +138,9 @@ export function InAppCameraStudio({
   onSubmitTakes,
   onClose,
 }: InAppCameraStudioProps) {
-  const audioUrl = resolveTrackAudioUrl(track);
-  const analysis = track.audioAnalysis ?? null;
+  const audioUrl = track ? resolveTrackAudioUrl(track) : null;
+  const analysis = track?.audioAnalysis ?? null;
+  const trackLabel = track?.title ?? "Creator Mic Studio";
   const initialStartSec = (() => {
     const firstDrop =
       analysis?.drops.find((d) => (d.kind ?? "drop") === "drop") ?? analysis?.drops[0];
@@ -145,6 +153,11 @@ export function InAppCameraStudio({
   // Camera & Recording settings
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [mirrorPreview, setMirrorPreview] = useState(true);
+  const [recordMicAudio, setRecordMicAudio] = useState(defaultCreatorMic || !track);
+  const [teleprompterText, setTeleprompterText] = useState("");
+  const [showTeleprompterInput, setShowTeleprompterInput] = useState(false);
+  const [teleprompterSpeed, setTeleprompterSpeed] = useState<0 | 1 | 2 | 3>(1);
+  const [teleprompterSize, setTeleprompterSize] = useState<"sm" | "md" | "lg">("md");
   const [safeZoneMode, setSafeZoneMode] = useState<SafeZoneMode>("instagram_reels");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraReady, setCameraReady] = useState(false);
@@ -191,6 +204,9 @@ export function InAppCameraStudio({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const recordStartWallMsRef = useRef<number>(0);
+  const lastElapsedUiMsRef = useRef<number>(0);
+  const recordProgressBarRef = useRef<HTMLDivElement | null>(null);
+  const teleprompterScrollRef = useRef<HTMLDivElement | null>(null);
   const recordAudioOffsetSecRef = useRef<number>(0);
   const countdownTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -284,12 +300,18 @@ export function InAppCameraStudio({
     return result.map((v) => Math.max(0.14, Math.min(1, v / maxVal)));
   }, [analysis?.energyEnvelope]);
 
-  // Setup master audio element with load & error tracking
+  // Setup master audio element with load & error tracking (optional in Creator Mic mode)
   const [audioReloadNonce, setAudioReloadNonce] = useState(0);
   useEffect(() => {
     if (!audioUrl) {
-      setAudioStatus("error");
-      setAudioErrorText("Selected track has no master audio file.");
+      audioRef.current = null;
+      if (recordMicAudio || !track) {
+        setAudioStatus("ready");
+        setAudioErrorText(null);
+      } else {
+        setAudioStatus("error");
+        setAudioErrorText("Selected track has no master audio file.");
+      }
       return;
     }
     setAudioStatus("loading");
@@ -327,66 +349,87 @@ export function InAppCameraStudio({
       audio.removeEventListener("ended", onEnded);
       audio.src = "";
     };
-  }, [audioUrl, audioReloadNonce]);
+  }, [audioUrl, audioReloadNonce, recordMicAudio, track]);
 
-  // Acquire video-only camera stream (audio: false keeps mobile speaker volume at 100%)
-  const startCameraStream = useCallback(async (targetFacing: "user" | "environment") => {
-    setCameraError(null);
-    setCameraReady(false);
+  // Acquire camera stream: audio: false keeps mobile speaker volume at 100% for Music Sync;
+  // audio: true enables Creator Mic Mode for talking-head / studio BTS / tour vlogs.
+  const startCameraStream = useCallback(
+    async (targetFacing: "user" | "environment", enableMic = recordMicAudio) => {
+      setCameraError(null);
+      setCameraReady(false);
 
-    if (streamRef.current) {
-      for (const t of streamRef.current.getTracks()) t.stop();
-      streamRef.current = null;
-    }
-
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      setCameraError(
-        "Camera access is unavailable in this browser context. On mobile, make sure you open the studio over HTTPS (or localhost).",
-      );
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: targetFacing },
-          width: { ideal: 1080 },
-          height: { ideal: 1920 },
-          frameRate: { ideal: 30 },
-        },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (liveVideoRef.current) {
-        liveVideoRef.current.srcObject = stream;
-        await liveVideoRef.current.play().catch(() => {});
+      if (streamRef.current) {
+        for (const t of streamRef.current.getTracks()) t.stop();
+        streamRef.current = null;
       }
-      setCameraReady(true);
-    } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : "Could not access camera. Check browser permissions.";
-      setCameraError(msg);
-    }
-  }, []);
+
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+        setCameraError(
+          "Camera access is unavailable in this browser context. On mobile, make sure you open the studio over HTTPS (or localhost).",
+        );
+        return;
+      }
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: targetFacing },
+            width: { ideal: 1080 },
+            height: { ideal: 1920 },
+            frameRate: { ideal: 30 },
+          },
+          audio: enableMic
+            ? {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              }
+            : false,
+        });
+        streamRef.current = stream;
+        if (liveVideoRef.current) {
+          liveVideoRef.current.srcObject = stream;
+          await liveVideoRef.current.play().catch(() => {});
+        }
+        setCameraReady(true);
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : "Could not access camera. Check browser permissions.";
+        setCameraError(msg);
+      }
+    },
+    [recordMicAudio],
+  );
 
   useEffect(() => {
     if (phase === "camera" || phase === "countdown" || phase === "recording") {
       if (!streamRef.current) {
-        void startCameraStream(facingMode);
+        void startCameraStream(facingMode, recordMicAudio);
       } else if (liveVideoRef.current && liveVideoRef.current.srcObject !== streamRef.current) {
         liveVideoRef.current.srcObject = streamRef.current;
         void liveVideoRef.current.play().catch(() => {});
       }
     }
-  }, [phase, facingMode, startCameraStream]);
+  }, [phase, facingMode, recordMicAudio, startCameraStream]);
 
   const handleFlipCamera = () => {
     const next = facingMode === "user" ? "environment" : "user";
     setFacingMode(next);
     setMirrorPreview(next === "user");
-    void startCameraStream(next);
+    void startCameraStream(next, recordMicAudio);
+  };
+
+  const handleToggleMicMode = () => {
+    const nextMic = !recordMicAudio;
+    setRecordMicAudio(nextMic);
+    void startCameraStream(facingMode, nextMic);
+    toast.success(
+      nextMic
+        ? "Creator Mic ON — recording voiceover / talking-head audio"
+        : "Music Sync mode — mic muted to keep speaker playback at 100%",
+    );
   };
 
   const stopAudition = useCallback(() => {
@@ -441,7 +484,8 @@ export function InAppCameraStudio({
   const beginMediaRecording = useCallback(() => {
     const stream = streamRef.current;
     const audio = audioRef.current;
-    if (!stream || !audio) {
+    const micOnlyMode = recordMicAudio && !audio;
+    if (!stream || (!audio && !micOnlyMode)) {
       toast.error("Camera or track audio not ready");
       setPhase("camera");
       return;
@@ -467,22 +511,48 @@ export function InAppCameraStudio({
 
     recorder.onstart = () => {
       // Exact audio timestamp at the instant MediaRecorder begins encoding frame 0
-      recordAudioOffsetSecRef.current = audio.currentTime;
-      recordStartWallMsRef.current = performance.now();
+      recordAudioOffsetSecRef.current = audio ? audio.currentTime : 0;
+      const nowMs = performance.now();
+      recordStartWallMsRef.current = nowMs;
+      lastElapsedUiMsRef.current = nowMs;
+      if (teleprompterScrollRef.current) {
+        teleprompterScrollRef.current.scrollTop = 0;
+      }
       setPhase("recording");
       setInLeadIn(false);
       setElapsedSec(0);
 
       const beats = analysis?.beatsSec ?? [];
+      let lastTickMs = nowMs;
       const tick = () => {
         if (!recorderRef.current || recorderRef.current.state !== "recording") return;
-        const elapsed = (performance.now() - recordStartWallMsRef.current) / 1000;
-        setElapsedSec(elapsed);
+        const curMs = performance.now();
+        const dtSec = Math.max(0, (curMs - lastTickMs) / 1000);
+        lastTickMs = curMs;
+        const elapsed = (curMs - recordStartWallMsRef.current) / 1000;
 
-        if (beats.length > 0 && audioRef.current) {
-          const curT = audioRef.current.currentTime;
-          const nearBeat = beats.some((b) => curT >= b && curT - b < 0.09);
-          setBeatPulse(nearBeat);
+        // Smooth 60fps DOM updates without triggering 60fps React re-renders
+        if (recordProgressBarRef.current) {
+          const pct =
+            clipLengthSec !== null
+              ? Math.min(100, (elapsed / Math.max(1, clipLengthSec)) * 100)
+              : Math.min(100, (elapsed / 60) * 100);
+          recordProgressBarRef.current.style.width = `${pct}%`;
+        }
+        if (teleprompterScrollRef.current && teleprompterSpeed > 0) {
+          const pxPerSec = teleprompterSpeed === 1 ? 18 : teleprompterSpeed === 2 ? 32 : 50;
+          teleprompterScrollRef.current.scrollTop += pxPerSec * dtSec;
+        }
+
+        // Throttle React HUD clock state updates to 4Hz (250ms)
+        if (curMs - lastElapsedUiMsRef.current >= 250) {
+          lastElapsedUiMsRef.current = curMs;
+          setElapsedSec(elapsed);
+          if (beats.length > 0 && audioRef.current) {
+            const curT = audioRef.current.currentTime;
+            const nearBeat = beats.some((b) => curT >= b && curT - b < 0.14);
+            setBeatPulse(nearBeat);
+          }
         }
 
         const hitLengthLimit = clipLengthSec !== null && elapsed >= clipLengthSec;
@@ -519,7 +589,7 @@ export function InAppCameraStudio({
 
       const videoTrack = stream.getVideoTracks()[0];
       const settings = videoTrack?.getSettings();
-      const safeSlug = track.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24);
+      const safeSlug = trackLabel.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 24);
       const takeIndex = savedTakesRef.current.length + 1;
       const newTake: InternalTake = {
         id: `take-${Date.now()}-${takeIndex}`,
@@ -531,6 +601,7 @@ export function InAppCameraStudio({
         width: settings?.width ?? null,
         height: settings?.height ?? null,
         fixedDurationSec: clipLengthSec,
+        mirrored: mirrorPreview,
       };
 
       setActiveTake(newTake);
@@ -543,28 +614,67 @@ export function InAppCameraStudio({
 
     recorderRef.current = recorder;
 
-    // Ensure audio is playing unmuted at the right point right as recording starts
-    audio.muted = false;
-    if (audio.paused) {
-      audio.currentTime = Math.max(0, startSec);
-      void audio.play().catch(() => {});
+    // Ensure audio is playing unmuted at the right point right as recording starts (Music Sync)
+    if (audio && !recordMicAudio) {
+      audio.muted = false;
+      if (audio.paused) {
+        audio.currentTime = Math.max(0, startSec);
+        void audio.play().catch(() => {});
+      }
     }
     recorder.start(250);
-  }, [analysis?.beatsSec, clipLengthSec, startSec, stopRecording, track.title]);
+  }, [
+    analysis?.beatsSec,
+    clipLengthSec,
+    recordMicAudio,
+    startSec,
+    stopRecording,
+    teleprompterSpeed,
+    trackLabel,
+  ]);
 
   const handleStartCapture = () => {
+    if (savedTakes.length >= MAX_TAKES) {
+      toast.error(`Maximum ${MAX_TAKES} takes reached for one session.`);
+      return;
+    }
     const audio = audioRef.current;
-    if (!audio || !cameraReady) {
-      toast.error("Wait for camera & track audio to finish loading.");
+    const isMicOnly = recordMicAudio || !audio;
+    if (!cameraReady || (!audio && !recordMicAudio)) {
+      toast.error("Wait for camera & audio to finish loading.");
       return;
     }
 
     stopAudition();
 
+    if (isMicOnly) {
+      if (countdownSetting === 0) {
+        beginMediaRecording();
+        return;
+      }
+      setPhase("countdown");
+      setCountdownRemaining(countdownSetting);
+      setInLeadIn(false);
+      let remaining = countdownSetting;
+      countdownTimerRef.current = setInterval(() => {
+        remaining -= 1;
+        if (remaining > 0) {
+          setCountdownRemaining(remaining);
+        } else {
+          if (countdownTimerRef.current) {
+            clearInterval(countdownTimerRef.current);
+            countdownTimerRef.current = null;
+          }
+          beginMediaRecording();
+        }
+      }, 1000);
+      return;
+    }
+
     // Unlock audio immediately inside the user click gesture (critical for iOS Safari / Android)
     const leadInSec = leadInEnabled && countdownSetting >= 2 && startSec >= 2 ? 2 : 0;
 
-    if (countdownSetting === 0) {
+    if (countdownSetting === 0 && audio) {
       audio.muted = false;
       audio.currentTime = Math.max(0, startSec);
       void audio
@@ -575,17 +685,19 @@ export function InAppCameraStudio({
     }
 
     // Unlock silently while waiting for lead-in, or start lead-in immediately if countdown == 2
-    audio.muted = true;
-    audio.currentTime = Math.max(0, startSec - leadInSec);
-    void audio.play().catch(() => {
-      if (countdownTimerRef.current) {
-        clearInterval(countdownTimerRef.current);
-        countdownTimerRef.current = null;
-      }
-      setPhase("camera");
-      setAudioErrorText("Browser blocked audio playback. Tap Record again to allow synced audio.");
-      toast.error("Audio playback was blocked — tap Record again.");
-    });
+    if (audio) {
+      audio.muted = true;
+      audio.currentTime = Math.max(0, startSec - leadInSec);
+      void audio.play().catch(() => {
+        if (countdownTimerRef.current) {
+          clearInterval(countdownTimerRef.current);
+          countdownTimerRef.current = null;
+        }
+        setPhase("camera");
+        setAudioErrorText("Browser blocked audio playback. Tap Record again to allow synced audio.");
+        toast.error("Audio playback was blocked — tap Record again.");
+      });
+    }
 
     setPhase("countdown");
     setCountdownRemaining(countdownSetting);
@@ -638,24 +750,35 @@ export function InAppCameraStudio({
     }, 1000);
   };
 
-  // Synced Preview playback controls (video muted + master audio clock-locked)
+  // Synced Preview playback controls (unmuted mic playback in Creator Mic mode, clock-locked master audio in Music mode)
   const syncAndPlayPreview = useCallback(
     (take: InternalTake, customLatencyMs = latencyOffsetMs, restart = false) => {
       const video = previewVideoRef.current;
       const audio = audioRef.current;
-      if (!video || !audio) return;
+      if (!video) return;
 
-      const effectiveOffset = Math.max(0, take.rawOffsetSec + customLatencyMs / 1000);
       if (restart) {
         video.currentTime = 0;
       }
+
+      if (recordMicAudio || !audio) {
+        video.muted = false;
+        void video
+          .play()
+          .then(() => setIsPreviewPlaying(true))
+          .catch(() => setIsPreviewPlaying(false));
+        return;
+      }
+
+      video.muted = true;
+      const effectiveOffset = Math.max(0, take.rawOffsetSec + customLatencyMs / 1000);
       audio.muted = false;
       audio.currentTime = Math.min(trackDurationSec - 0.1, effectiveOffset + video.currentTime);
       void Promise.all([video.play(), audio.play()])
         .then(() => setIsPreviewPlaying(true))
         .catch(() => setIsPreviewPlaying(false));
     },
-    [latencyOffsetMs, trackDurationSec],
+    [latencyOffsetMs, recordMicAudio, trackDurationSec],
   );
 
   const pausePreview = useCallback(() => {
@@ -834,7 +957,7 @@ export function InAppCameraStudio({
       ref={dialogRef}
       role="dialog"
       aria-modal="true"
-      aria-label={`In-App Camera Studio — ${track.title}`}
+      aria-label={`In-App Camera Studio — ${trackLabel}`}
       tabIndex={-1}
       className="fixed inset-0 z-50 flex h-dvh flex-col bg-[#08070d] pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] text-foreground outline-none"
     >
@@ -845,9 +968,11 @@ export function InAppCameraStudio({
             <IconCamera className="size-4" />
           </div>
           <div className="min-w-0">
-            <p className="truncate text-xs font-bold sm:text-sm">{track.title}</p>
+            <p className="truncate text-xs font-bold sm:text-sm">{trackLabel}</p>
             <p className="truncate text-xs text-muted-foreground">
-              {Math.round(analysis?.bpm ?? track.bpm ?? 200)} BPM • Clock-Locked Sync •{" "}
+              {track && !recordMicAudio
+                ? `${Math.round(analysis?.bpm ?? track.bpm ?? 200)} BPM • Clock-Locked Sync • `
+                : "Creator Mic Mode • Direct Voiceover • "}
               <span className="capitalize">{preset}</span> FX
             </p>
           </div>
@@ -862,6 +987,38 @@ export function InAppCameraStudio({
 
           {phase === "camera" ? (
             <>
+              <Button
+                type="button"
+                size="sm"
+                variant={recordMicAudio ? "default" : "outline"}
+                onClick={handleToggleMicMode}
+                aria-label={recordMicAudio ? "Disable creator microphone" : "Enable creator microphone"}
+                aria-pressed={recordMicAudio}
+                title={
+                  recordMicAudio
+                    ? "Creator Mic ON (recording voice/room audio)"
+                    : "Music Sync Mode (mic muted so speakers stay loud)"
+                }
+                className="h-9 px-2.5 text-xs"
+              >
+                {recordMicAudio ? (
+                  <IconMicrophone className="size-4" />
+                ) : (
+                  <IconMicrophoneOff className="size-4" />
+                )}
+                <span className="hidden sm:inline">{recordMicAudio ? "Mic On" : "Sync"}</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={showTeleprompterInput || teleprompterText.trim() ? "default" : "outline"}
+                onClick={() => setShowTeleprompterInput((v) => !v)}
+                aria-label="Toggle teleprompter hook note"
+                title="Add on-screen talking-head prompt / hook reminder"
+                className="h-9 px-2 text-xs"
+              >
+                <span className="text-[0.68rem] font-semibold">Prompt</span>
+              </Button>
               <Button
                 type="button"
                 size="icon"
@@ -1004,6 +1161,87 @@ export function InAppCameraStudio({
                 <SafeZoneOverlay mode={safeZoneMode} />
               ) : null}
 
+              {/* Multiline Auto-Scrolling Teleprompter (Positioned cleanly BELOW Recording HUD) */}
+              {teleprompterText.trim() && cameraReady && !cameraError ? (
+                <div
+                  ref={teleprompterScrollRef}
+                  className={cn(
+                    "pointer-events-none absolute top-14 right-3 left-3 z-15 max-h-28 overflow-hidden rounded-lg border border-primary/45 bg-black/75 px-3.5 py-2.5 text-center leading-relaxed font-medium whitespace-pre-wrap text-white shadow-lg backdrop-blur-md",
+                    teleprompterSize === "sm"
+                      ? "text-xs"
+                      : teleprompterSize === "lg"
+                        ? "text-base"
+                        : "text-sm",
+                  )}
+                >
+                  {teleprompterText}
+                </div>
+              ) : null}
+
+              {showTeleprompterInput && phase === "camera" ? (
+                <div className="absolute right-3 bottom-3 left-3 z-25 space-y-2 rounded-xl border border-border/80 bg-[#12101c]/95 p-3 shadow-2xl backdrop-blur-xl">
+                  <Textarea
+                    rows={3}
+                    value={teleprompterText}
+                    onChange={(e) => setTeleprompterText(e.target.value)}
+                    placeholder="Write your talking points or hook script (multi-line supported)..."
+                    className="min-h-18 bg-background/90 text-xs"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[0.7rem]">
+                    <div className="flex items-center gap-1">
+                      <span className="text-muted-foreground">Scroll:</span>
+                      {(
+                        [
+                          { v: 0, l: "Off" },
+                          { v: 1, l: "Slow" },
+                          { v: 2, l: "Med" },
+                          { v: 3, l: "Fast" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.v}
+                          type="button"
+                          onClick={() => setTeleprompterSpeed(opt.v)}
+                          className={cn(
+                            "cursor-pointer rounded px-1.5 py-0.5 font-medium transition-colors",
+                            teleprompterSpeed === opt.v
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-muted text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {opt.l}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex items-center gap-1">
+                      {(["sm", "md", "lg"] as const).map((sz) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setTeleprompterSize(sz)}
+                          className={cn(
+                            "cursor-pointer rounded px-1.5 py-0.5 uppercase font-medium transition-colors",
+                            teleprompterSize === sz
+                              ? "bg-primary text-primary-foreground"
+                              : "bg-muted text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {sz}
+                        </button>
+                      ))}
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        onClick={() => setShowTeleprompterInput(false)}
+                      >
+                        Done
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
               {/* Countdown Overlay */}
               {phase === "countdown" ? (
                 <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-black/45 backdrop-blur-[2px]">
@@ -1037,7 +1275,8 @@ export function InAppCameraStudio({
                 <>
                   <div className="absolute inset-x-0 top-0 z-20 h-1.5 bg-white/15">
                     <div
-                      className="h-full bg-rose-500 transition-[width] duration-75"
+                      ref={recordProgressBarRef}
+                      className="h-full bg-rose-500"
                       style={{ width: `${recordProgressPct}%` }}
                     />
                   </div>
@@ -1058,7 +1297,7 @@ export function InAppCameraStudio({
                 ref={previewVideoRef}
                 src={activeTake.objectUrl}
                 playsInline
-                muted
+                muted={!recordMicAudio && Boolean(audioUrl)}
                 onTimeUpdate={(e) => setPreviewTimeSec(e.currentTarget.currentTime)}
                 onEnded={() => {
                   setPreviewTimeSec(0);
@@ -1070,7 +1309,7 @@ export function InAppCameraStudio({
                 }}
                 className={cn(
                   "size-full cursor-pointer object-cover",
-                  mirrorPreview && "-scale-x-100",
+                  activeTake.mirrored && "-scale-x-100",
                 )}
               />
 
@@ -1725,7 +1964,7 @@ export function InAppCameraStudio({
                   ) : null}
                 </div>
 
-                {/* Primary Record Shutter Button */}
+                {/* Primary Record Shutter Button (6-take cap enforced) */}
                 <Button
                   type="button"
                   size="lg"
@@ -1733,14 +1972,19 @@ export function InAppCameraStudio({
                     !cameraReady ||
                     Boolean(cameraError) ||
                     audioStatus === "error" ||
-                    phase === "countdown"
+                    phase === "countdown" ||
+                    savedTakes.length >= MAX_TAKES
                   }
                   onClick={handleStartCapture}
                   className="border-rose-500 bg-rose-600 px-5 font-bold text-white hover:bg-rose-500"
                 >
                   <IconPlayerRecordFilled className="size-4" />
                   <span>
-                    {savedTakes.length > 0 ? `Record Take ${savedTakes.length + 1}` : "Record"}
+                    {savedTakes.length >= MAX_TAKES
+                      ? `Max ${MAX_TAKES} Takes Reached`
+                      : savedTakes.length > 0
+                        ? `Record Take ${savedTakes.length + 1}`
+                        : "Record"}
                   </span>
                 </Button>
               </div>

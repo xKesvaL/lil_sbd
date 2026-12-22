@@ -11,7 +11,7 @@ import {
   socialPosts,
 } from "@lilsbd/db/schema";
 import { isValidDiscordWebhookUrl } from "./discord-alerts.server";
-import { resolveGeminiConfig } from "./gemini-director.server";
+import { isAllowedGeminiModel, resolveGeminiConfig } from "./gemini-director.server";
 import {
   buildStorageKey,
   deleteMediaObject,
@@ -302,7 +302,20 @@ export async function probeGeminiAi(
   profileModelOverride?: string | null,
 ): Promise<ReadinessProbeResult> {
   const start = performance.now();
+  const trimmedOverride = profileModelOverride?.trim();
   const { apiKey, model } = resolveGeminiConfig(profileModelOverride);
+
+  if (trimmedOverride && !isAllowedGeminiModel(trimmedOverride)) {
+    return {
+      id: "gemini_ai",
+      label: `AI Director (${trimmedOverride})`,
+      status: "failed",
+      summary: `Invalid Gemini model override "${trimmedOverride}".`,
+      actionHint: `Model "${trimmedOverride}" is not an allowed Gemini model. Clear AI Model Override or use gemini-2.5-flash.`,
+      latencyMs: elapsedMs(start),
+      checkedAt: nowIso(),
+    };
+  }
 
   if (!apiKey) {
     return {
@@ -319,10 +332,12 @@ export async function probeGeminiAi(
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 6000);
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, { method: "GET", signal: controller.signal }).finally(() =>
-      clearTimeout(timeout),
-    );
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}`;
+    const res = await fetch(endpoint, {
+      method: "GET",
+      headers: { "x-goog-api-key": apiKey },
+      signal: controller.signal,
+    }).finally(() => clearTimeout(timeout));
 
     const json = (await res.json().catch(() => ({}))) as {
       name?: string;

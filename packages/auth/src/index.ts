@@ -6,6 +6,13 @@ import { APIError } from "better-auth/api";
 
 const socialProviders: Record<string, { clientId: string; clientSecret: string }> = {};
 
+if (process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) {
+  socialProviders.google = {
+    clientId: process.env.GOOGLE_CLIENT_ID,
+    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+  };
+}
+
 if (process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET) {
   socialProviders.github = {
     clientId: process.env.GITHUB_CLIENT_ID,
@@ -69,13 +76,22 @@ function resolveCrossSubdomainCookieDomain(): string | null {
   return raw;
 }
 
+function resolveAuthSecret(): string {
+  const configured = process.env.BETTER_AUTH_SECRET?.trim();
+  if (configured) return configured;
+  if (process.env.NODE_ENV === "production") {
+    throw new Error(
+      "BETTER_AUTH_SECRET is required in production. Refusing to start with a default dev secret.",
+    );
+  }
+  return "lil-sbd-social-growth-studio-default-dev-secret-key-2026";
+}
+
 const cookieDomain = resolveCrossSubdomainCookieDomain();
 const trustedOrigins = buildTrustedOrigins();
 
 export const auth = betterAuth({
-  secret:
-    process.env.BETTER_AUTH_SECRET ??
-    "lil-sbd-social-growth-studio-default-dev-secret-key-2026",
+  secret: resolveAuthSecret(),
   baseURL: process.env.BETTER_AUTH_URL ?? "http://localhost:3001",
   trustedOrigins,
   ...(cookieDomain
@@ -99,7 +115,7 @@ export const auth = betterAuth({
   }),
   emailAndPassword: {
     enabled: true,
-    minPasswordLength: 6,
+    minPasswordLength: 8,
   },
   socialProviders,
   databaseHooks: {
@@ -128,6 +144,7 @@ export const auth = betterAuth({
 
 export function getConfiguredAuthInfo() {
   return {
+    googleEnabled: Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET),
     githubEnabled: Boolean(process.env.GITHUB_CLIENT_ID && process.env.GITHUB_CLIENT_SECRET),
     discordEnabled: Boolean(process.env.DISCORD_CLIENT_ID && process.env.DISCORD_CLIENT_SECRET),
     adminEmailRestricted: Boolean(

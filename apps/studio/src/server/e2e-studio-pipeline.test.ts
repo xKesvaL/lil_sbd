@@ -613,6 +613,7 @@ describe("End-to-End Studio Publishing, Auto First Comment & Scheduled IG Story 
     const res = await testSocialConnection({
       id: "conn-tt-scope-test",
       userId: "u-test",
+      workspaceId: "ws-u-test",
       platform: "tiktok",
       accountName: "TikTok Creator",
       externalAccountId: "tt-123",

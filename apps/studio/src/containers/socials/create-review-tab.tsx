@@ -14,6 +14,7 @@ import {
   IconFrame,
   IconKeyboard,
   IconLoader2,
+  IconMusic,
   IconPalette,
   IconPhoto,
   IconPlus,
@@ -277,6 +278,7 @@ function ReviewInboxCard({
   });
   const lastServerSnapshotRef = useRef(serverCopySnapshot);
   const tagInputRef = useRef<HTMLInputElement | null>(null);
+  const advancedTagInputRef = useRef<HTMLInputElement | null>(null);
   const attachFileInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
@@ -874,7 +876,14 @@ function ReviewInboxCard({
                 preload="metadata"
                 className="size-full object-cover"
               />
-              <SafeZoneOverlay mode={safeZoneMode} />
+              <SafeZoneOverlay
+                mode={safeZoneMode}
+                captionPreview={caption}
+                handlePreview={
+                  connections.find((c) => c.platform === "instagram_reels")?.accountName ||
+                  undefined
+                }
+              />
             </div>
           ) : (
             <div className="mx-auto flex aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] flex-col items-center justify-center gap-2.5 px-4 text-center text-xs text-muted-foreground">
@@ -2225,7 +2234,7 @@ function ReviewInboxCard({
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <input
-                  ref={tagInputRef}
+                  ref={advancedTagInputRef}
                   type="text"
                   aria-label="Add hashtags"
                   value={customTag}
@@ -2461,9 +2470,22 @@ export function CreateReviewTab({
   const vaultStorageKeys = new Set(brollClips.map((c) => c.storageKey));
   const dropZoneId = useId();
   const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
-  const [ingestMode, setIngestMode] = useState<"auto_edit" | "record" | "direct_upload">(() =>
-    catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl) ? "auto_edit" : "direct_upload",
+  const [contentMode, setContentMode] = useState<"music" | "creator_brand">(() =>
+    profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music",
   );
+  const [ingestMode, setIngestMode] = useState<"auto_edit" | "record" | "direct_upload">(() =>
+    profile.defaultContentMode === "creator_brand"
+      ? "direct_upload"
+      : catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)
+        ? "auto_edit"
+        : "direct_upload",
+  );
+  const [reviewFilter, setReviewFilter] = useState<
+    "all" | "ready" | "needs_footage" | "processing" | "failed"
+  >("all");
+  const [inboxLayout, setInboxLayout] = useState<"split" | "list">("split");
+  const [creatorTopicNote, setCreatorTopicNote] = useState("");
+  const [useCreatorAiCopy, setUseCreatorAiCopy] = useState(true);
   const [cameraStudioOpen, setCameraStudioOpen] = useState(false);
   const [recordingForPost, setRecordingForPost] = useState<SocialPostRecord | null>(null);
   const [multiFileBehavior, setMultiFileBehavior] = useState<StudioOutputBehavior>("mashup");
@@ -2663,37 +2685,58 @@ export function CreateReviewTab({
         p.reviewStatus === "failed"),
   );
 
+  const filteredReviewPosts = reviewPosts.filter((p) => {
+    if (reviewFilter === "all") return true;
+    if (reviewFilter === "ready") return p.reviewStatus === "needs_review" && Boolean(p.videoUrl);
+    if (reviewFilter === "needs_footage") return p.reviewStatus === "needs_review" && !p.videoUrl;
+    if (reviewFilter === "processing") return p.reviewStatus === "processing";
+    if (reviewFilter === "failed") return p.reviewStatus === "failed";
+    return true;
+  });
+
   // Clamp active rapid-triage index whenever review list length changes
   const clampedReviewIdx =
-    reviewPosts.length > 0 ? Math.min(activeReviewIdx, reviewPosts.length - 1) : 0;
+    filteredReviewPosts.length > 0
+      ? Math.min(activeReviewIdx, filteredReviewPosts.length - 1)
+      : 0;
 
-  // Rapid Review Triage keyboard shortcuts (ignored inside interactive controls & open dialogs)
+  const pauseAllVideos = useCallback(() => {
+    if (typeof document === "undefined") return;
+    document.querySelectorAll("video").forEach((v) => {
+      if (!v.paused) v.pause();
+    });
+  }, []);
+
+  // Rapid Review Triage keyboard shortcuts (only ignored inside text inputs & open dialogs)
   useEffect(() => {
-    if (reviewPosts.length === 0 || cameraStudioOpen || confirmApproveAllOpen) return;
+    if (filteredReviewPosts.length === 0 || cameraStudioOpen || confirmApproveAllOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (document.querySelector("[role='alertdialog'], [role='dialog']")) return;
       const target = e.target as HTMLElement | null;
       if (
-        target?.closest(
-          "button, a, video, input, textarea, select, [contenteditable='true'], [role='button'], [role='switch'], [role='tab'], [role='slider']",
-        )
+        target?.closest("input, textarea, select, [contenteditable='true']")
       ) {
         return;
       }
 
-      const activePost = reviewPosts[clampedReviewIdx];
+      const activePost = filteredReviewPosts[clampedReviewIdx];
       const activeActions = activePost ? cardActionsMapRef.current.get(activePost.id) : undefined;
       const key = e.key.toLowerCase();
       if (key === "j" || e.key === "ArrowDown") {
         e.preventDefault();
+        pauseAllVideos();
         setScrollOnFocus(true);
-        setActiveReviewIdx((prev) => Math.min(reviewPosts.length - 1, prev + 1));
+        setActiveReviewIdx((prev) => Math.min(filteredReviewPosts.length - 1, prev + 1));
       } else if (key === "k" || e.key === "ArrowUp") {
         e.preventDefault();
+        pauseAllVideos();
         setScrollOnFocus(true);
         setActiveReviewIdx((prev) => Math.max(0, prev - 1));
       } else if (e.key === " ") {
+        if (target?.closest("button, a, [role='button'], [role='switch'], [role='tab']")) {
+          return;
+        }
         e.preventDefault();
         activeActions?.togglePlay();
       } else if (key === "a") {
@@ -2713,7 +2756,7 @@ export function CreateReviewTab({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [reviewPosts, clampedReviewIdx, cameraStudioOpen, confirmApproveAllOpen]);
+  }, [filteredReviewPosts, clampedReviewIdx, cameraStudioOpen, confirmApproveAllOpen, pauseAllVideos]);
 
   // Live poll every 2.5s ONLY while an auto-edit render job is actively running/queued
   const hasActiveRender =
@@ -2734,13 +2777,15 @@ export function CreateReviewTab({
   const trackHasMasterAudio = Boolean(
     selectedTrack?.masterAudioPath || selectedTrack?.audioPreviewUrl,
   );
-  const needsMasterAudio = ingestMode === "auto_edit" || ingestMode === "record";
+  const isCreatorBrandMode = contentMode === "creator_brand";
+  const needsMasterAudio =
+    !isCreatorBrandMode && (ingestMode === "auto_edit" || ingestMode === "record");
   const autoEditBlockedByTrack = needsMasterAudio && !trackHasMasterAudio;
 
   const activeRecordTrack =
     (recordingForPost?.catalogItemId
       ? catalog.find((c) => c.id === recordingForPost.catalogItemId)
-      : null) ?? selectedTrack;
+      : null) ?? (isCreatorBrandMode && !recordingForPost ? null : selectedTrack);
 
   const handleSubmitRecordedTakes = async (
     takes: RecordedTakePayload[],
@@ -2751,7 +2796,11 @@ export function CreateReviewTab({
     },
   ) => {
     const targetTrack = activeRecordTrack;
-    if (!targetTrack || !(targetTrack.masterAudioPath || targetTrack.audioPreviewUrl)) {
+    const isCreatorMicSubmit = isCreatorBrandMode && !recordingForPost;
+    if (
+      !isCreatorMicSubmit &&
+      (!targetTrack || !(targetTrack.masterAudioPath || targetTrack.audioPreviewUrl))
+    ) {
       throw new Error("Select a track with master audio first.");
     }
     if (takes.length === 0) return;
@@ -2765,6 +2814,53 @@ export function CreateReviewTab({
     setIsUploading(true);
     let createdCount = 0;
     try {
+      if (isCreatorMicSubmit) {
+        for (let i = 0; i < pendingTakes.length; i++) {
+          const take = pendingTakes[i]!;
+          setUploadProgressPct(0);
+          setUploadCountText(`Uploading take ${i + 1}/${pendingTakes.length}...`);
+          const file = new File([take.blob], take.fileName, {
+            type: take.blob.type || "video/webm",
+          });
+          const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
+            file,
+            purpose: "direct",
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: (ev) => {
+              setUploadProgressPct(ev.stagePct);
+              setUploadCountText(`Take ${i + 1}: ${ev.label}`);
+            },
+          });
+          if (!json?.videoUrl) {
+            throw new Error(`Failed to upload take ${i + 1}`);
+          }
+          await createAutopilotDraftServerFn({
+            data: {
+              catalogItemId: null,
+              contentMode: "creator_brand",
+              creatorNotes: creatorTopicNote.trim() || undefined,
+              useAiCopy: useCreatorAiCopy,
+              videoUrl: json.videoUrl,
+              videoFileName: json.videoFileName || take.fileName,
+              videoSizeBytes: json.videoSizeBytes ?? file.size,
+              platforms: selectedPlatforms,
+              editMode: "manual",
+            },
+          });
+          if (take.id) submittedTakeIdsRef.current.add(take.id);
+          createdCount++;
+        }
+        await onRefresh();
+        toast.success(`Added ${createdCount} Creator Brand take(s) to Review Inbox.`);
+        setCameraStudioOpen(false);
+        return;
+      }
+
+      if (!targetTrack) {
+        throw new Error("Select a track with master audio first.");
+      }
       const uploaded: Array<{
         takeId?: string;
         storageKey: string;
@@ -3372,7 +3468,10 @@ export function CreateReviewTab({
 
         await createAutopilotDraftServerFn({
           data: {
-            catalogItemId: selectedTrackId || null,
+            catalogItemId: isCreatorBrandMode ? null : selectedTrackId || null,
+            contentMode,
+            creatorNotes: creatorTopicNote.trim() || undefined,
+            useAiCopy: useCreatorAiCopy,
             videoUrl: json.videoUrl,
             videoFileName: json.videoFileName || file.name,
             videoSizeBytes: json.videoSizeBytes ?? file.size,
@@ -3383,6 +3482,9 @@ export function CreateReviewTab({
         createdCount++;
       }
 
+      if (creatorTopicNote.trim()) {
+        setCreatorTopicNote("");
+      }
       toast.success(`Added ${createdCount} clip(s) to Review Inbox.`);
     } catch (err) {
       if (isUploadAbortError(err)) {
@@ -3468,54 +3570,102 @@ export function CreateReviewTab({
             </p>
           </div>
 
-          {/* Right Controls: Ingest Mode Switcher + Separate Auto-Approve Toggle */}
+          {/* Right Controls: Explicit Music vs Creator Brand Switcher + Ingest Mode + Auto-Approve */}
           <div className="flex w-full flex-wrap items-center gap-2.5 lg:w-auto">
             <div
               role="group"
-              aria-label="Upload mode"
-              className="flex w-full flex-wrap items-center border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
+              aria-label="Content mode"
+              className="inline-flex rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs"
             >
               <button
                 type="button"
-                aria-pressed={ingestMode === "auto_edit"}
-                onClick={() => setIngestMode("auto_edit")}
+                aria-pressed={contentMode === "music"}
+                onClick={() => {
+                  setContentMode("music");
+                  if (ingestMode === "direct_upload" && catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)) {
+                    setIngestMode("auto_edit");
+                  }
+                }}
                 className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
-                  ingestMode === "auto_edit"
+                  "inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors",
+                  contentMode === "music"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <IconWand className="size-3.5" />
-                <span>Auto-Edit</span>
+                <IconMusic className="size-3.5" />
+                <span>Music Mode</span>
               </button>
+              <button
+                type="button"
+                aria-pressed={contentMode === "creator_brand"}
+                onClick={() => {
+                  setContentMode("creator_brand");
+                  if (ingestMode === "auto_edit") {
+                    setIngestMode("direct_upload");
+                  }
+                }}
+                className={cn(
+                  "inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors",
+                  contentMode === "creator_brand"
+                    ? "bg-primary text-primary-foreground"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <IconVideo className="size-3.5" />
+                <span>Creator Brand</span>
+              </button>
+            </div>
+
+            <div
+              role="group"
+              aria-label="Upload mode"
+              className="flex w-full flex-wrap items-center rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
+            >
+              {!isCreatorBrandMode ? (
+                <button
+                  type="button"
+                  aria-pressed={ingestMode === "auto_edit"}
+                  onClick={() => setIngestMode("auto_edit")}
+                  className={cn(
+                    "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                    ingestMode === "auto_edit"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  <IconWand className="size-3.5" />
+                  <span>Auto-Edit</span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 aria-pressed={ingestMode === "record"}
                 onClick={() => setIngestMode("record")}
                 className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
                   ingestMode === "record"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <IconCamera className="size-3.5" />
-                <span>Record</span>
+                <span>{isCreatorBrandMode ? "Record Mic" : "Record"}</span>
               </button>
               <button
                 type="button"
                 aria-pressed={ingestMode === "direct_upload"}
                 onClick={() => setIngestMode("direct_upload")}
+                title="Upload talking-head, studio BTS, tour vlog, or pre-edited clips without needing a master track"
                 className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
                   ingestMode === "direct_upload"
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
                 <IconVideo className="size-3.5" />
-                <span>Direct Upload</span>
+                <span>{isCreatorBrandMode ? "Upload Clip" : "Direct Upload"}</span>
               </button>
             </div>
 
@@ -3769,6 +3919,36 @@ export function CreateReviewTab({
                   ) : null}
                 </div>
               </div>
+            </div>
+          ) : null}
+
+          {/* Creator Brand Notes (shown in Creator / Direct mode when no track is required) */}
+          {ingestMode === "direct_upload" ? (
+            <div className="min-w-[240px] flex-1 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor={`${dropZoneId}-creator-notes`}
+                  className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                >
+                  Topic / Creator Notes (Optional)
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[0.68rem] text-violet-200 select-none">
+                  <Switch
+                    size="sm"
+                    checked={useCreatorAiCopy}
+                    onCheckedChange={(checked) => setUseCreatorAiCopy(checked)}
+                  />
+                  <span>AI Brand Copy</span>
+                </label>
+              </div>
+              <input
+                id={`${dropZoneId}-creator-notes`}
+                type="text"
+                value={creatorTopicNote}
+                onChange={(e) => setCreatorTopicNote(e.target.value)}
+                placeholder="e.g. Studio BTS talking about mixing the new single, tour recap..."
+                className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+              />
             </div>
           ) : null}
 
@@ -4090,8 +4270,8 @@ export function CreateReviewTab({
         </div>
 
         {reviewPosts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-border/70 bg-card/30 px-4 py-10 text-center">
-            <div className="flex size-10 items-center justify-center border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
+          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border/70 bg-card/40 px-4 py-10 text-center">
+            <div className="flex size-10 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
               <IconCheck className="size-5" />
             </div>
             <div className="space-y-1">
@@ -4111,57 +4291,261 @@ export function CreateReviewTab({
             </Button>
           </div>
         ) : (
-          <div className="space-y-4">
-            {reviewPosts.map((post, idx) => {
-              const postClips = rawClips.filter((c) => c.postId === post.id);
-              const activeJob = recentJobs.find(
-                (j) =>
-                  j.postId === post.id && (j.status === "queued" || j.status === "running"),
-              );
-              const lastFailedJob = recentJobs.find(
-                (j) => j.postId === post.id && j.status === "failed",
-              );
-              return (
-                <ReviewInboxCard
-                  key={post.id}
-                  post={post}
-                  studioTz={studioTz}
-                  postRawClips={postClips}
-                  brollClips={brollClips}
-                  vaultStorageKeys={vaultStorageKeys}
-                  catalog={catalog}
-                  connections={connections}
-                  hashtagPresets={hashtagPresets}
-                  activeJob={activeJob}
-                  lastFailedJob={lastFailedJob}
-                  isActiveCard={idx === clampedReviewIdx}
-                  scrollOnFocus={scrollOnFocus}
-                  onFocusCard={() => {
-                    setScrollOnFocus(false);
-                    setActiveReviewIdx(idx);
-                  }}
-                  registerCardActions={registerCardActions}
-                  onDirtyChange={handleCardDirtyChange}
-                  onOpenRecordForPost={(targetPost) => {
-                    setRecordingForPost(targetPost);
-                    setCameraStudioOpen(true);
-                  }}
-                  onAttachUploadForPost={handleAttachUploadForPost}
-                  onAttachVaultClipForPost={handleAttachVaultClipForPost}
-                  onNavigateTab={onNavigateTab}
-                  onRefresh={onRefresh}
-                />
-              );
-            })}
+          <div className="space-y-3">
+            {/* Filter Chips + Split-Pane / List Layout Toggle */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                {(
+                  [
+                    { id: "all", label: `All (${reviewPosts.length})` },
+                    {
+                      id: "ready",
+                      label: `Ready (${reviewPosts.filter((p) => p.reviewStatus === "needs_review" && Boolean(p.videoUrl)).length})`,
+                    },
+                    {
+                      id: "needs_footage",
+                      label: `Needs Footage (${reviewPosts.filter((p) => p.reviewStatus === "needs_review" && !p.videoUrl).length})`,
+                    },
+                    {
+                      id: "processing",
+                      label: `Rendering (${reviewPosts.filter((p) => p.reviewStatus === "processing").length})`,
+                    },
+                    {
+                      id: "failed",
+                      label: `Failed (${reviewPosts.filter((p) => p.reviewStatus === "failed").length})`,
+                    },
+                  ] as const
+                ).map((chip) => (
+                  <button
+                    key={chip.id}
+                    type="button"
+                    aria-pressed={reviewFilter === chip.id}
+                    onClick={() => {
+                      pauseAllVideos();
+                      setReviewFilter(chip.id);
+                      setActiveReviewIdx(0);
+                    }}
+                    className={cn(
+                      "cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                      reviewFilter === chip.id
+                        ? "border-primary/60 bg-primary/18 text-foreground"
+                        : "border-border/70 bg-card/60 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {chip.label}
+                  </button>
+                ))}
+              </div>
+
+              {filteredReviewPosts.length > 1 ? (
+                <div className="hidden items-center rounded-lg border border-border/75 bg-background/70 p-0.5 text-xs xl:inline-flex">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      pauseAllVideos();
+                      setInboxLayout("split");
+                    }}
+                    className={cn(
+                      "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                      inboxLayout === "split"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Split Inbox
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInboxLayout("list")}
+                    className={cn(
+                      "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                      inboxLayout === "list"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    All Cards
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            {filteredReviewPosts.length === 0 ? (
+              <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-card/30 px-4 py-8 text-center">
+                <p className="text-xs text-muted-foreground">
+                  No drafts match this filter.
+                </p>
+                <Button size="xs" variant="outline" onClick={() => setReviewFilter("all")}>
+                  Show All ({reviewPosts.length})
+                </Button>
+              </div>
+            ) : inboxLayout === "split" && filteredReviewPosts.length > 1 ? (
+              <div className="grid items-start gap-4 xl:grid-cols-[260px_minmax(0,1fr)]">
+                {/* Left Review Queue Rail (Only 1 mounted <video> at a time!) */}
+                <aside className="flex gap-2 overflow-x-auto pb-1 xl:sticky xl:top-20 xl:max-h-[calc(100vh-7rem)] xl:flex-col xl:overflow-y-auto xl:pr-1">
+                  {filteredReviewPosts.map((item, idx) => {
+                    const isSelected = idx === clampedReviewIdx;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          pauseAllVideos();
+                          setScrollOnFocus(false);
+                          setActiveReviewIdx(idx);
+                        }}
+                        className={cn(
+                          "flex w-56 shrink-0 cursor-pointer items-center gap-2.5 rounded-xl border p-2 text-left transition-all xl:w-full",
+                          isSelected
+                            ? "border-primary/70 bg-primary/14 shadow-sm"
+                            : "border-border/70 bg-card/65 hover:border-border hover:bg-card",
+                        )}
+                      >
+                        <div className="relative h-14 w-10 shrink-0 overflow-hidden rounded-md border border-white/10 bg-black">
+                          {item.thumbnailUrl ? (
+                            <img
+                              src={item.thumbnailUrl}
+                              alt={item.title}
+                              className="size-full object-cover"
+                            />
+                          ) : (
+                            <span className="flex size-full items-center justify-center text-muted-foreground">
+                              <IconVideo className="size-4" />
+                            </span>
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="truncate text-xs font-semibold text-foreground">
+                            {item.title}
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cn(
+                                "inline-block size-1.5 rounded-full",
+                                item.reviewStatus === "processing"
+                                  ? "animate-pulse bg-amber-400"
+                                  : item.reviewStatus === "failed"
+                                    ? "bg-rose-400"
+                                    : item.videoUrl
+                                      ? "bg-emerald-400"
+                                      : "bg-violet-400",
+                              )}
+                            />
+                            <span className="truncate text-[0.6875rem] text-muted-foreground">
+                              {item.reviewStatus === "processing"
+                                ? "Rendering..."
+                                : item.reviewStatus === "failed"
+                                  ? "Failed"
+                                  : item.videoUrl
+                                    ? "Ready to review"
+                                    : "Needs footage"}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </aside>
+
+                {/* Active Single Focused Review Stage */}
+                {(() => {
+                  const activePost = filteredReviewPosts[clampedReviewIdx];
+                  if (!activePost) return null;
+                  const postClips = rawClips.filter((c) => c.postId === activePost.id);
+                  const activeJob = recentJobs.find(
+                    (j) =>
+                      j.postId === activePost.id &&
+                      (j.status === "queued" || j.status === "running"),
+                  );
+                  const lastFailedJob = recentJobs.find(
+                    (j) => j.postId === activePost.id && j.status === "failed",
+                  );
+                  return (
+                    <ReviewInboxCard
+                      key={activePost.id}
+                      post={activePost}
+                      studioTz={studioTz}
+                      postRawClips={postClips}
+                      brollClips={brollClips}
+                      vaultStorageKeys={vaultStorageKeys}
+                      catalog={catalog}
+                      connections={connections}
+                      hashtagPresets={hashtagPresets}
+                      activeJob={activeJob}
+                      lastFailedJob={lastFailedJob}
+                      isActiveCard
+                      scrollOnFocus={false}
+                      onFocusCard={() => {}}
+                      registerCardActions={registerCardActions}
+                      onDirtyChange={handleCardDirtyChange}
+                      onOpenRecordForPost={(targetPost) => {
+                        setRecordingForPost(targetPost);
+                        setCameraStudioOpen(true);
+                      }}
+                      onAttachUploadForPost={handleAttachUploadForPost}
+                      onAttachVaultClipForPost={handleAttachVaultClipForPost}
+                      onNavigateTab={onNavigateTab}
+                      onRefresh={onRefresh}
+                    />
+                  );
+                })()}
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {filteredReviewPosts.map((post, idx) => {
+                  const postClips = rawClips.filter((c) => c.postId === post.id);
+                  const activeJob = recentJobs.find(
+                    (j) =>
+                      j.postId === post.id && (j.status === "queued" || j.status === "running"),
+                  );
+                  const lastFailedJob = recentJobs.find(
+                    (j) => j.postId === post.id && j.status === "failed",
+                  );
+                  return (
+                    <ReviewInboxCard
+                      key={post.id}
+                      post={post}
+                      studioTz={studioTz}
+                      postRawClips={postClips}
+                      brollClips={brollClips}
+                      vaultStorageKeys={vaultStorageKeys}
+                      catalog={catalog}
+                      connections={connections}
+                      hashtagPresets={hashtagPresets}
+                      activeJob={activeJob}
+                      lastFailedJob={lastFailedJob}
+                      isActiveCard={idx === clampedReviewIdx}
+                      scrollOnFocus={scrollOnFocus}
+                      onFocusCard={() => {
+                        setScrollOnFocus(false);
+                        setActiveReviewIdx(idx);
+                      }}
+                      registerCardActions={registerCardActions}
+                      onDirtyChange={handleCardDirtyChange}
+                      onOpenRecordForPost={(targetPost) => {
+                        setRecordingForPost(targetPost);
+                        setCameraStudioOpen(true);
+                      }}
+                      onAttachUploadForPost={handleAttachUploadForPost}
+                      onAttachVaultClipForPost={handleAttachVaultClipForPost}
+                      onNavigateTab={onNavigateTab}
+                      onRefresh={onRefresh}
+                    />
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </section>
 
       {cameraStudioOpen &&
-      activeRecordTrack &&
-      (activeRecordTrack.masterAudioPath || activeRecordTrack.audioPreviewUrl) ? (
+      ((isCreatorBrandMode && !recordingForPost) ||
+        (activeRecordTrack &&
+          (activeRecordTrack.masterAudioPath || activeRecordTrack.audioPreviewUrl))) ? (
         <InAppCameraStudio
-          track={activeRecordTrack}
+          track={isCreatorBrandMode && !recordingForPost ? null : activeRecordTrack}
+          defaultCreatorMic={isCreatorBrandMode && !recordingForPost}
           preset={selectedPreset}
           multiFileBehavior={multiFileBehavior}
           packCount={packCount}

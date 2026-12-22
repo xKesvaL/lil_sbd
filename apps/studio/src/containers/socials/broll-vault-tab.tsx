@@ -20,10 +20,19 @@ import {
   IconWand,
   IconX,
 } from "@tabler/icons-react";
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
+import { Checkbox } from "@lilsbd/ui/components/checkbox";
+import { Input } from "@lilsbd/ui/components/input";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@lilsbd/ui/components/sheet";
 import { resolvePublicAssetUrl } from "@lilsbd/catalog/urls";
 import type {
   ArtistCatalogItemRecord,
@@ -48,6 +57,7 @@ import {
   MAX_VIDEO_INGEST_BYTES,
 } from "#/lib/upload-policy";
 import {
+  bulkUpdateBrollClipsServerFn,
   deleteBrollClipServerFn,
   generateVaultFillBatchServerFn,
   recycleEvergreenPostServerFn,
@@ -65,7 +75,7 @@ import {
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
-import { ConfirmActionDialog } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
 
 interface BrollVaultTabProps {
   profile: ArtistProfileRecord;
@@ -221,7 +231,7 @@ function VaultClipCard({
             <button
               type="button"
               onClick={() => setIsPlaying(true)}
-              className="group relative flex aspect-9/16 max-h-[260px] w-full cursor-pointer items-center justify-center overflow-hidden bg-black/90"
+              className="group relative flex aspect-[3/4] w-full cursor-pointer items-center justify-center overflow-hidden bg-black/90"
               title="Click to preview clip"
             >
               {clip.thumbnailUrl ? (
@@ -234,30 +244,32 @@ function VaultClipCard({
                 <IconVideo className="size-8 text-muted-foreground" />
               )}
               <span className="absolute inset-0 flex items-center justify-center bg-black/25 transition-colors group-hover:bg-black/40">
-                <span className="flex size-10 items-center justify-center border border-white/25 bg-black/65 text-white backdrop-blur-sm">
+                <span className="flex size-10 items-center justify-center rounded-full border border-white/25 bg-black/65 text-white backdrop-blur-sm">
                   <IconPlayerPlay className="size-5" />
                 </span>
               </span>
             </button>
           )}
 
-          {/* Top-left duration + top-right usage count */}
-          <div className="pointer-events-none absolute top-2 left-2 flex items-center gap-1">
-            <span className="border border-white/15 bg-black/75 px-1.5 py-0.5 font-mono text-[0.65rem] font-semibold text-white">
-              {formatDuration(clip.durationSec)}
-            </span>
-            {clip.width && clip.height ? (
-              <span className="border border-white/15 bg-black/75 px-1.5 py-0.5 font-mono text-[0.62rem] text-white/80">
-                {clip.width}×{clip.height}
+          {/* Bottom-left duration & resolution (clear of top-left selection checkbox) */}
+          {!isPlaying ? (
+            <div className="pointer-events-none absolute bottom-2 left-2 flex items-center gap-1">
+              <span className="rounded border border-white/15 bg-black/75 px-1.5 py-0.5 font-mono text-[0.65rem] font-semibold text-white">
+                {formatDuration(clip.durationSec)}
               </span>
-            ) : null}
-          </div>
+              {clip.width && clip.height ? (
+                <span className="rounded border border-white/15 bg-black/75 px-1.5 py-0.5 font-mono text-[0.62rem] text-white/80">
+                  {clip.width}×{clip.height}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
 
           {!isPlaying ? (
             <div className="pointer-events-none absolute top-2 right-2">
               <span
                 className={cn(
-                  "border px-1.5 py-0.5 text-[0.64rem] font-semibold",
+                  "rounded border px-1.5 py-0.5 text-[0.64rem] font-semibold",
                   (clip.usageCount ?? 0) === 0
                     ? "border-emerald-500/45 bg-emerald-950/85 text-emerald-200"
                     : "border-white/15 bg-black/75 text-white/90",
@@ -475,8 +487,70 @@ export function BrollVaultTab({
     Array<{ name: string; ok: boolean; error?: string }>
   >([]);
   const [filterTag, setFilterTag] = useState<BrollVibeTag | "all">("all");
+  const [vaultSearch, setVaultSearch] = useState("");
+  const [filterEnergy, setFilterEnergy] = useState<BrollEnergyLevel | "all">("all");
+  const [unusedOnly, setUnusedOnly] = useState(false);
+  const [vaultSort, setVaultSort] = useState<"newest" | "least_used" | "longest">("newest");
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([]);
+  const [isBulkUpdatingVault, setIsBulkUpdatingVault] = useState(false);
   const [clipToDelete, setClipToDelete] = useState<SocialBrollClipRecord | null>(null);
   const [isDeletingClip, setIsDeletingClip] = useState(false);
+
+  const toggleSelectClip = (clipId: string) => {
+    setSelectedClipIds((prev) =>
+      prev.includes(clipId) ? prev.filter((id) => id !== clipId) : [...prev, clipId],
+    );
+  };
+
+  const handleBulkTagClips = async (addTag: BrollVibeTag) => {
+    if (selectedClipIds.length === 0) return;
+    setIsBulkUpdatingVault(true);
+    try {
+      const res = await bulkUpdateBrollClipsServerFn({
+        data: { clipIds: selectedClipIds, addTag },
+      });
+      await onRefresh();
+      toast.success(`Tagged ${res.affectedCount} clip(s) as ${BROLL_VIBE_META[addTag].label}`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not bulk update clips");
+    } finally {
+      setIsBulkUpdatingVault(false);
+    }
+  };
+
+  const handleBulkDeleteClips = async () => {
+    if (selectedClipIds.length === 0) return;
+    setIsBulkUpdatingVault(true);
+    try {
+      const res = await bulkUpdateBrollClipsServerFn({
+        data: { clipIds: selectedClipIds, deleteAll: true },
+      });
+      setSelectedClipIds([]);
+      await onRefresh();
+      toast.success(`Deleted ${res.affectedCount} vault clip(s)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not delete selected clips");
+    } finally {
+      setIsBulkUpdatingVault(false);
+    }
+  };
+
+  // DAM sub-view + Fill Next 2 Weeks Sheet + Bulk Delete Confirmation
+  const [vaultViewTab, setVaultViewTab] = useState<"library" | "evergreen">("library");
+  const [fillSheetOpen, setFillSheetOpen] = useState(false);
+  const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+
+  // Escape clears multi-selection
+  useEffect(() => {
+    if (selectedClipIds.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSelectedClipIds([]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [selectedClipIds.length]);
 
   // Evergreen Recycle state
   const [recycleAgeDays, setRecycleAgeDays] = useState<14 | 30 | 60>(30);
@@ -497,9 +571,23 @@ export function BrollVaultTab({
       : slotCountOption;
 
   const filteredVaultClips = useMemo(() => {
-    if (filterTag === "all") return brollClips;
-    return brollClips.filter((c) => (c.tags ?? []).includes(filterTag));
-  }, [brollClips, filterTag]);
+    const q = vaultSearch.trim().toLowerCase();
+    const list = brollClips.filter((c) => {
+      if (filterTag !== "all" && !(c.tags ?? []).includes(filterTag)) return false;
+      if (filterEnergy !== "all" && c.energyLevel !== filterEnergy) return false;
+      if (unusedOnly && (c.usageCount ?? 0) > 0) return false;
+      if (q) {
+        const hay = `${c.label || ""} ${c.fileName || ""} ${(c.tags ?? []).join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    return [...list].sort((a, b) => {
+      if (vaultSort === "least_used") return (a.usageCount ?? 0) - (b.usageCount ?? 0);
+      if (vaultSort === "longest") return (b.durationSec ?? 0) - (a.durationSec ?? 0);
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+  }, [brollClips, filterTag, filterEnergy, unusedOnly, vaultSearch, vaultSort]);
 
   // Compute Evergreen Recycle candidates dynamically so 14d / 30d / 60d tabs respond instantly
   const recycleItems = useMemo<ClientRecycleItem[]>(() => {
@@ -826,8 +914,6 @@ export function BrollVaultTab({
   };
 
   const canGenerate = brollClips.length > 0 && tracksWithAudio.length > 0;
-  const isEmptyVault = brollClips.length === 0;
-
   return (
     <div className="flex flex-col gap-6">
       {/* In-Place Generation Confirmation Banner (no forced tab redirect) */}
@@ -859,37 +945,99 @@ export function BrollVaultTab({
       ) : null}
 
       {/* ====================================================================
-          1. ON-DEMAND "FILL NEXT 2 WEEKS" BATCH GENERATOR
+          TOP DAM BAR: LIBRARY / EVERGREEN TABS + FILL NEXT 2 WEEKS SHEET CTA
           ==================================================================== */}
-      <section
-        className={cn(
-          "space-y-4 border border-violet-400/40 bg-card/60 p-4 backdrop-blur-md sm:p-5",
-          isEmptyVault ? "order-2" : "order-1",
-        )}
-      >
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <Badge className="border-violet-400/45 bg-primary/20 text-[0.68rem] text-violet-200">
-                <IconCalendarClock className="mr-1 size-3" />
-                {openSlotsNext14Days.length} Open Slot{openSlotsNext14Days.length === 1 ? "" : "s"} (Next 14d)
-              </Badge>
-              <Badge variant="outline" className="text-[0.68rem]">
-                <IconFolder className="mr-1 size-3 text-violet-300" />
-                {brollClips.length} Vault Clip{brollClips.length === 1 ? "" : "s"}
-              </Badge>
-              <Badge variant="outline" className="text-[0.68rem]">
-                <IconDisc className="mr-1 size-3 text-violet-300" />
-                {tracksWithAudio.length} Track{tracksWithAudio.length === 1 ? "" : "s"} Ready
-              </Badge>
-            </div>
-            <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-              Fill Next 2 Weeks from B-Roll Vault
-            </h2>
-            <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card/75 px-4 py-3">
+        <div className="inline-flex rounded-lg border border-border/75 bg-background/70 p-0.5">
+          <button
+            type="button"
+            onClick={() => setVaultViewTab("library")}
+            className={cn(
+              "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              vaultViewTab === "library"
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <IconFolder className="size-3.5" />
+            <span>Footage Library ({brollClips.length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setVaultViewTab("evergreen")}
+            className={cn(
+              "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              vaultViewTab === "evergreen"
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:text-foreground",
+            )}
+          >
+            <IconRecycle className="size-3.5" />
+            <span>Evergreen Recycle ({recycleItems.length})</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setVaultViewTab("library");
+              fileInputRef.current?.click();
+            }}
+          >
+            <IconUpload className="size-3.5" />
+            <span>Upload Clips</span>
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => setFillSheetOpen(true)}
+            className="shadow-md shadow-primary/20"
+          >
+            <IconSparkles className="size-3.5" />
+            <span>
+              Fill Next 2 Weeks
+              {openSlotsNext14Days.length > 0 ? ` (${openSlotsNext14Days.length})` : ""}
+            </span>
+          </Button>
+        </div>
+      </div>
+
+      {/* ====================================================================
+          1. ON-DEMAND "FILL NEXT 2 WEEKS" BATCH GENERATOR SHEET
+          ==================================================================== */}
+      <Sheet open={fillSheetOpen} onOpenChange={setFillSheetOpen}>
+        <SheetContent
+          side="right"
+          className="flex w-full flex-col gap-0 overflow-y-auto border-border/80 bg-popover p-0 sm:max-w-2xl"
+        >
+          <SheetHeader className="border-b border-border/70 px-5 py-4">
+            <SheetTitle className="flex items-center gap-2 text-base font-semibold">
+              <IconSparkles className="size-4.5 text-violet-300" />
+              <span>Fill Next 2 Weeks from B-Roll Vault</span>
+            </SheetTitle>
+            <SheetDescription className="text-xs">
               Pairs unused drops &amp; kick switches from your catalog with non-repeating Vault clips,
               swaps clean master audio, renders Beat FX, and drops drafts into Review Inbox.
-            </p>
+            </SheetDescription>
+          </SheetHeader>
+          <section className="space-y-4 p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <Badge className="border-primary/45 bg-primary/20 text-[0.68rem] text-violet-200">
+              <IconCalendarClock className="mr-1 size-3" />
+              {openSlotsNext14Days.length} Open Slot{openSlotsNext14Days.length === 1 ? "" : "s"} (Next 14d)
+            </Badge>
+            <Badge variant="outline" className="text-[0.68rem]">
+              <IconFolder className="mr-1 size-3 text-violet-300" />
+              {brollClips.length} Vault Clip{brollClips.length === 1 ? "" : "s"}
+            </Badge>
+            <Badge variant="outline" className="text-[0.68rem]">
+              <IconDisc className="mr-1 size-3 text-violet-300" />
+              {tracksWithAudio.length} Track{tracksWithAudio.length === 1 ? "" : "s"} Ready
+            </Badge>
           </div>
 
           <Button
@@ -1187,17 +1335,15 @@ export function BrollVaultTab({
             Day 14.
           </div>
         )}
-      </section>
+          </section>
+        </SheetContent>
+      </Sheet>
 
       {/* ====================================================================
           2. TAGGED GLOBAL B-ROLL VAULT LIBRARY
           ==================================================================== */}
-      <section
-        className={cn(
-          "space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5",
-          isEmptyVault ? "order-1" : "order-2",
-        )}
-      >
+      {vaultViewTab === "library" ? (
+      <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-base font-bold text-foreground">
@@ -1392,75 +1538,176 @@ export function BrollVaultTab({
           ) : null}
         </div>
 
-        {/* Vibe Filter Strip */}
+        {/* DAM Search, Multi-Facet Filters & Bulk Actions */}
         {brollClips.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setFilterTag("all")}
-              className={cn(
-                "cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
-                filterTag === "all"
-                  ? "border-violet-400 bg-primary/20 text-foreground"
-                  : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
-              )}
-            >
-              All ({brollClips.length})
-            </button>
-            {BROLL_VIBE_LIST.map((tag) => {
-              const count = brollClips.filter((c) => (c.tags ?? []).includes(tag)).length;
-              if (count === 0 && filterTag !== tag) return null;
-              const meta = BROLL_VIBE_META[tag];
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => setFilterTag(tag)}
-                  className={cn(
-                    "cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
-                    filterTag === tag
-                      ? meta.badgeClass
-                      : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {meta.label} ({count})
-                </button>
-              );
-            })}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                type="search"
+                aria-label="Search B-Roll Vault"
+                value={vaultSearch}
+                onChange={(e) => setVaultSearch(e.target.value)}
+                placeholder="Search clip label, filename, or tag..."
+                className="h-9 min-w-48 flex-1"
+              />
+              <StudioSelect
+                aria-label="Filter by energy level"
+                value={filterEnergy}
+                onChange={(e) => setFilterEnergy(e.target.value as BrollEnergyLevel | "all")}
+                wrapperClassName="w-36"
+              >
+                <option value="all">All Energy</option>
+                <option value="high">High Energy</option>
+                <option value="medium">Medium Energy</option>
+                <option value="low">Low Energy</option>
+              </StudioSelect>
+              <StudioSelect
+                aria-label="Sort vault clips"
+                value={vaultSort}
+                onChange={(e) =>
+                  setVaultSort(e.target.value as "newest" | "least_used" | "longest")
+                }
+                wrapperClassName="w-40"
+              >
+                <option value="newest">Newest First</option>
+                <option value="least_used">Least Used First</option>
+                <option value="longest">Longest Clips First</option>
+              </StudioSelect>
+              <button
+                type="button"
+                aria-pressed={unusedOnly}
+                onClick={() => setUnusedOnly((v) => !v)}
+                className={cn(
+                  "h-9 cursor-pointer rounded-md border px-3 text-xs font-medium transition-colors",
+                  unusedOnly
+                    ? "border-primary/60 bg-primary/18 text-foreground"
+                    : "border-border/75 bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Unused Only
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedClipIds((prev) =>
+                    prev.length === filteredVaultClips.length
+                      ? []
+                      : filteredVaultClips.map((c) => c.id),
+                  )
+                }
+                className="h-9 cursor-pointer rounded-md border border-border/75 bg-background/70 px-3 text-xs font-medium text-muted-foreground hover:text-foreground"
+              >
+                {selectedClipIds.length > 0 && selectedClipIds.length === filteredVaultClips.length
+                  ? "Deselect All"
+                  : "Select Visible"}
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setFilterTag("all")}
+                className={cn(
+                  "cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
+                  filterTag === "all"
+                    ? "border-violet-400 bg-primary/20 text-foreground"
+                    : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
+                )}
+              >
+                All ({brollClips.length})
+              </button>
+              {BROLL_VIBE_LIST.map((tag) => {
+                const count = brollClips.filter((c) => (c.tags ?? []).includes(tag)).length;
+                if (count === 0 && filterTag !== tag) return null;
+                const meta = BROLL_VIBE_META[tag];
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => setFilterTag(tag)}
+                    className={cn(
+                      "cursor-pointer border px-2.5 py-1 text-xs font-semibold transition-colors",
+                      filterTag === tag
+                        ? meta.badgeClass
+                        : "border-border/60 bg-background/50 text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {meta.label} ({count})
+                  </button>
+                );
+              })}
+            </div>
           </div>
         ) : null}
 
         {/* Vault Grid */}
         {filteredVaultClips.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-2 border border-dashed border-border/70 bg-background/35 px-4 py-10 text-center">
+          <div className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-border/70 bg-background/35 px-4 py-10 text-center">
             <IconVideo className="size-6 text-muted-foreground" />
             <p className="text-sm font-semibold text-foreground">
-              {brollClips.length === 0 ? "Your B-Roll Vault is empty" : "No clips match that vibe tag"}
+              {brollClips.length === 0
+                ? "Your B-Roll Vault is empty"
+                : "No clips match the current filters"}
             </p>
             <p className="max-w-md text-xs text-muted-foreground">
               {brollClips.length === 0
-                ? "Upload 3–5 studio, rave, or dark-aesthetic clips once and you can fill 2 weeks of posts in a single click."
-                : "Try selecting another vibe filter or upload new footage above."}
+                ? "Upload 3–5 studio, live, or dark-aesthetic clips once and you can fill 2 weeks of posts in a single click."
+                : "Try resetting your search or vibe filters to view all vault footage."}
             </p>
+            {brollClips.length > 0 ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setVaultSearch("");
+                  setFilterTag("all");
+                  setFilterEnergy("all");
+                  setUnusedOnly(false);
+                }}
+              >
+                Clear Filters
+              </Button>
+            ) : null}
           </div>
         ) : (
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {filteredVaultClips.map((clip) => (
-              <VaultClipCard
-                key={clip.id}
-                clip={clip}
-                onRefresh={onRefresh}
-                onRequestDelete={(c) => setClipToDelete(c)}
-              />
-            ))}
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            {filteredVaultClips.map((clip) => {
+              const isSelected = selectedClipIds.includes(clip.id);
+              return (
+                <div
+                  key={clip.id}
+                  className={cn(
+                    "relative overflow-hidden rounded-xl transition-all",
+                    isSelected && "ring-2 ring-primary",
+                  )}
+                >
+                  <label className="absolute top-2 left-2 z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-white/15 bg-black/75 px-2 py-1 text-[0.6875rem] font-medium text-white backdrop-blur-md">
+                    <Checkbox
+                      checked={isSelected}
+                      onCheckedChange={() => toggleSelectClip(clip.id)}
+                      aria-label={`Select ${clip.label || clip.fileName}`}
+                    />
+                    <span>Select</span>
+                  </label>
+                  <VaultClipCard
+                    clip={clip}
+                    onRefresh={onRefresh}
+                    onRequestDelete={(c) => setClipToDelete(c)}
+                  />
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
+      ) : null}
 
       {/* ====================================================================
           3. EVERGREEN REPOST / RECYCLE ENGINE
           ==================================================================== */}
-      <section className="order-3 space-y-4 border border-border/75 bg-card/45 p-4 sm:p-5">
+      {vaultViewTab === "evergreen" ? (
+      <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="flex items-center gap-2 text-base font-bold text-foreground">
@@ -1658,6 +1905,67 @@ export function BrollVaultTab({
           </div>
         )}
       </section>
+      ) : null}
+
+      {/* Sticky Floating Bottom Bulk Action Bar (Esc to clear, Confirmed Delete) */}
+      {selectedClipIds.length > 0 ? (
+        <div
+          role="region"
+          aria-label="Bulk vault actions"
+          className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-xl border border-primary/50 bg-popover/95 px-4 py-2.5 text-xs shadow-2xl shadow-black/60 backdrop-blur-xl lg:bottom-6"
+        >
+          <span className="font-mono font-semibold text-foreground">
+            {selectedClipIds.length} selected
+          </span>
+          <span className="h-4 w-px bg-border/80" />
+          <div className="flex flex-wrap items-center gap-1">
+            {BROLL_VIBE_LIST.map((tag) => (
+              <Button
+                key={tag}
+                size="xs"
+                variant="outline"
+                disabled={isBulkUpdatingVault}
+                onClick={() => void handleBulkTagClips(tag)}
+              >
+                + {BROLL_VIBE_META[tag].label}
+              </Button>
+            ))}
+          </div>
+          <span className="h-4 w-px bg-border/80" />
+          <Button
+            size="xs"
+            variant="destructive"
+            disabled={isBulkUpdatingVault}
+            onClick={() => setConfirmBulkDeleteOpen(true)}
+          >
+            <IconTrash className="size-3.5" />
+            <span>Delete</span>
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            onClick={() => setSelectedClipIds([])}
+            title="Clear selection (Esc)"
+          >
+            <IconX className="size-3.5" />
+            <span>Clear</span>
+          </Button>
+        </div>
+      ) : null}
+
+      <ConfirmActionDialog
+        open={confirmBulkDeleteOpen}
+        onOpenChange={setConfirmBulkDeleteOpen}
+        title={`Delete ${selectedClipIds.length} selected clip${selectedClipIds.length === 1 ? "" : "s"}?`}
+        description="Selected clips will be permanently removed from your B-Roll Vault. Previously rendered posts will not be affected."
+        confirmLabel={`Delete ${selectedClipIds.length} Clip${selectedClipIds.length === 1 ? "" : "s"}`}
+        variant="destructive"
+        isPending={isBulkUpdatingVault}
+        onConfirm={async () => {
+          setConfirmBulkDeleteOpen(false);
+          await handleBulkDeleteClips();
+        }}
+      />
 
       <ConfirmActionDialog
         open={Boolean(clipToDelete)}

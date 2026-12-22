@@ -4,13 +4,15 @@ import type {
   ReleasesSection,
   SettingsSection,
 } from "#/containers/socials/social-constants";
+import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 
 export const Route = createFileRoute("/socials/vault")({
+  pendingComponent: StudioPageSkeleton,
   head: () => ({
     meta: [
-      { title: "B-Roll Vault · LIL SBD Studio" },
+      { title: "B-Roll Vault · Social Autopilot Studio" },
       { name: "robots", content: "noindex, nofollow" },
     ],
   }),

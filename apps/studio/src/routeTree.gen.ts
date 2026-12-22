@@ -12,21 +12,36 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as SocialsRouteImport } from './routes/socials'
+import { Route as ApiHealthzRouteImport } from './routes/api/healthz'
+import { Route as ApiMetricsRouteImport } from './routes/api/metrics'
+import { Route as ApiReadyzRouteImport } from './routes/api/readyz'
+import { Route as ReviewTokenRouteImport } from './routes/review.$token'
 import { Route as SocialsIndexRouteImport } from './routes/socials.index'
+import { Route as SocialsAnalyticsRouteImport } from './routes/socials.analytics'
 import { Route as SocialsQueueRouteImport } from './routes/socials.queue'
 import { Route as SocialsReleasesRouteImport } from './routes/socials.releases'
 import { Route as SocialsSettingsRouteImport } from './routes/socials.settings'
 import { Route as SocialsVaultRouteImport } from './routes/socials.vault'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiBillingStripeWebhookRouteImport } from './routes/api/billing/stripe-webhook'
 import { Route as ApiSocialsCronRouteImport } from './routes/api/socials/cron'
+import { Route as ApiSocialsEventsRouteImport } from './routes/api/socials/events'
 import { Route as ApiSocialsMasterUploadRouteImport } from './routes/api/socials/master-upload'
 import { Route as ApiSocialsRawUploadRouteImport } from './routes/api/socials/raw-upload'
 import { Route as ApiSocialsUploadRouteImport } from './routes/api/socials/upload'
 import { Route as ApiSocialsVaultUploadRouteImport } from './routes/api/socials/vault-upload'
+import { Route as ApiV1AnalyticsRouteImport } from './routes/api/v1/analytics'
+import { Route as ApiV1OpenapiRouteImport } from './routes/api/v1/openapi'
+import { Route as ApiV1PostsRouteImport } from './routes/api/v1/posts'
 import { Route as ApiSocialsMediaSplatRouteImport } from './routes/api/socials/media.$'
 import { Route as ApiSocialsOauthPlatformRouteImport } from './routes/api/socials/oauth.$platform'
 import { Route as ApiSocialsUploadsUploadIdRouteImport } from './routes/api/socials/uploads.$uploadId'
 import { Route as ApiSocialsUploadsInitRouteImport } from './routes/api/socials/uploads.init'
+import { Route as ApiSocialsUploadsPresignAbortRouteImport } from './routes/api/socials/uploads.presign-abort'
+import { Route as ApiSocialsUploadsPresignCompleteRouteImport } from './routes/api/socials/uploads.presign-complete'
+import { Route as ApiSocialsUploadsPresignInitRouteImport } from './routes/api/socials/uploads.presign-init'
+import { Route as ApiSocialsWebhooksMetaDataDeletionRouteImport } from './routes/api/socials/webhooks.meta-data-deletion'
+import { Route as ApiSocialsWebhooksMetaDeauthRouteImport } from './routes/api/socials/webhooks.meta-deauth'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -43,9 +58,34 @@ const SocialsRoute = SocialsRouteImport.update({
   path: '/socials',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiHealthzRoute = ApiHealthzRouteImport.update({
+  id: '/api/healthz',
+  path: '/api/healthz',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiMetricsRoute = ApiMetricsRouteImport.update({
+  id: '/api/metrics',
+  path: '/api/metrics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiReadyzRoute = ApiReadyzRouteImport.update({
+  id: '/api/readyz',
+  path: '/api/readyz',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ReviewTokenRoute = ReviewTokenRouteImport.update({
+  id: '/review/$token',
+  path: '/review/$token',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const SocialsIndexRoute = SocialsIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => SocialsRoute,
+} as any)
+const SocialsAnalyticsRoute = SocialsAnalyticsRouteImport.update({
+  id: '/analytics',
+  path: '/analytics',
   getParentRoute: () => SocialsRoute,
 } as any)
 const SocialsQueueRoute = SocialsQueueRouteImport.update({
@@ -73,9 +113,19 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiBillingStripeWebhookRoute = ApiBillingStripeWebhookRouteImport.update({
+  id: '/api/billing/stripe-webhook',
+  path: '/api/billing/stripe-webhook',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSocialsCronRoute = ApiSocialsCronRouteImport.update({
   id: '/api/socials/cron',
   path: '/api/socials/cron',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSocialsEventsRoute = ApiSocialsEventsRouteImport.update({
+  id: '/api/socials/events',
+  path: '/api/socials/events',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiSocialsMasterUploadRoute = ApiSocialsMasterUploadRouteImport.update({
@@ -96,6 +146,21 @@ const ApiSocialsUploadRoute = ApiSocialsUploadRouteImport.update({
 const ApiSocialsVaultUploadRoute = ApiSocialsVaultUploadRouteImport.update({
   id: '/api/socials/vault-upload',
   path: '/api/socials/vault-upload',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiV1AnalyticsRoute = ApiV1AnalyticsRouteImport.update({
+  id: '/api/v1/analytics',
+  path: '/api/v1/analytics',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiV1OpenapiRoute = ApiV1OpenapiRouteImport.update({
+  id: '/api/v1/openapi',
+  path: '/api/v1/openapi',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiV1PostsRoute = ApiV1PostsRouteImport.update({
+  id: '/api/v1/posts',
+  path: '/api/v1/posts',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiSocialsMediaSplatRoute = ApiSocialsMediaSplatRouteImport.update({
@@ -119,66 +184,141 @@ const ApiSocialsUploadsInitRoute = ApiSocialsUploadsInitRouteImport.update({
   path: '/api/socials/uploads/init',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSocialsUploadsPresignAbortRoute =
+  ApiSocialsUploadsPresignAbortRouteImport.update({
+    id: '/api/socials/uploads/presign-abort',
+    path: '/api/socials/uploads/presign-abort',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiSocialsUploadsPresignCompleteRoute =
+  ApiSocialsUploadsPresignCompleteRouteImport.update({
+    id: '/api/socials/uploads/presign-complete',
+    path: '/api/socials/uploads/presign-complete',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiSocialsUploadsPresignInitRoute =
+  ApiSocialsUploadsPresignInitRouteImport.update({
+    id: '/api/socials/uploads/presign-init',
+    path: '/api/socials/uploads/presign-init',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiSocialsWebhooksMetaDataDeletionRoute =
+  ApiSocialsWebhooksMetaDataDeletionRouteImport.update({
+    id: '/api/socials/webhooks/meta-data-deletion',
+    path: '/api/socials/webhooks/meta-data-deletion',
+    getParentRoute: () => rootRouteImport,
+  } as any)
+const ApiSocialsWebhooksMetaDeauthRoute =
+  ApiSocialsWebhooksMetaDeauthRouteImport.update({
+    id: '/api/socials/webhooks/meta-deauth',
+    path: '/api/socials/webhooks/meta-deauth',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
   '/socials': typeof SocialsRouteWithChildren
+  '/api/healthz': typeof ApiHealthzRoute
+  '/api/metrics': typeof ApiMetricsRoute
+  '/api/readyz': typeof ApiReadyzRoute
+  '/review/$token': typeof ReviewTokenRoute
+  '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
   '/socials/releases': typeof SocialsReleasesRoute
   '/socials/settings': typeof SocialsSettingsRoute
   '/socials/vault': typeof SocialsVaultRoute
   '/socials/': typeof SocialsIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/billing/stripe-webhook': typeof ApiBillingStripeWebhookRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
+  '/api/socials/events': typeof ApiSocialsEventsRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
+  '/api/v1/analytics': typeof ApiV1AnalyticsRoute
+  '/api/v1/openapi': typeof ApiV1OpenapiRoute
+  '/api/v1/posts': typeof ApiV1PostsRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
   '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
   '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
+  '/api/socials/uploads/presign-abort': typeof ApiSocialsUploadsPresignAbortRoute
+  '/api/socials/uploads/presign-complete': typeof ApiSocialsUploadsPresignCompleteRoute
+  '/api/socials/uploads/presign-init': typeof ApiSocialsUploadsPresignInitRoute
+  '/api/socials/webhooks/meta-data-deletion': typeof ApiSocialsWebhooksMetaDataDeletionRoute
+  '/api/socials/webhooks/meta-deauth': typeof ApiSocialsWebhooksMetaDeauthRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
+  '/api/healthz': typeof ApiHealthzRoute
+  '/api/metrics': typeof ApiMetricsRoute
+  '/api/readyz': typeof ApiReadyzRoute
+  '/review/$token': typeof ReviewTokenRoute
+  '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
   '/socials/releases': typeof SocialsReleasesRoute
   '/socials/settings': typeof SocialsSettingsRoute
   '/socials/vault': typeof SocialsVaultRoute
   '/socials': typeof SocialsIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/billing/stripe-webhook': typeof ApiBillingStripeWebhookRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
+  '/api/socials/events': typeof ApiSocialsEventsRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
+  '/api/v1/analytics': typeof ApiV1AnalyticsRoute
+  '/api/v1/openapi': typeof ApiV1OpenapiRoute
+  '/api/v1/posts': typeof ApiV1PostsRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
   '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
   '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
+  '/api/socials/uploads/presign-abort': typeof ApiSocialsUploadsPresignAbortRoute
+  '/api/socials/uploads/presign-complete': typeof ApiSocialsUploadsPresignCompleteRoute
+  '/api/socials/uploads/presign-init': typeof ApiSocialsUploadsPresignInitRoute
+  '/api/socials/webhooks/meta-data-deletion': typeof ApiSocialsWebhooksMetaDataDeletionRoute
+  '/api/socials/webhooks/meta-deauth': typeof ApiSocialsWebhooksMetaDeauthRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
   '/socials': typeof SocialsRouteWithChildren
+  '/api/healthz': typeof ApiHealthzRoute
+  '/api/metrics': typeof ApiMetricsRoute
+  '/api/readyz': typeof ApiReadyzRoute
+  '/review/$token': typeof ReviewTokenRoute
+  '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
   '/socials/releases': typeof SocialsReleasesRoute
   '/socials/settings': typeof SocialsSettingsRoute
   '/socials/vault': typeof SocialsVaultRoute
   '/socials/': typeof SocialsIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/billing/stripe-webhook': typeof ApiBillingStripeWebhookRoute
   '/api/socials/cron': typeof ApiSocialsCronRoute
+  '/api/socials/events': typeof ApiSocialsEventsRoute
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
+  '/api/v1/analytics': typeof ApiV1AnalyticsRoute
+  '/api/v1/openapi': typeof ApiV1OpenapiRoute
+  '/api/v1/posts': typeof ApiV1PostsRoute
   '/api/socials/media/$': typeof ApiSocialsMediaSplatRoute
   '/api/socials/oauth/$platform': typeof ApiSocialsOauthPlatformRoute
   '/api/socials/uploads/$uploadId': typeof ApiSocialsUploadsUploadIdRoute
   '/api/socials/uploads/init': typeof ApiSocialsUploadsInitRoute
+  '/api/socials/uploads/presign-abort': typeof ApiSocialsUploadsPresignAbortRoute
+  '/api/socials/uploads/presign-complete': typeof ApiSocialsUploadsPresignCompleteRoute
+  '/api/socials/uploads/presign-init': typeof ApiSocialsUploadsPresignInitRoute
+  '/api/socials/webhooks/meta-data-deletion': typeof ApiSocialsWebhooksMetaDataDeletionRoute
+  '/api/socials/webhooks/meta-deauth': typeof ApiSocialsWebhooksMetaDeauthRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -186,76 +326,135 @@ export interface FileRouteTypes {
     | '/'
     | '/login'
     | '/socials'
+    | '/api/healthz'
+    | '/api/metrics'
+    | '/api/readyz'
+    | '/review/$token'
+    | '/socials/analytics'
     | '/socials/queue'
     | '/socials/releases'
     | '/socials/settings'
     | '/socials/vault'
     | '/socials/'
     | '/api/auth/$'
+    | '/api/billing/stripe-webhook'
     | '/api/socials/cron'
+    | '/api/socials/events'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
     | '/api/socials/vault-upload'
+    | '/api/v1/analytics'
+    | '/api/v1/openapi'
+    | '/api/v1/posts'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
     | '/api/socials/uploads/$uploadId'
     | '/api/socials/uploads/init'
+    | '/api/socials/uploads/presign-abort'
+    | '/api/socials/uploads/presign-complete'
+    | '/api/socials/uploads/presign-init'
+    | '/api/socials/webhooks/meta-data-deletion'
+    | '/api/socials/webhooks/meta-deauth'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
     | '/login'
+    | '/api/healthz'
+    | '/api/metrics'
+    | '/api/readyz'
+    | '/review/$token'
+    | '/socials/analytics'
     | '/socials/queue'
     | '/socials/releases'
     | '/socials/settings'
     | '/socials/vault'
     | '/socials'
     | '/api/auth/$'
+    | '/api/billing/stripe-webhook'
     | '/api/socials/cron'
+    | '/api/socials/events'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
     | '/api/socials/vault-upload'
+    | '/api/v1/analytics'
+    | '/api/v1/openapi'
+    | '/api/v1/posts'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
     | '/api/socials/uploads/$uploadId'
     | '/api/socials/uploads/init'
+    | '/api/socials/uploads/presign-abort'
+    | '/api/socials/uploads/presign-complete'
+    | '/api/socials/uploads/presign-init'
+    | '/api/socials/webhooks/meta-data-deletion'
+    | '/api/socials/webhooks/meta-deauth'
   id:
     | '__root__'
     | '/'
     | '/login'
     | '/socials'
+    | '/api/healthz'
+    | '/api/metrics'
+    | '/api/readyz'
+    | '/review/$token'
+    | '/socials/analytics'
     | '/socials/queue'
     | '/socials/releases'
     | '/socials/settings'
     | '/socials/vault'
     | '/socials/'
     | '/api/auth/$'
+    | '/api/billing/stripe-webhook'
     | '/api/socials/cron'
+    | '/api/socials/events'
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
     | '/api/socials/vault-upload'
+    | '/api/v1/analytics'
+    | '/api/v1/openapi'
+    | '/api/v1/posts'
     | '/api/socials/media/$'
     | '/api/socials/oauth/$platform'
     | '/api/socials/uploads/$uploadId'
     | '/api/socials/uploads/init'
+    | '/api/socials/uploads/presign-abort'
+    | '/api/socials/uploads/presign-complete'
+    | '/api/socials/uploads/presign-init'
+    | '/api/socials/webhooks/meta-data-deletion'
+    | '/api/socials/webhooks/meta-deauth'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   LoginRoute: typeof LoginRoute
   SocialsRoute: typeof SocialsRouteWithChildren
+  ApiHealthzRoute: typeof ApiHealthzRoute
+  ApiMetricsRoute: typeof ApiMetricsRoute
+  ApiReadyzRoute: typeof ApiReadyzRoute
+  ReviewTokenRoute: typeof ReviewTokenRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiBillingStripeWebhookRoute: typeof ApiBillingStripeWebhookRoute
   ApiSocialsCronRoute: typeof ApiSocialsCronRoute
+  ApiSocialsEventsRoute: typeof ApiSocialsEventsRoute
   ApiSocialsMasterUploadRoute: typeof ApiSocialsMasterUploadRoute
   ApiSocialsRawUploadRoute: typeof ApiSocialsRawUploadRoute
   ApiSocialsUploadRoute: typeof ApiSocialsUploadRoute
   ApiSocialsVaultUploadRoute: typeof ApiSocialsVaultUploadRoute
+  ApiV1AnalyticsRoute: typeof ApiV1AnalyticsRoute
+  ApiV1OpenapiRoute: typeof ApiV1OpenapiRoute
+  ApiV1PostsRoute: typeof ApiV1PostsRoute
   ApiSocialsMediaSplatRoute: typeof ApiSocialsMediaSplatRoute
   ApiSocialsOauthPlatformRoute: typeof ApiSocialsOauthPlatformRoute
   ApiSocialsUploadsUploadIdRoute: typeof ApiSocialsUploadsUploadIdRoute
   ApiSocialsUploadsInitRoute: typeof ApiSocialsUploadsInitRoute
+  ApiSocialsUploadsPresignAbortRoute: typeof ApiSocialsUploadsPresignAbortRoute
+  ApiSocialsUploadsPresignCompleteRoute: typeof ApiSocialsUploadsPresignCompleteRoute
+  ApiSocialsUploadsPresignInitRoute: typeof ApiSocialsUploadsPresignInitRoute
+  ApiSocialsWebhooksMetaDataDeletionRoute: typeof ApiSocialsWebhooksMetaDataDeletionRoute
+  ApiSocialsWebhooksMetaDeauthRoute: typeof ApiSocialsWebhooksMetaDeauthRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -281,11 +480,46 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof SocialsRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/healthz': {
+      id: '/api/healthz'
+      path: '/api/healthz'
+      fullPath: '/api/healthz'
+      preLoaderRoute: typeof ApiHealthzRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/metrics': {
+      id: '/api/metrics'
+      path: '/api/metrics'
+      fullPath: '/api/metrics'
+      preLoaderRoute: typeof ApiMetricsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/readyz': {
+      id: '/api/readyz'
+      path: '/api/readyz'
+      fullPath: '/api/readyz'
+      preLoaderRoute: typeof ApiReadyzRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/review/$token': {
+      id: '/review/$token'
+      path: '/review/$token'
+      fullPath: '/review/$token'
+      preLoaderRoute: typeof ReviewTokenRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/socials/': {
       id: '/socials/'
       path: '/'
       fullPath: '/socials/'
       preLoaderRoute: typeof SocialsIndexRouteImport
+      parentRoute: typeof SocialsRoute
+    }
+    '/socials/analytics': {
+      id: '/socials/analytics'
+      path: '/analytics'
+      fullPath: '/socials/analytics'
+      preLoaderRoute: typeof SocialsAnalyticsRouteImport
       parentRoute: typeof SocialsRoute
     }
     '/socials/queue': {
@@ -323,11 +557,25 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/billing/stripe-webhook': {
+      id: '/api/billing/stripe-webhook'
+      path: '/api/billing/stripe-webhook'
+      fullPath: '/api/billing/stripe-webhook'
+      preLoaderRoute: typeof ApiBillingStripeWebhookRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/socials/cron': {
       id: '/api/socials/cron'
       path: '/api/socials/cron'
       fullPath: '/api/socials/cron'
       preLoaderRoute: typeof ApiSocialsCronRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/events': {
+      id: '/api/socials/events'
+      path: '/api/socials/events'
+      fullPath: '/api/socials/events'
+      preLoaderRoute: typeof ApiSocialsEventsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/socials/master-upload': {
@@ -358,6 +606,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSocialsVaultUploadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/v1/analytics': {
+      id: '/api/v1/analytics'
+      path: '/api/v1/analytics'
+      fullPath: '/api/v1/analytics'
+      preLoaderRoute: typeof ApiV1AnalyticsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/v1/openapi': {
+      id: '/api/v1/openapi'
+      path: '/api/v1/openapi'
+      fullPath: '/api/v1/openapi'
+      preLoaderRoute: typeof ApiV1OpenapiRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/v1/posts': {
+      id: '/api/v1/posts'
+      path: '/api/v1/posts'
+      fullPath: '/api/v1/posts'
+      preLoaderRoute: typeof ApiV1PostsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/socials/media/$': {
       id: '/api/socials/media/$'
       path: '/api/socials/media/$'
@@ -386,10 +655,46 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSocialsUploadsInitRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/socials/uploads/presign-abort': {
+      id: '/api/socials/uploads/presign-abort'
+      path: '/api/socials/uploads/presign-abort'
+      fullPath: '/api/socials/uploads/presign-abort'
+      preLoaderRoute: typeof ApiSocialsUploadsPresignAbortRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/uploads/presign-complete': {
+      id: '/api/socials/uploads/presign-complete'
+      path: '/api/socials/uploads/presign-complete'
+      fullPath: '/api/socials/uploads/presign-complete'
+      preLoaderRoute: typeof ApiSocialsUploadsPresignCompleteRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/uploads/presign-init': {
+      id: '/api/socials/uploads/presign-init'
+      path: '/api/socials/uploads/presign-init'
+      fullPath: '/api/socials/uploads/presign-init'
+      preLoaderRoute: typeof ApiSocialsUploadsPresignInitRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/webhooks/meta-data-deletion': {
+      id: '/api/socials/webhooks/meta-data-deletion'
+      path: '/api/socials/webhooks/meta-data-deletion'
+      fullPath: '/api/socials/webhooks/meta-data-deletion'
+      preLoaderRoute: typeof ApiSocialsWebhooksMetaDataDeletionRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/socials/webhooks/meta-deauth': {
+      id: '/api/socials/webhooks/meta-deauth'
+      path: '/api/socials/webhooks/meta-deauth'
+      fullPath: '/api/socials/webhooks/meta-deauth'
+      preLoaderRoute: typeof ApiSocialsWebhooksMetaDeauthRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 interface SocialsRouteChildren {
+  SocialsAnalyticsRoute: typeof SocialsAnalyticsRoute
   SocialsQueueRoute: typeof SocialsQueueRoute
   SocialsReleasesRoute: typeof SocialsReleasesRoute
   SocialsSettingsRoute: typeof SocialsSettingsRoute
@@ -398,6 +703,7 @@ interface SocialsRouteChildren {
 }
 
 const SocialsRouteChildren: SocialsRouteChildren = {
+  SocialsAnalyticsRoute: SocialsAnalyticsRoute,
   SocialsQueueRoute: SocialsQueueRoute,
   SocialsReleasesRoute: SocialsReleasesRoute,
   SocialsSettingsRoute: SocialsSettingsRoute,
@@ -412,16 +718,31 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   LoginRoute: LoginRoute,
   SocialsRoute: SocialsRouteWithChildren,
+  ApiHealthzRoute: ApiHealthzRoute,
+  ApiMetricsRoute: ApiMetricsRoute,
+  ApiReadyzRoute: ApiReadyzRoute,
+  ReviewTokenRoute: ReviewTokenRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiBillingStripeWebhookRoute: ApiBillingStripeWebhookRoute,
   ApiSocialsCronRoute: ApiSocialsCronRoute,
+  ApiSocialsEventsRoute: ApiSocialsEventsRoute,
   ApiSocialsMasterUploadRoute: ApiSocialsMasterUploadRoute,
   ApiSocialsRawUploadRoute: ApiSocialsRawUploadRoute,
   ApiSocialsUploadRoute: ApiSocialsUploadRoute,
   ApiSocialsVaultUploadRoute: ApiSocialsVaultUploadRoute,
+  ApiV1AnalyticsRoute: ApiV1AnalyticsRoute,
+  ApiV1OpenapiRoute: ApiV1OpenapiRoute,
+  ApiV1PostsRoute: ApiV1PostsRoute,
   ApiSocialsMediaSplatRoute: ApiSocialsMediaSplatRoute,
   ApiSocialsOauthPlatformRoute: ApiSocialsOauthPlatformRoute,
   ApiSocialsUploadsUploadIdRoute: ApiSocialsUploadsUploadIdRoute,
   ApiSocialsUploadsInitRoute: ApiSocialsUploadsInitRoute,
+  ApiSocialsUploadsPresignAbortRoute: ApiSocialsUploadsPresignAbortRoute,
+  ApiSocialsUploadsPresignCompleteRoute: ApiSocialsUploadsPresignCompleteRoute,
+  ApiSocialsUploadsPresignInitRoute: ApiSocialsUploadsPresignInitRoute,
+  ApiSocialsWebhooksMetaDataDeletionRoute:
+    ApiSocialsWebhooksMetaDataDeletionRoute,
+  ApiSocialsWebhooksMetaDeauthRoute: ApiSocialsWebhooksMetaDeauthRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -50,13 +50,13 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
 function StudioNotFound() {
   return (
     <div className="flex min-h-screen flex-col items-center justify-center p-6">
-      <div className="w-full max-w-md space-y-4 border border-border/80 bg-card/85 p-6 backdrop-blur-xl">
-        <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+      <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 shadow-2xl">
+        <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">
           404 · Studio Route Not Found
         </p>
-        <h1 className="text-2xl font-bold tracking-tight">This studio page doesn&apos;t exist.</h1>
+        <h1 className="text-xl font-semibold tracking-tight">This studio page doesn&apos;t exist.</h1>
         <p className="text-sm text-muted-foreground">
-          The studio link may be outdated or mistyped. Return to Social Autopilot Studio to continue.
+          The studio link may be outdated or mistyped. Return to your workspace to continue.
         </p>
         <div className="flex flex-wrap gap-2 pt-2">
           <Link to="/socials" className={cn(buttonVariants({ size: "sm" }))}>
@@ -77,28 +77,31 @@ function StudioNotFound() {
 
 function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
   const router = useRouter();
-  const message =
+  const rawMessage =
     error instanceof Error && error.message
       ? error.message
       : "An unexpected studio error occurred while loading data.";
+  const isDev = import.meta.env.DEV;
 
   return (
     <div className="flex min-h-screen flex-col items-center justify-center p-6">
       <div
         role="alert"
-        className="w-full max-w-lg space-y-4 border border-destructive/50 bg-card/90 p-6 backdrop-blur-xl"
+        className="w-full max-w-lg space-y-4 rounded-xl border border-destructive/40 bg-card p-6 shadow-2xl"
       >
         <div className="flex items-center gap-2.5 text-rose-300">
           <IconAlertTriangle className="size-5 shrink-0" />
-          <h1 className="text-lg font-bold">Studio Failed to Load</h1>
+          <h1 className="text-lg font-semibold">Studio Failed to Load</h1>
         </div>
         <p className="text-sm text-muted-foreground">
           Your session may still be active, but the backend returned an error while loading studio
-          data.
+          data. Please retry or sign in again.
         </p>
-        <pre className="max-h-36 overflow-auto border border-border/70 bg-background/80 p-3 font-mono text-xs whitespace-pre-wrap text-rose-200">
-          {message}
-        </pre>
+        {isDev ? (
+          <pre className="max-h-36 overflow-auto rounded-md border border-border bg-background/80 p-3 font-mono text-xs whitespace-pre-wrap text-rose-200">
+            {rawMessage}
+          </pre>
+        ) : null}
         <div className="flex flex-wrap gap-2 pt-1">
           <Button
             size="sm"
@@ -131,18 +134,20 @@ function RootDocument({ children }: { children: React.ReactNode }) {
             {children}
           </main>
           <Toaster theme="dark" richColors position="top-right" mobileOffset={{ top: "4.5rem" }} />
-          <TanStackDevtools
-            config={{
-              position: "bottom-right",
-            }}
-            plugins={[
-              {
-                name: "Tanstack Router",
-                render: <TanStackRouterDevtoolsPanel />,
-              },
-              TanStackQueryDevtools,
-            ]}
-          />
+          {import.meta.env.DEV ? (
+            <TanStackDevtools
+              config={{
+                position: "bottom-right",
+              }}
+              plugins={[
+                {
+                  name: "Tanstack Router",
+                  render: <TanStackRouterDevtoolsPanel />,
+                },
+                TanStackQueryDevtools,
+              ]}
+            />
+          ) : null}
         </TooltipProvider>
         <Scripts />
       </body>
