@@ -7,6 +7,8 @@ import type {
   ReleaseCampaignRecord,
   SocialPostRecord,
 } from "@lilsbd/db/schema";
+import { UploadPipelinePanel } from "./upload-pipeline-panel";
+import type { BatchUploadController, BatchUploadSnapshot } from "#/lib/batch-upload-pipeline";
 
 const mockRunReadinessProbes = vi.fn();
 const mockGeneratePromoStory = vi.fn();
@@ -773,5 +775,121 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     expect(
       screen.queryByRole("button", { name: new RegExp(`${staleDayLabel} — 1 post`, "i") }),
     ).toBeNull();
+  });
+
+  it("renders UploadPipelinePanel with independent per-clip rows, telemetry, and per-clip Skip/Cancel/Retry actions", () => {
+    const controller: BatchUploadController = {
+      skipDeviceOptimization: vi.fn(),
+      cancel: vi.fn(),
+      skipItem: vi.fn(),
+      cancelItem: vi.fn(),
+      retryItem: vi.fn(async () => {}),
+    };
+
+    const snapshot: BatchUploadSnapshot = {
+      overallPct: 68,
+      aggregateSpeedBps: 42 * 1024 * 1024,
+      etaSec: 4,
+      totalOriginalBytes: 220 * 1024 * 1024,
+      totalUploadBytes: 90 * 1024 * 1024,
+      totalUploadedBytes: 60 * 1024 * 1024,
+      completedCount: 1,
+      failedCount: 1,
+      activeCount: 2,
+      totalCount: 4,
+      allDone: false,
+      items: [
+        {
+          id: "item-1",
+          index: 0,
+          file: new File([new Uint8Array(1024)], "angle-1-4k.mov", { type: "video/quicktime" }),
+          fileName: "angle-1-4k.mov",
+          originalSizeBytes: 120 * 1024 * 1024,
+          uploadSizeBytes: 18 * 1024 * 1024,
+          uploadedBytes: 18 * 1024 * 1024,
+          stage: "ready",
+          stagePct: 100,
+          speedBps: 0,
+          canSkip: false,
+          normalizingInBackground: true,
+          syncSummary: "Synced 94%",
+          error: null,
+        },
+        {
+          id: "item-2",
+          index: 1,
+          file: new File([new Uint8Array(1024)], "angle-2-raw.mp4", { type: "video/mp4" }),
+          fileName: "angle-2-raw.mp4",
+          originalSizeBytes: 50 * 1024 * 1024,
+          uploadSizeBytes: 50 * 1024 * 1024,
+          uploadedBytes: 32 * 1024 * 1024,
+          stage: "uploading",
+          stagePct: 64,
+          speedBps: 28 * 1024 * 1024,
+          canSkip: false,
+          normalizingInBackground: false,
+          syncSummary: null,
+          error: null,
+        },
+        {
+          id: "item-3",
+          index: 2,
+          file: new File([new Uint8Array(1024)], "angle-3-gpu.mov", { type: "video/quicktime" }),
+          fileName: "angle-3-gpu.mov",
+          originalSizeBytes: 40 * 1024 * 1024,
+          uploadSizeBytes: 40 * 1024 * 1024,
+          uploadedBytes: 0,
+          stage: "optimizing_device",
+          stagePct: 42,
+          speedBps: 0,
+          canSkip: true,
+          normalizingInBackground: false,
+          syncSummary: null,
+          error: null,
+        },
+        {
+          id: "item-4",
+          index: 3,
+          file: new File([new Uint8Array(1024)], "angle-4-bad.mp4", { type: "video/mp4" }),
+          fileName: "angle-4-bad.mp4",
+          originalSizeBytes: 10 * 1024 * 1024,
+          uploadSizeBytes: 10 * 1024 * 1024,
+          uploadedBytes: 0,
+          stage: "error",
+          stagePct: 0,
+          speedBps: 0,
+          canSkip: false,
+          normalizingInBackground: false,
+          syncSummary: null,
+          error: "Network dropped",
+        },
+      ],
+    };
+
+    render(<UploadPipelinePanel snapshot={snapshot} controller={controller} />);
+
+    expect(screen.getByText("Uploading 4 clips")).toBeTruthy();
+    expect(screen.getByText("68%")).toBeTruthy();
+    expect(screen.getByText("42.0 MB/s")).toBeTruthy();
+    expect(screen.getByText("~4s left")).toBeTruthy();
+
+    expect(screen.getByText("angle-1-4k.mov")).toBeTruthy();
+    expect(screen.getByText("Synced 94%")).toBeTruthy();
+    expect(screen.getByText("Refining in background")).toBeTruthy();
+    expect(screen.getByText("angle-2-raw.mp4")).toBeTruthy();
+    expect(screen.getByText("Uploading · 64%")).toBeTruthy();
+    expect(screen.getByText("angle-3-gpu.mov")).toBeTruthy();
+    expect(screen.getByText("GPU Optimize · 42%")).toBeTruthy();
+    expect(screen.getByText("angle-4-bad.mp4")).toBeTruthy();
+    expect(screen.getByText("Network dropped")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Skip$/i }));
+    expect(controller.skipItem).toHaveBeenCalledWith("item-3");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Retry$/i }));
+    expect(controller.retryItem).toHaveBeenCalledWith("item-4");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel angle-2-raw.mp4" }));
+    expect(controller.cancelItem).toHaveBeenCalledWith("item-2");
   });
 });

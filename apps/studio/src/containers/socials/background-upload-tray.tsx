@@ -19,6 +19,7 @@ import {
   subscribeBackgroundUploadEvents,
 } from "#/lib/background-upload";
 import { formatUploadBytes } from "#/lib/upload-policy";
+import { subscribeInlineUploadPanelVisible } from "./upload-pipeline-panel";
 
 const RECENT_READY_DISPLAY_MS = 18_000;
 
@@ -29,6 +30,9 @@ interface BackgroundUploadTrayProps {
 export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTrayProps) {
   const [jobs, setJobs] = useState<BackgroundUploadJobSnapshot[]>([]);
   const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
+  const [inlinePanelVisible, setInlinePanelVisible] = useState(false);
+
+  useEffect(() => subscribeInlineUploadPanelVisible(setInlinePanelVisible), []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -120,7 +124,8 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
   }, [jobs, dismissedIds]);
 
   const visibleJobs = jobs.filter((j) => !dismissedIds[j.id]);
-  if (visibleJobs.length === 0) return null;
+  // Hide floating tray while user is already watching the rich inline UploadPipelinePanel on this tab
+  if (inlinePanelVisible || visibleJobs.length === 0) return null;
 
   const handleDismiss = (jobId: string) => {
     setDismissedIds((prev) => ({ ...prev, [jobId]: true }));

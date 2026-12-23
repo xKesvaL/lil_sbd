@@ -126,16 +126,24 @@ export const Route = createFileRoute("/api/socials/uploads/$uploadId")({
         if (!userId) return unauthorized();
         try {
           let finalTotalSize: number | null = null;
+          let waitForNormalization = false;
           const ct = request.headers.get("content-type") ?? "";
           if (ct.includes("application/json")) {
             const body = (await request.json().catch(() => null)) as {
               finalTotalSize?: unknown;
+              waitForNormalization?: unknown;
             } | null;
             if (body && typeof body.finalTotalSize === "number") {
               finalTotalSize = body.finalTotalSize;
             }
+            if (body && body.waitForNormalization === true) {
+              waitForNormalization = true;
+            }
           }
-          const res = await finalizeUploadSession(userId, params.uploadId, { finalTotalSize });
+          const res = await finalizeUploadSession(userId, params.uploadId, {
+            finalTotalSize,
+            waitForNormalization,
+          });
           return Response.json(res, { status: res.status === "processing" ? 202 : 200 });
         } catch (err) {
           return uploadErrorToResponse(err, "Could not finish upload");

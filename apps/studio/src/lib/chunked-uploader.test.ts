@@ -5,7 +5,15 @@ import {
   resetUploadStrategyCacheForTests,
   uploadMediaWithOptimization,
 } from "./chunked-uploader";
-import { runPipelinedBatchUpload } from "./batch-upload-pipeline";
+import {
+  type BatchUploadController,
+  type BatchUploadSnapshot,
+  runPipelinedBatchUpload,
+} from "./batch-upload-pipeline";
+import {
+  resetClientSpeedModelForTests,
+  shouldOptimizeVideoInBrowser,
+} from "./client-video-optimizer";
 
 interface MockXhrInstance {
   method: string;
@@ -36,6 +44,7 @@ describe("chunked uploader resilience", () => {
 
   beforeEach(() => {
     resetUploadStrategyCacheForTests();
+    resetClientSpeedModelForTests();
     vi.useFakeTimers();
   });
 
@@ -695,5 +704,91 @@ describe("chunked uploader resilience", () => {
     expect(batch.outcomes.every((o) => o.ok)).toBe(true);
     expect(completedNames).toHaveLength(3);
     expect(maxConcurrentUploads).toBeGreaterThanOrEqual(2);
+  });
+
+  it("skips client WebCodecs on fast broadband when raw upload is faster, but optimizes on slow mobile", () => {
+    const meta = { width: 2160, height: 3840, fps: 60, durationSec: 30, codec: "h264" };
+    const sizeBytes = 50 * 1024 * 1024; // 50 MB 4K60 clip
+
+    // Fast studio fiber (100 Mbps uplink -> raw upload takes 4.0s vs ~17s client encode) -> SKIP client encode!
+    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 100_000_000, 1.8)).toBe(false);
+
+    // Slow mobile 4G (8 Mbps uplink -> raw upload takes 50s vs ~18s streaming encode) -> OPTIMIZE!
+    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 8_000_000, 1.8)).toBe(true);
+
+    // Very large >250 MB file always optimizes even on fast uplink
+    expect(shouldOptimizeVideoInBrowser(meta, 280 * 1024 * 1024, "raw", 100_000_000, 1.8)).toBe(
+      true,
+    );
+  });
+
+  it("releases batch upload slots immediately on onBytesUploaded before server finalize completes and supports per-item retry", async () => {
+    const snapshots: BatchUploadSnapshot[] = [];
+    let controller: BatchUploadController | null = null;
+    let firstFileAttempt = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/socials/uploads/presign-init") {
+        return new Response(JSON.stringify({ strategy: "proxy_chunked" }), { status: 200 });
+      }
+      if (url === "/api/socials/upload-oneshot") {
+        const metaHeader = (init?.headers as Record<string, string>)?.["x-upload-meta"] || "";
+        const decoded = JSON.parse(atob(metaHeader)) as { fileName?: string };
+        if (decoded.fileName === "retry-1.wav") {
+          firstFileAttempt++;
+          if (firstFileAttempt === 1) {
+            return new Response(JSON.stringify({ error: "Transient clip error" }), { status: 400 });
+          }
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response(
+          JSON.stringify({
+            oneShot: true,
+            status: "ready",
+            result: { masterAudioPath: `masters/${decoded.fileName}` },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const files = [
+      new File([new Uint8Array(64 * 1024)], "retry-1.wav", { type: "audio/wav" }),
+      new File([new Uint8Array(64 * 1024)], "ok-2.wav", { type: "audio/wav" }),
+    ];
+
+    const batchPromise = runPipelinedBatchUpload<{ masterAudioPath: string }>({
+      files,
+      purpose: "master",
+      onController: (ctrl) => {
+        controller = ctrl;
+      },
+      onSnapshot: (snap) => snapshots.push(snap),
+    });
+
+    await vi.runAllTimersAsync();
+    const batch = await batchPromise;
+
+    expect(batch.outcomes).toHaveLength(2);
+    expect(batch.outcomes[0]?.ok).toBe(false);
+    expect(batch.outcomes[1]?.ok).toBe(true);
+
+    const lastBeforeRetry = snapshots[snapshots.length - 1]!;
+    expect(lastBeforeRetry.items).toHaveLength(2);
+    expect(lastBeforeRetry.items[0]?.stage).toBe("error");
+    expect(lastBeforeRetry.items[1]?.stage).toBe("ready");
+
+    // Retry ONLY the failed clip via controller.retryItem
+    const retryPromise = controller!.retryItem(lastBeforeRetry.items[0]!.id);
+    await vi.runAllTimersAsync();
+    await retryPromise;
+
+    const finalSnap = snapshots[snapshots.length - 1]!;
+    expect(finalSnap.items[0]?.stage).toBe("ready");
+    expect(finalSnap.items[1]?.stage).toBe("ready");
+    expect(finalSnap.completedCount).toBe(2);
+    expect(finalSnap.failedCount).toBe(0);
   });
 });

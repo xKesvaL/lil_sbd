@@ -43,6 +43,7 @@ import {
   scanAndSendWeeklyDigest,
 } from "./discord-alerts.server";
 import { directClipWithGemini } from "./gemini-director.server";
+import { acquireMediaReadRef, waitForPendingNormalization } from "./media-upload.server";
 import { runMediaLifecycleCleanup } from "./media-cleanup.server";
 import {
   buildTrackDownloadLink,
@@ -252,6 +253,17 @@ export function ensureDefaultJobHandlersRegistered(): void {
       return { postId, allSucceeded: true, anySucceeded: true, skipped: true };
     }
 
+    // Ensure any non-blocking background normalization for a direct upload finishes before publishing
+    if (post.videoUrl) {
+      const normalizedVideoUrl = await waitForPendingNormalization(post.videoUrl);
+      if (normalizedVideoUrl !== post.videoUrl) {
+        await db
+          .update(socialPosts)
+          .set({ videoUrl: normalizedVideoUrl, updatedAt: new Date() })
+          .where(eq(socialPosts.id, post.id));
+      }
+    }
+
     await setProgress(45, `Uploading to ${pendingPlatforms.join(", ")}...`);
     const result = await publishSocialPostToPlatforms(post.id, job.userId, pendingPlatforms);
 
@@ -358,6 +370,16 @@ export function ensureDefaultJobHandlersRegistered(): void {
 
     const profile = profileRows[0];
     const masterFile = await resolveCatalogAudioFile(track);
+
+    // Wait only if an HDR 10-bit raw clip is mid-tonemap; non-HDR clips start rendering immediately!
+    const releaseReadRefs: Array<() => void> = [];
+    for (const clip of rawClips) {
+      const resolvedKey = await waitForPendingNormalization(clip.storageKey, { hdrOnly: true });
+      if (resolvedKey !== clip.storageKey) {
+        clip.storageKey = resolvedKey;
+      }
+      releaseReadRefs.push(acquireMediaReadRef(clip.storageKey));
+    }
 
     try {
       // 1. Ensure track audio analysis exists (cached once per track)
@@ -875,6 +897,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
         holdReason: autopilotEval.holdReason ?? null,
       };
     } finally {
+      for (const release of releaseReadRefs) release();
       if (masterFile.isTemporary && existsSync(masterFile.localPath)) {
         try {
           unlinkSync(masterFile.localPath);

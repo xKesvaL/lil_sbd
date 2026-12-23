@@ -23,9 +23,9 @@ export const MAX_ADAPTIVE_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Hard server-side ceiling per chunk request. */
 export const MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Single-request atomic upload ceiling (skips init + chunking + finalize RTTs). */
-export const ONESHOT_UPLOAD_MAX_BYTES = 12 * 1024 * 1024;
+export const ONESHOT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
 /** Default parallel chunk workers for proxy chunked uploads. */
-export const DEFAULT_PROXY_CHUNK_CONCURRENCY = 4;
+export const DEFAULT_PROXY_CHUNK_CONCURRENCY = 6;
 /** Default parallel part workers for direct S3/R2 multipart uploads. */
 export const DEFAULT_S3_CHUNK_CONCURRENCY = 6;
 /** Streaming transcode-while-upload chunk flush size (4 MB). */

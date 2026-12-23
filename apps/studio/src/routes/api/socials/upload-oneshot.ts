@@ -66,6 +66,7 @@ export const Route = createFileRoute("/api/socials/upload-oneshot")({
             mimeType: meta.mimeType,
             clientDurationSec: meta.clientDurationSec,
             optimizedOnDevice: meta.optimizedOnDevice,
+            syncTrackId: meta.syncTrackId,
             vault,
             bytes,
           });

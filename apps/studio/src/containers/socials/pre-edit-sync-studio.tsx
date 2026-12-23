@@ -30,6 +30,8 @@ export interface StagedSyncClip {
   method: "acoustic_xcorr" | "drop_snap_fallback" | "manual";
   audioRmsDb: number;
   needsManualSync: boolean;
+  /** Transient local ObjectURL for 0ms instant preview (falls back to server media URL on error). */
+  localPreviewUrl?: string | null;
 }
 
 function formatSecPrecise(sec: number): string {
@@ -93,6 +95,7 @@ export function PreEditSyncStudio({
   const [muteClipAudio, setMuteClipAudio] = useState(true);
   const [videoTimeSec, setVideoTimeSec] = useState(0);
   const [measuredDurationSec, setMeasuredDurationSec] = useState<number | null>(null);
+  const [fallbackToRemoteByKey, setFallbackToRemoteByKey] = useState<Record<string, boolean>>({});
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -337,12 +340,21 @@ export function PreEditSyncStudio({
         <div className="space-y-2">
           <div className="relative aspect-[9/16] w-full overflow-hidden border border-border/80 bg-black">
             <video
-              key={activeClip.storageKey}
+              key={`${activeClip.storageKey}:${fallbackToRemoteByKey[activeClip.storageKey] ? "remote" : "local"}`}
               ref={videoRef}
-              src={resolveClientMediaUrl(activeClip.storageKey)}
+              src={
+                activeClip.localPreviewUrl && !fallbackToRemoteByKey[activeClip.storageKey]
+                  ? activeClip.localPreviewUrl
+                  : resolveClientMediaUrl(activeClip.storageKey)
+              }
               playsInline
               muted={muteClipAudio}
               preload="auto"
+              onError={() => {
+                if (activeClip.localPreviewUrl && !fallbackToRemoteByKey[activeClip.storageKey]) {
+                  setFallbackToRemoteByKey((prev) => ({ ...prev, [activeClip.storageKey]: true }));
+                }
+              }}
               onLoadedMetadata={(e) => {
                 const dur = e.currentTarget.duration;
                 if (Number.isFinite(dur) && dur > 0) {

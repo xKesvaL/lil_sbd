@@ -60,10 +60,55 @@ export class VideoDurationExceededError extends Error {
 
 const UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES = 30 * 1024 * 1024;
 const THROUGHPUT_STORAGE_KEY = "studio:upload-throughput-bps-v1";
+const ENCODE_SPEED_STORAGE_KEY = "studio:device-encode-speed-v1";
 /** Only stream-encode-while-uploading when the source is large enough that overlapping encode & upload saves real wall-clock time. */
 const STREAM_ENCODE_MIN_BYTES = 18 * 1024 * 1024;
+/** Always optimize very large files (> 250 MB) on device if WebCodecs is available. */
+const ALWAYS_OPTIMIZE_ABOVE_BYTES = 250 * 1024 * 1024;
 
 let cachedThroughputBps: number | null = null;
+let cachedEncodeSpeedRatio: number | null = null;
+
+function isMobileUserAgent(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+}
+
+/**
+ * Records observed device WebCodecs encode speed (`videoDurationSec / wallClockSec`)
+ * so the smart speed gate learns how fast this specific device's GPU actually is.
+ */
+export function recordDeviceEncodeSpeed(durationSec: number | null | undefined, elapsedMs: number): void {
+  if (!durationSec || durationSec < 1 || elapsedMs < 200) return;
+  const ratio = durationSec / (elapsedMs / 1000);
+  if (!Number.isFinite(ratio) || ratio <= 0) return;
+  const clamped = Math.max(0.15, Math.min(20, ratio));
+  cachedEncodeSpeedRatio =
+    cachedEncodeSpeedRatio === null ? clamped : cachedEncodeSpeedRatio * 0.65 + clamped * 0.35;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(ENCODE_SPEED_STORAGE_KEY, cachedEncodeSpeedRatio.toFixed(3));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getEstimatedEncodeSpeedRatio(): number {
+  if (cachedEncodeSpeedRatio !== null) return cachedEncodeSpeedRatio;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const saved = Number(localStorage.getItem(ENCODE_SPEED_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved > 0.1) {
+        cachedEncodeSpeedRatio = saved;
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore
+  }
+  return isMobileUserAgent() ? 1.0 : 1.8;
+}
 
 /**
  * Records observed network upload throughput (exponential moving average)
@@ -99,14 +144,27 @@ export function getEstimatedUplinkBps(): number | null {
   } catch {
     // Ignore storage errors
   }
-  if (typeof navigator !== "undefined") {
-    const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
-    if (conn && typeof conn.downlink === "number" && conn.downlink > 0) {
-      // Conservative uplink estimate from Network Information API downlink (Mbps -> bps)
-      return conn.downlink * 1_000_000 * 0.5;
+  // Note: Chrome privacy-caps `navigator.connection.downlink` at 10 Mbps even on 1 Gbps fiber!
+  // Only rely on downlink on mobile; on desktop, assume a conservative 45 Mbps broadband baseline
+  // until real chunk throughput calibrates it on the first transfer.
+  if (isMobileUserAgent()) {
+    if (typeof navigator !== "undefined") {
+      const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
+      if (conn && typeof conn.downlink === "number" && conn.downlink > 0) {
+        return conn.downlink * 1_000_000 * 0.5;
+      }
     }
+    return 12_000_000;
+  }
+  if (typeof window !== "undefined") {
+    return 45_000_000;
   }
   return null;
+}
+
+export function resetClientSpeedModelForTests(): void {
+  cachedThroughputBps = null;
+  cachedEncodeSpeedRatio = null;
 }
 
 export function isWebCodecsSupported(): boolean {
@@ -263,25 +321,41 @@ export function shouldOptimizeVideoInBrowser(
   fileSizeBytes: number,
   purpose: VideoUploadPurpose,
   estimatedUplinkBps?: number | null,
+  encodeSpeedRatio?: number | null,
 ): boolean {
   const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
   if (reasons.length > 0) {
-    // Bandwidth-aware smart skip:
-    // If the clip is already <= 1080p, browser-playable codec, and only marginally
-    // above bitrate/fps while on a fast uplink (raw upload < 3.5s), skip slow client re-encode
-    // and let fast parallel upload + server ultrafast/background normalization handle it.
+    // Calibrated speed gate: because server normalization runs 100% asynchronously in the
+    // background for all purposes (raw, direct, vault), only run on-device WebCodecs when
+    // client transcode + smaller upload actually beats raw 6-way parallel upload by >= 20% and >= 2.5s!
     if (
       estimatedUplinkBps &&
-      estimatedUplinkBps >= 30_000_000 &&
-      !reasons.includes("resolution") &&
-      !reasons.includes("codec") &&
-      !reasons.includes("hdr_tonemap")
+      estimatedUplinkBps > 0 &&
+      fileSizeBytes <= ALWAYS_OPTIMIZE_ABOVE_BYTES
     ) {
-      const estimatedRawUploadSec = (fileSizeBytes * 8) / estimatedUplinkBps;
-      const codec = normalizeVideoCodecName(meta.codec);
-      const isPlayable = !codec || codec === "h264" || codec === "vp8" || codec === "vp9";
-      if (isPlayable && estimatedRawUploadSec <= 3.5 && fileSizeBytes <= 40 * 1024 * 1024) {
-        return false;
+      const rawUploadSec = (fileSizeBytes * 8) / estimatedUplinkBps;
+      const profile = VIDEO_PROFILES[purpose];
+      const speedRatio = Math.max(0.2, encodeSpeedRatio ?? getEstimatedEncodeSpeedRatio());
+
+      if (meta.durationSec && meta.durationSec > 0) {
+        const estCompressedBytes =
+          ((profile.targetVideoBitrate + profile.audioBitrate) / 8) * meta.durationSec;
+        const optUploadSec = (estCompressedBytes * 8) / estimatedUplinkBps;
+        const encodeSec = meta.durationSec / speedRatio;
+        const canOverlapStream = purpose !== "direct" && fileSizeBytes >= STREAM_ENCODE_MIN_BYTES;
+        const estOptTotalSec =
+          (canOverlapStream ? Math.max(encodeSec, optUploadSec) : encodeSec + optUploadSec) + 0.6;
+
+        if (estOptTotalSec >= rawUploadSec * 0.8 || rawUploadSec - estOptTotalSec < 2.5) {
+          return false;
+        }
+      } else {
+        // Duration unknown: skip if raw upload itself takes < 4 seconds at estimated uplink
+        const codec = normalizeVideoCodecName(meta.codec);
+        const isPlayable = !codec || codec === "h264" || codec === "vp8" || codec === "vp9";
+        if (isPlayable && rawUploadSec <= 4.0) {
+          return false;
+        }
       }
     }
     return true;
@@ -294,6 +368,11 @@ export function shouldOptimizeVideoInBrowser(
     meta.width === null &&
     fileSizeBytes >= UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES
   ) {
+    // On very fast uplinks (e.g. >= 80 Mbps), uploading 30-80 MB raw takes < 8s and lets the
+    // server probe & normalize asynchronously in the background without blocking the user.
+    if (estimatedUplinkBps && estimatedUplinkBps >= 80_000_000 && fileSizeBytes <= 80 * 1024 * 1024) {
+      return false;
+    }
     return true;
   }
 

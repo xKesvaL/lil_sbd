@@ -93,10 +93,14 @@ import {
 } from "./in-app-camera-studio";
 import {
   isUploadAbortError,
-  type UploadController,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
-import { runPipelinedBatchUpload } from "#/lib/batch-upload-pipeline";
+import {
+  type BatchUploadController,
+  type BatchUploadSnapshot,
+  runPipelinedBatchUpload,
+} from "#/lib/batch-upload-pipeline";
+import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import {
   formatUploadBytes,
   MAX_VIDEO_DURATION_SEC,
@@ -111,6 +115,15 @@ interface RawUploadApiResult {
   width?: number | null;
   height?: number | null;
   fps?: number | null;
+  normalizingInBackground?: boolean;
+  sync?: {
+    offsetSec: number;
+    confidence: number;
+    method: "acoustic_xcorr" | "drop_snap_fallback";
+    audioRmsDb: number;
+    needsManualSync: boolean;
+  };
+  trackAnalysis?: TrackAudioAnalysis;
 }
 
 interface DirectUploadApiResult {
@@ -2516,16 +2529,41 @@ export function CreateReviewTab({
   const [showMobileOptions, setShowMobileOptions] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
   const [uploadCountText, setUploadCountText] = useState("");
-  const [uploadStageSubtext, setUploadStageSubtext] = useState("");
-  const [canSkipDeviceOpt, setCanSkipDeviceOpt] = useState(false);
+  const [uploadSnapshot, setUploadSnapshot] = useState<BatchUploadSnapshot | null>(null);
+  const [uploadFooterNote, setUploadFooterNote] = useState<string | null>(null);
   const [activeReviewIdx, setActiveReviewIdx] = useState(0);
   const [scrollOnFocus, setScrollOnFocus] = useState(false);
   const [dirtyCardIds, setDirtyCardIds] = useState<string[]>([]);
   const cardActionsMapRef = useRef<Map<string, ActiveReviewCardActions>>(new Map());
   const uploadAbortRef = useRef<AbortController | null>(null);
-  const uploadControllerRef = useRef<UploadController | null>(null);
+  const uploadControllerRef = useRef<BatchUploadController | null>(null);
+  const localPreviewUrlsRef = useRef<string[]>([]);
+
+  const clearStagedSyncSession = useCallback(() => {
+    for (const url of localPreviewUrlsRef.current) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore
+      }
+    }
+    localPreviewUrlsRef.current = [];
+    setStagedSyncSession(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const url of localPreviewUrlsRef.current) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Ignore
+        }
+      }
+      localPreviewUrlsRef.current = [];
+    };
+  }, []);
   const submittedTakeIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const prefsHydratedRef = useRef(false);
@@ -2815,27 +2853,34 @@ export function CreateReviewTab({
     let createdCount = 0;
     try {
       if (isCreatorMicSubmit) {
+        const directMicBatch = await runPipelinedBatchUpload<DirectUploadApiResult>({
+          files: pendingTakes.map((take) => ({
+            file: new File([take.blob], take.fileName, {
+              type: take.blob.type || "video/webm",
+            }),
+            clientDurationSec: take.durationSec,
+          })),
+          purpose: "direct",
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onSnapshot: (snap) => {
+            setUploadSnapshot(snap);
+            setUploadCountText(
+              snap.totalCount > 1
+                ? `Uploading ${snap.completedCount}/${snap.totalCount} takes (${snap.overallPct}%)`
+                : `Uploading take (${snap.overallPct}%)`,
+            );
+          },
+        });
+        if (directMicBatch.cancelled) return;
         for (let i = 0; i < pendingTakes.length; i++) {
           const take = pendingTakes[i]!;
-          setUploadProgressPct(0);
-          setUploadCountText(`Uploading take ${i + 1}/${pendingTakes.length}...`);
-          const file = new File([take.blob], take.fileName, {
-            type: take.blob.type || "video/webm",
-          });
-          const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
-            file,
-            purpose: "direct",
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: (ev) => {
-              setUploadProgressPct(ev.stagePct);
-              setUploadCountText(`Take ${i + 1}: ${ev.label}`);
-            },
-          });
-          if (!json?.videoUrl) {
-            throw new Error(`Failed to upload take ${i + 1}`);
+          const outcome = directMicBatch.outcomes.find((o) => o.index === i);
+          if (!outcome?.ok || !outcome.result?.videoUrl) {
+            throw new Error(outcome?.error || `Failed to upload take ${i + 1}`);
           }
+          const json = outcome.result;
           await createAutopilotDraftServerFn({
             data: {
               catalogItemId: null,
@@ -2844,7 +2889,7 @@ export function CreateReviewTab({
               useAiCopy: useCreatorAiCopy,
               videoUrl: json.videoUrl,
               videoFileName: json.videoFileName || take.fileName,
-              videoSizeBytes: json.videoSizeBytes ?? file.size,
+              videoSizeBytes: json.videoSizeBytes ?? take.blob.size,
               platforms: selectedPlatforms,
               editMode: "manual",
             },
@@ -2890,11 +2935,13 @@ export function CreateReviewTab({
         onController: (ctrl) => {
           uploadControllerRef.current = ctrl;
         },
-        onProgress: (prog) => {
-          setUploadProgressPct(prog.overallPct);
-          setUploadCountText(prog.label);
-          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
-          setUploadStageSubtext(prog.subtext);
+        onSnapshot: (snap) => {
+          setUploadSnapshot(snap);
+          setUploadCountText(
+            snap.totalCount > 1
+              ? `Uploading ${snap.completedCount}/${snap.totalCount} takes (${snap.overallPct}%)`
+              : `Uploading take (${snap.overallPct}%)`,
+          );
         },
       });
       if (batch.cancelled) return;
@@ -3047,10 +3094,9 @@ export function CreateReviewTab({
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
-      setUploadProgressPct(null);
       setUploadCountText("");
-      setUploadStageSubtext("");
-      setCanSkipDeviceOpt(false);
+      setUploadSnapshot(null);
+      setUploadFooterNote(null);
     }
   };
 
@@ -3259,7 +3305,7 @@ export function CreateReviewTab({
         stagedSyncSession.behavior,
         stagedSyncSession.clips,
       );
-      setStagedSyncSession(null);
+      clearStagedSyncSession();
       await onRefresh();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not queue synced edit");
@@ -3305,10 +3351,10 @@ export function CreateReviewTab({
     const abortController = new AbortController();
     uploadAbortRef.current = abortController;
     setIsUploading(true);
-    setUploadProgressPct(0);
-    setUploadStageSubtext("");
-    setCanSkipDeviceOpt(false);
+    setUploadSnapshot(null);
+    setUploadFooterNote(null);
     let createdCount = 0;
+    let hadFailures = false;
     const isContentPack = useAutoEdit && multiFileBehavior === "pack" && videoFiles.length <= 6;
     const isMultiTakeMashup =
       useAutoEdit &&
@@ -3318,14 +3364,11 @@ export function CreateReviewTab({
 
     try {
       if (useAutoEdit && selectedTrack) {
-        // Kick off per-clip acoustic sync eagerly the moment each clip finishes uploading
-        // so sync runs in parallel with remaining clip uploads!
-        type EagerSyncResult = Awaited<ReturnType<typeof previewSyncRawClipsServerFn>>;
-        const eagerSyncPromises = new Map<number, Promise<EagerSyncResult | null>>();
-
+        // Zero-RTT inline acoustic sync runs inside upload finalize on the server!
         const batch = await runPipelinedBatchUpload<RawUploadApiResult>({
           files: videoFiles,
           purpose: "raw",
+          syncTrackId: selectedTrack.id,
           signal: abortController.signal,
           formatLabel: (idx, total, name, ev) => {
             const prefix =
@@ -3337,22 +3380,12 @@ export function CreateReviewTab({
           onController: (ctrl) => {
             uploadControllerRef.current = ctrl;
           },
-          onProgress: (prog) => {
-            setUploadProgressPct(prog.overallPct);
-            setUploadCountText(prog.label);
-            setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
-            setUploadStageSubtext(prog.subtext);
-          },
-          onItemComplete: (idx, _name, json) => {
-            if (!json?.storageKey) return;
-            eagerSyncPromises.set(
-              idx,
-              previewSyncRawClipsServerFn({
-                data: {
-                  catalogItemId: selectedTrack.id,
-                  clips: [{ storageKey: json.storageKey, durationSec: json.durationSec ?? null }],
-                },
-              }).catch(() => null),
+          onSnapshot: (snap) => {
+            setUploadSnapshot(snap);
+            setUploadCountText(
+              snap.totalCount > 1
+                ? `${snap.completedCount}/${snap.totalCount} clips (${snap.overallPct}%)`
+                : `${snap.overallPct}%`,
             );
           },
         });
@@ -3363,6 +3396,7 @@ export function CreateReviewTab({
 
         const uploadedTakes: Array<{
           index: number;
+          file: File;
           storageKey: string;
           fileName: string;
           sizeBytes: number;
@@ -3370,16 +3404,20 @@ export function CreateReviewTab({
           width?: number | null;
           height?: number | null;
           fps?: number | null;
+          inlineSync?: RawUploadApiResult["sync"];
+          trackAnalysis?: TrackAudioAnalysis;
         }> = [];
 
         for (let i = 0; i < videoFiles.length; i++) {
           const outcome = batch.outcomes.find((o) => o.index === i);
           if (!outcome?.ok || !outcome.result?.storageKey) {
+            hadFailures = true;
             throw new Error(outcome?.error || `Failed to upload clip ${videoFiles[i]!.name}`);
           }
           const json = outcome.result;
           uploadedTakes.push({
             index: i,
+            file: videoFiles[i]!,
             storageKey: json.storageKey,
             fileName: json.fileName || outcome.originalName,
             sizeBytes: json.sizeBytes ?? videoFiles[i]!.size,
@@ -3387,31 +3425,32 @@ export function CreateReviewTab({
             width: json.width ?? null,
             height: json.height ?? null,
             fps: json.fps ?? null,
+            inlineSync: json.sync,
+            trackAnalysis: json.trackAnalysis,
           });
         }
 
-        // Collect eagerly-started per-clip sync checks (falls back to batch sync if any missed)
-        setUploadProgressPct(100);
-        setUploadCountText(
-          uploadedTakes.length > 1
-            ? `Finalizing acoustic sync across ${uploadedTakes.length} angles...`
-            : `Checking acoustic sync to ${selectedTrack.title}...`,
-        );
-        setUploadStageSubtext("Detecting beat alignment so low-volume angles can be synced first...");
+        // Use zero-RTT inline sync results returned directly from finalize; only call server sync if any missed!
+        const allInlineSynced = uploadedTakes.every((t) => Boolean(t.inlineSync && t.trackAnalysis));
 
-        const eagerResults = await Promise.all(
-          uploadedTakes.map((t) => eagerSyncPromises.get(t.index) ?? Promise.resolve(null)),
-        );
-        const allEagerSucceeded =
-          eagerResults.length === uploadedTakes.length &&
-          eagerResults.every((r) => Boolean(r && r.results[0]));
+        let trackAnalysis: TrackAudioAnalysis;
+        let syncRows: Array<{
+          offsetSec: number;
+          confidence: number;
+          method: "acoustic_xcorr" | "drop_snap_fallback";
+          audioRmsDb: number;
+          needsManualSync: boolean;
+        }>;
 
-        let trackAnalysis: EagerSyncResult["trackAnalysis"];
-        let syncRows: EagerSyncResult["results"];
-        if (allEagerSucceeded) {
-          trackAnalysis = eagerResults[0]!.trackAnalysis;
-          syncRows = eagerResults.map((r) => r!.results[0]!);
+        if (allInlineSynced) {
+          trackAnalysis = uploadedTakes[0]!.trackAnalysis!;
+          syncRows = uploadedTakes.map((t) => t.inlineSync!);
         } else {
+          setUploadFooterNote(
+            uploadedTakes.length > 1
+              ? `Finalizing acoustic sync across ${uploadedTakes.length} angles...`
+              : `Checking acoustic sync to ${selectedTrack.title}...`,
+          );
           const syncCheck = await previewSyncRawClipsServerFn({
             data: {
               catalogItemId: selectedTrack.id,
@@ -3448,11 +3487,26 @@ export function CreateReviewTab({
           .filter((v): v is string => Boolean(v));
 
         if (verifySyncBeforeEdit || lowAudioAngles.length > 0) {
+          // Attach instant 0ms local ObjectURLs for PreEditSyncStudio previews!
+          clearStagedSyncSession();
+          const previewClips: StagedSyncClip[] = stagedClips.map((clip, idx) => {
+            let localPreviewUrl: string | null = null;
+            if (typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+              try {
+                localPreviewUrl = URL.createObjectURL(uploadedTakes[idx]!.file);
+                localPreviewUrlsRef.current.push(localPreviewUrl);
+              } catch {
+                localPreviewUrl = null;
+              }
+            }
+            return { ...clip, localPreviewUrl };
+          });
+
           setStagedSyncSession({
             track: selectedTrack,
             trackAnalysis,
             behavior: multiFileBehavior,
-            clips: stagedClips,
+            clips: previewClips,
           });
           toast.info(
             lowAudioAngles.length > 0
@@ -3462,6 +3516,7 @@ export function CreateReviewTab({
           return;
         }
 
+        setUploadFooterNote("Queuing beat-synced FFmpeg render...");
         createdCount += await submitSyncedAutoEditClips(
           selectedTrack,
           multiFileBehavior,
@@ -3477,11 +3532,13 @@ export function CreateReviewTab({
         onController: (ctrl) => {
           uploadControllerRef.current = ctrl;
         },
-        onProgress: (prog) => {
-          setUploadProgressPct(prog.overallPct);
-          setUploadCountText(prog.label);
-          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
-          setUploadStageSubtext(prog.subtext);
+        onSnapshot: (snap) => {
+          setUploadSnapshot(snap);
+          setUploadCountText(
+            snap.totalCount > 1
+              ? `${snap.completedCount}/${snap.totalCount} clips (${snap.overallPct}%)`
+              : `${snap.overallPct}%`,
+          );
         },
       });
 
@@ -3489,9 +3546,11 @@ export function CreateReviewTab({
         throw new DOMException("Upload cancelled", "AbortError");
       }
 
+      setUploadFooterNote("Adding clip(s) to Review Inbox...");
       for (let i = 0; i < videoFiles.length; i++) {
         const outcome = directBatch.outcomes.find((o) => o.index === i);
         if (!outcome?.ok || !outcome.result?.videoUrl) {
+          hadFailures = true;
           throw new Error(outcome?.error || `Failed to upload ${videoFiles[i]!.name}`);
         }
         const json = outcome.result;
@@ -3527,15 +3586,16 @@ export function CreateReviewTab({
       }
     } finally {
       uploadAbortRef.current = null;
-      uploadControllerRef.current = null;
       if (createdCount > 0) {
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
-      setUploadProgressPct(null);
       setUploadCountText("");
-      setUploadStageSubtext("");
-      setCanSkipDeviceOpt(false);
+      setUploadFooterNote(null);
+      if (!hadFailures) {
+        uploadControllerRef.current = null;
+        setUploadSnapshot(null);
+      }
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -4057,23 +4117,24 @@ export function CreateReviewTab({
 
         {ingestMode === "record" ? (
           <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
-            {isUploading ? (
-              <>
+            {uploadSnapshot ? (
+              <UploadPipelinePanel
+                snapshot={uploadSnapshot}
+                controller={uploadControllerRef.current}
+                footerNote={uploadFooterNote}
+                onCancelAll={() => uploadAbortRef.current?.abort()}
+                onDismiss={() => {
+                  uploadControllerRef.current = null;
+                  setUploadSnapshot(null);
+                }}
+              />
+            ) : isUploading ? (
+              <div className="flex flex-col items-center gap-2 py-4">
                 <IconLoader2 className="size-8 animate-spin text-violet-300" />
-                <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
-                {uploadProgressPct !== null ? (
-                  <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
-                    <div
-                      className="h-full bg-primary transition-all duration-150"
-                      style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
-                    />
-                  </div>
-                ) : null}
-                <p className="text-xs text-muted-foreground">
-                  {uploadStageSubtext ||
-                    "Uploading pre-synced take(s) & queuing beat-synced FFmpeg render..."}
+                <p className="text-sm font-semibold text-foreground">
+                  {uploadCountText || "Preparing recorded takes..."}
                 </p>
-              </>
+              </div>
             ) : (
               <>
                 <div className="flex size-12 items-center justify-center border border-rose-500/45 bg-rose-500/15 text-rose-300">
@@ -4148,55 +4209,28 @@ export function CreateReviewTab({
                   : isDragging
                     ? "cursor-pointer border-violet-400 bg-primary/18"
                     : "cursor-pointer border-border/80 bg-background/55 hover:border-violet-400/65 hover:bg-background/80",
-                isUploading && "cursor-wait opacity-90",
+                (isUploading || uploadSnapshot) &&
+                  "cursor-default border-none bg-transparent p-0 hover:bg-transparent",
               )}
             >
-              {isUploading ? (
-                <>
+              {uploadSnapshot ? (
+                <UploadPipelinePanel
+                  snapshot={uploadSnapshot}
+                  controller={uploadControllerRef.current}
+                  footerNote={uploadFooterNote}
+                  onCancelAll={() => {
+                    uploadAbortRef.current?.abort();
+                  }}
+                  onDismiss={() => {
+                    uploadControllerRef.current = null;
+                    setUploadSnapshot(null);
+                  }}
+                />
+              ) : isUploading ? (
+                <div className="flex flex-col items-center gap-2 py-6">
                   <IconLoader2 className="size-8 animate-spin text-violet-300" />
-                  <p className="text-sm font-bold text-foreground">{uploadCountText}</p>
-                  {uploadProgressPct !== null ? (
-                    <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
-                      <div
-                        className="h-full bg-primary transition-all duration-150"
-                        style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
-                      />
-                    </div>
-                  ) : null}
-                  <p className="text-xs text-muted-foreground">
-                    {uploadStageSubtext ||
-                      (ingestMode === "auto_edit"
-                        ? "Uploading raw clip & queuing acoustic auto-sync + FFmpeg render..."
-                        : "Uploading video & reserving next Autopilot slot...")}
-                  </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    {canSkipDeviceOpt ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="secondary"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          uploadControllerRef.current?.skipDeviceOptimization();
-                        }}
-                      >
-                        Skip &amp; upload raw
-                      </Button>
-                    ) : null}
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        uploadControllerRef.current?.cancel();
-                        uploadAbortRef.current?.abort();
-                      }}
-                    >
-                      Cancel Upload
-                    </Button>
-                  </div>
-                </>
+                  <p className="text-sm font-semibold text-foreground">Preparing upload...</p>
+                </div>
               ) : (
                 <>
                   <div className="flex size-11 items-center justify-center border border-violet-400/35 bg-primary/18 text-violet-200">
@@ -4245,7 +4279,7 @@ export function CreateReviewTab({
             setStagedSyncSession((prev) => (prev ? { ...prev, clips: nextClips } : null))
           }
           onConfirm={() => void handleConfirmStagedSync()}
-          onCancel={() => setStagedSyncSession(null)}
+          onCancel={() => clearStagedSyncSession()}
         />
       ) : null}
 

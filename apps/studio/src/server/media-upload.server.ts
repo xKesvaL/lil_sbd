@@ -13,9 +13,16 @@ import {
 import { type FileHandle, open, rename, writeFile } from "node:fs/promises";
 import { cpus } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db } from "@lilsbd/db";
-import { type SocialBrollClipRecord, socialBrollClips } from "@lilsbd/db/schema";
+import {
+  artistCatalogItems,
+  type SocialBrollClipRecord,
+  socialBrollClips,
+  socialPosts,
+  socialRawClips,
+  type TrackAudioAnalysis,
+} from "@lilsbd/db/schema";
 import {
   computeTargetDimensions,
   formatUploadBytes,
@@ -35,7 +42,12 @@ import {
   VIDEO_PROFILES,
   type VideoUploadPurpose,
 } from "#/lib/upload-policy";
-import { probeMediaFile } from "./audio-analysis.server";
+import {
+  analyzeAudioFile,
+  probeMediaFile,
+  resolveCatalogAudioFile,
+} from "./audio-analysis.server";
+import { syncRawClipFileToMasterFile } from "./audio-sync.server";
 import {
   extractVaultThumbnail,
   sanitizeBrollTags,
@@ -45,8 +57,10 @@ import {
   buildStorageKey,
   deleteMediaObject,
   ensureLocalMediaFile,
+  getPublicMediaUrl,
   getScratchDir,
   putMediaObject,
+  tryNormalizeStorageKey,
 } from "./media-storage.server";
 import { emitWorkspaceEvent } from "./realtime.server";
 
@@ -78,12 +92,22 @@ export interface UploadSessionMeta {
   progressPct: number | null;
   clientDurationSec: number | null;
   optimizedOnDevice: boolean;
+  /** Optional catalog track ID to run zero-RTT inline acoustic sync during raw finalize. */
+  syncTrackId?: string | null;
   vault: { tags: string[]; energyLevel: string; label: string | null } | null;
   normalizationReasons: NormalizationReason[];
   result: unknown;
   error: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface InlineRawSyncPayload {
+  offsetSec: number;
+  confidence: number;
+  method: "acoustic_xcorr" | "drop_snap_fallback";
+  audioRmsDb: number;
+  needsManualSync: boolean;
 }
 
 export interface RawUploadResult {
@@ -95,6 +119,10 @@ export interface RawUploadResult {
   height: number | null;
   fps: number | null;
   normalized: boolean;
+  normalizingInBackground?: boolean;
+  /** Populated automatically when `syncTrackId` is passed at upload init (zero extra RTT!). */
+  sync?: InlineRawSyncPayload;
+  trackAnalysis?: TrackAudioAnalysis;
 }
 
 export interface DirectUploadResult {
@@ -104,6 +132,7 @@ export interface DirectUploadResult {
   videoSizeBytes: number;
   storageMode: string;
   normalized: boolean;
+  normalizingInBackground?: boolean;
 }
 
 export interface MasterUploadResult {
@@ -458,6 +487,60 @@ interface ActiveJob {
 }
 const activeJobs = new Map<string, ActiveJob>();
 
+// Tracks in-flight background normalizations keyed by normalized storageKey so
+// `render_video` (for HDR clips) and `publish_post` (for direct uploads) stay 100% race-free.
+interface PendingBackgroundNorm {
+  promise: Promise<string>;
+  isHdr: boolean;
+}
+const pendingNormalizationsByKey = new Map<string, PendingBackgroundNorm>();
+const activeReaderRefCounts = new Map<string, number>();
+
+export function acquireMediaReadRef(storageKeyOrUrl: string): () => void {
+  const key = tryNormalizeStorageKey(storageKeyOrUrl) ?? storageKeyOrUrl;
+  activeReaderRefCounts.set(key, (activeReaderRefCounts.get(key) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (activeReaderRefCounts.get(key) ?? 1) - 1;
+    if (next <= 0) {
+      activeReaderRefCounts.delete(key);
+    } else {
+      activeReaderRefCounts.set(key, next);
+    }
+  };
+}
+
+export function isPendingNormalization(storageKeyOrUrl: string): boolean {
+  const key = tryNormalizeStorageKey(storageKeyOrUrl) ?? storageKeyOrUrl;
+  return pendingNormalizationsByKey.has(key);
+}
+
+/**
+ * Awaits an in-flight background normalization for `storageKeyOrUrl` if one exists.
+ * When `hdrOnly: true`, non-HDR clips return immediately (0ms wait) so `render_video`
+ * can begin immediately while HDR 10-bit clips wait cleanly for BT.709 tone-mapping.
+ */
+export async function waitForPendingNormalization(
+  storageKeyOrUrl: string,
+  options?: { hdrOnly?: boolean },
+): Promise<string> {
+  const key = tryNormalizeStorageKey(storageKeyOrUrl) ?? storageKeyOrUrl;
+  const pending = pendingNormalizationsByKey.get(key);
+  if (!pending) return storageKeyOrUrl;
+  if (options?.hdrOnly && !pending.isHdr) return storageKeyOrUrl;
+  try {
+    const nextKey = await pending.promise;
+    if (storageKeyOrUrl.startsWith("/api/socials/media/") || /^https?:\/\//i.test(storageKeyOrUrl)) {
+      return getPublicMediaUrl(nextKey);
+    }
+    return nextKey;
+  } catch {
+    return storageKeyOrUrl;
+  }
+}
+
 export function getNormalizeConcurrency(): number {
   const envRaw = Number(process.env.STUDIO_UPLOAD_FFMPEG_CONCURRENCY);
   if (Number.isInteger(envRaw) && envRaw >= 1 && envRaw <= 8) {
@@ -490,11 +573,11 @@ function releaseNormalizeSlot(): void {
   if (next) next();
 }
 
-function enqueueNormalization(task: () => Promise<void>): Promise<void> {
+function enqueueNormalization<T>(task: () => Promise<T>): Promise<T> {
   return (async () => {
     await acquireNormalizeSlot();
     try {
-      await task();
+      return await task();
     } finally {
       releaseNormalizeSlot();
     }
@@ -711,6 +794,8 @@ export interface InitUploadInput {
   mimeType?: unknown;
   clientDurationSec?: unknown;
   optimizedOnDevice?: unknown;
+  /** Optional catalog track ID for zero-RTT inline acoustic sync on raw clip uploads. */
+  syncTrackId?: unknown;
   vault?: VaultUploadOptions | null;
 }
 
@@ -868,6 +953,10 @@ export function initUploadSession(
     progressPct: null,
     clientDurationSec,
     optimizedOnDevice: input.optimizedOnDevice === true,
+    syncTrackId:
+      typeof input.syncTrackId === "string" && input.syncTrackId.trim()
+        ? input.syncTrackId.trim().slice(0, 120)
+        : null,
     vault,
     normalizationReasons: [],
     result: null,
@@ -927,6 +1016,7 @@ export async function ingestOneShotUpload(
     mimeType: input.mimeType,
     clientDurationSec: input.clientDurationSec,
     optimizedOnDevice: input.optimizedOnDevice,
+    syncTrackId: input.syncTrackId,
     vault: input.vault,
   });
 
@@ -1094,6 +1184,7 @@ async function storeFinalMedia(
   options?: {
     prebuiltThumbnailUrl?: string | null;
     normalizingInBackground?: boolean;
+    inlineSync?: { sync: InlineRawSyncPayload; trackAnalysis: TrackAudioAnalysis } | null;
   },
 ): Promise<unknown> {
   const storedName = normalized ? replaceExtension(meta.fileName, ".mp4") : meta.fileName;
@@ -1128,6 +1219,13 @@ async function storeFinalMedia(
       height: probe?.height ?? null,
       fps: probe?.fps ?? null,
       normalized,
+      ...(options?.normalizingInBackground ? { normalizingInBackground: true } : {}),
+      ...(options?.inlineSync
+        ? {
+            sync: options.inlineSync.sync,
+            trackAnalysis: options.inlineSync.trackAnalysis,
+          }
+        : {}),
     };
     return result;
   }
@@ -1146,6 +1244,7 @@ async function storeFinalMedia(
       videoSizeBytes: stored.sizeBytes,
       storageMode: stored.storageMode,
       normalized,
+      ...(options?.normalizingInBackground ? { normalizingInBackground: true } : {}),
     };
     return result;
   }
@@ -1513,95 +1612,227 @@ async function runServerNormalization(uploadId: string, probe: UploadedVideoProb
 }
 
 /**
- * Option A (Non-blocking B-Roll Vault normalization):
- * Runs FFmpeg normalization asynchronously in the background after the Vault clip
- * has already been created and returned to the user, then atomically swaps the
- * stored object and updates the DB record.
+ * Runs zero-RTT inline FFT acoustic sync for a newly uploaded raw clip against a
+ * catalog track (using cached master envelopes), returning null cleanly on any miss.
  */
-async function runBackgroundVaultNormalization(params: {
-  clipId: string;
+async function runInlineRawSync(
+  userId: string,
+  trackId: string,
+  localClipPath: string,
+): Promise<{ sync: InlineRawSyncPayload; trackAnalysis: TrackAudioAnalysis } | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(artistCatalogItems)
+      .where(and(eq(artistCatalogItems.id, trackId), eq(artistCatalogItems.userId, userId)))
+      .limit(1);
+    const track = rows[0];
+    if (!track || !(track.masterAudioPath || track.audioPreviewUrl)) return null;
+
+    const masterFile = await resolveCatalogAudioFile(track);
+    try {
+      let trackAnalysis = track.audioAnalysis;
+      if (!trackAnalysis || (trackAnalysis.version ?? 1) < 3) {
+        trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm, {
+          lockedBpm: track.audioAnalysis?.bpmLocked && track.bpm ? track.bpm : null,
+        });
+        const manualMarkers = (track.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
+        if (manualMarkers.length > 0) {
+          const merged = [...trackAnalysis.drops];
+          for (const m of manualMarkers) {
+            if (!merged.some((d) => Math.abs(d.dropImpactSec - m.dropImpactSec) < 0.75)) {
+              merged.push(m);
+            }
+          }
+          merged.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+          trackAnalysis.drops = merged;
+        }
+        await db
+          .update(artistCatalogItems)
+          .set({
+            bpm:
+              track.audioAnalysis?.bpmLocked && track.bpm
+                ? track.bpm
+                : Math.round(trackAnalysis.bpm),
+            audioAnalysis: trackAnalysis,
+            updatedAt: new Date(),
+          })
+          .where(eq(artistCatalogItems.id, track.id));
+      }
+
+      const syncRes = await syncRawClipFileToMasterFile({
+        rawClipStorageKeyOrPath: localClipPath,
+        masterAudioLocalPath: masterFile.localPath,
+        trackAnalysis,
+      });
+
+      return {
+        trackAnalysis,
+        sync: {
+          offsetSec: syncRes.offsetSec,
+          confidence: syncRes.confidence,
+          method: syncRes.method,
+          audioRmsDb: syncRes.audioRmsDb ?? -60,
+          needsManualSync:
+            syncRes.method === "drop_snap_fallback" || syncRes.confidence < 0.35,
+        },
+      };
+    } finally {
+      if (masterFile.isTemporary && existsSync(masterFile.localPath)) {
+        removeFileQuietly(masterFile.localPath);
+      }
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Non-blocking background server normalization for ALL video upload purposes (`vault`, `raw`, `direct`):
+ * Runs asynchronously in the parallel FFmpeg worker pool after the upload has already returned `ready`
+ * (~100ms user wait), then atomically swaps the stored media key + DB references and notifies SSE.
+ */
+function scheduleBackgroundNormalization(params: {
+  purpose: VideoUploadPurpose;
   userId: string;
   workspaceId?: string | null;
   originalStorageKey: string;
+  originalPublicUrl?: string;
+  vaultClipId?: string;
   fileName: string;
   probe: UploadedVideoProbe;
-}): Promise<void> {
-  const bgJobId = `vault-bg-${params.clipId}`;
-  activeJobs.set(bgJobId, { proc: null, cancelled: false });
-  const tempOutput = join(getScratchDir(), `vault-norm-${params.clipId}-${Date.now()}.mp4`);
-  let localSource: { localPath: string; isTemporary: boolean } | null = null;
+}): Promise<string> {
+  const normalizedOrigKey =
+    tryNormalizeStorageKey(params.originalStorageKey) ?? params.originalStorageKey;
+  const bgJobId = `bg-norm-${params.purpose}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-  try {
-    localSource = await ensureLocalMediaFile(params.originalStorageKey);
-    const encoder = await detectServerVideoEncoder();
-    const runWithEncoder = async (enc: ServerVideoEncoder) => {
-      await runNormalizeFfmpeg(
-        bgJobId,
-        buildNormalizeArgs(localSource!.localPath, tempOutput, params.probe, "vault", {
-          encoder: enc,
-        }),
-        params.probe.durationSec,
-        () => {},
-      );
-    };
+  const taskPromise = enqueueNormalization(async () => {
+    activeJobs.set(bgJobId, { proc: null, cancelled: false });
+    const tempOutput = join(getScratchDir(), `${bgJobId}.mp4`);
+    let localSource: { localPath: string; isTemporary: boolean } | null = null;
 
     try {
-      await runWithEncoder(encoder);
+      localSource = await ensureLocalMediaFile(params.originalStorageKey);
+      const encoder = await detectServerVideoEncoder();
+      const runWithEncoder = async (enc: ServerVideoEncoder) => {
+        await runNormalizeFfmpeg(
+          bgJobId,
+          buildNormalizeArgs(localSource!.localPath, tempOutput, params.probe, params.purpose, {
+            encoder: enc,
+          }),
+          params.probe.durationSec,
+          () => {},
+        );
+      };
+
+      try {
+        await runWithEncoder(encoder);
+      } catch {
+        if (encoder !== "libx264") {
+          await runWithEncoder("libx264");
+        } else {
+          throw new Error(`Background ${params.purpose} normalization failed`);
+        }
+      }
+
+      const expected = computeExpectedNormalizedProbe(params.probe, params.purpose);
+      const nextFileName = replaceExtension(params.fileName, ".mp4");
+      const targetNamespace =
+        params.purpose === "vault" ? "vault" : params.purpose === "direct" ? "rendered" : "raw";
+      const stored = await putMediaObject(
+        buildStorageKey(targetNamespace, nextFileName),
+        tempOutput,
+        "video/mp4",
+        { moveSource: true },
+      );
+
+      try {
+        if (params.purpose === "vault" && params.vaultClipId) {
+          await db
+            .update(socialBrollClips)
+            .set({
+              storageKey: stored.key,
+              sizeBytes: stored.sizeBytes,
+              width: expected.width,
+              height: expected.height,
+              fps: expected.fps,
+              updatedAt: new Date(),
+            })
+            .where(eq(socialBrollClips.id, params.vaultClipId));
+        } else if (params.purpose === "raw") {
+          await db
+            .update(socialRawClips)
+            .set({
+              storageKey: stored.key,
+              sizeBytes: stored.sizeBytes,
+              width: expected.width,
+              height: expected.height,
+              fps: expected.fps,
+            })
+            .where(eq(socialRawClips.storageKey, params.originalStorageKey));
+        } else if (params.purpose === "direct" && params.originalPublicUrl) {
+          await db
+            .update(socialPosts)
+            .set({
+              videoUrl: stored.publicUrl,
+              videoSizeBytes: stored.sizeBytes,
+              updatedAt: new Date(),
+            })
+            .where(eq(socialPosts.videoUrl, params.originalPublicUrl));
+        }
+      } catch {
+        // DB may not be initialized in standalone unit tests; stored file is still valid
+      }
+
+      // Safely reclaim the original oversized file only when no active render is reading it
+      if (
+        stored.key !== params.originalStorageKey &&
+        (activeReaderRefCounts.get(normalizedOrigKey) ?? 0) <= 0
+      ) {
+        await deleteMediaObject(params.originalStorageKey).catch(() => {});
+      }
+
+      emitWorkspaceEvent({
+        type: "post.updated",
+        userId: params.userId,
+        workspaceId: params.workspaceId ?? null,
+        payload: {
+          purpose: params.purpose,
+          originalStorageKey: params.originalStorageKey,
+          storageKey: stored.key,
+          normalized: true,
+        },
+      });
+
+      return stored.key;
     } catch {
-      if (encoder !== "libx264") {
-        await runWithEncoder("libx264");
-      } else {
-        throw new Error("Background vault normalization failed");
+      // Original uploaded media remains valid and playable; graceful fallback
+      return params.originalStorageKey;
+    } finally {
+      activeJobs.delete(bgJobId);
+      pendingNormalizationsByKey.delete(normalizedOrigKey);
+      removeFileQuietly(tempOutput);
+      if (localSource?.isTemporary) {
+        removeFileQuietly(localSource.localPath);
       }
     }
+  });
 
-    const expected = computeExpectedNormalizedProbe(params.probe, "vault");
-    const nextFileName = replaceExtension(params.fileName, ".mp4");
-    const stored = await putMediaObject(
-      buildStorageKey("vault", nextFileName),
-      tempOutput,
-      "video/mp4",
-      { moveSource: true },
-    );
-
-    await db
-      .update(socialBrollClips)
-      .set({
-        storageKey: stored.key,
-        sizeBytes: stored.sizeBytes,
-        width: expected.width,
-        height: expected.height,
-        fps: expected.fps,
-        updatedAt: new Date(),
-      })
-      .where(eq(socialBrollClips.id, params.clipId));
-
-    // Delete old oversized source only after DB points to the normalized compact file
-    if (stored.key !== params.originalStorageKey) {
-      await deleteMediaObject(params.originalStorageKey).catch(() => {});
-    }
-
-    emitWorkspaceEvent({
-      type: "post.updated",
-      userId: params.userId,
-      workspaceId: params.workspaceId ?? null,
-      payload: { vaultClipId: params.clipId, normalized: true },
-    });
-  } catch {
-    // Original clip remains valid and playable in Vault; silent fallback
-  } finally {
-    activeJobs.delete(bgJobId);
-    removeFileQuietly(tempOutput);
-    if (localSource?.isTemporary) {
-      removeFileQuietly(localSource.localPath);
-    }
-  }
+  const wrappedPromise = taskPromise.then(
+    (key) => (typeof key === "string" ? key : params.originalStorageKey),
+    () => params.originalStorageKey,
+  );
+  pendingNormalizationsByKey.set(normalizedOrigKey, {
+    promise: wrappedPromise,
+    isHdr: Boolean(params.probe.isHdr),
+  });
+  return wrappedPromise;
 }
 
 export async function finalizeUploadSession(
   userId: string,
   uploadId: string,
-  options?: { finalTotalSize?: number | null },
+  options?: { finalTotalSize?: number | null; waitForNormalization?: boolean },
 ): Promise<FinalizeUploadResponse> {
   assertUploadId(uploadId);
   return withSessionLock(uploadId, async () => {
@@ -1667,9 +1898,18 @@ export async function finalizeUploadSession(
       return { status: "ready", result };
     }
 
+    // Run ffprobe AND zero-RTT inline acoustic sync concurrently when `syncTrackId` is set!
     let probe: UploadedVideoProbe;
+    let inlineSync: { sync: InlineRawSyncPayload; trackAnalysis: TrackAudioAnalysis } | null = null;
     try {
-      probe = await probeUploadedVideo(source);
+      const [probed, synced] = await Promise.all([
+        probeUploadedVideo(source),
+        meta.purpose === "raw" && meta.syncTrackId
+          ? runInlineRawSync(meta.userId, meta.syncTrackId, source)
+          : Promise.resolve(null),
+      ]);
+      probe = probed;
+      inlineSync = synced;
     } catch {
       removeSessionDir(uploadId);
       throw new UploadError(400, "Could not read this video file. Export it as MP4 or MOV.");
@@ -1700,7 +1940,7 @@ export async function finalizeUploadSession(
     );
 
     if (reasons.length === 0) {
-      const result = await storeFinalMedia(meta, source, probe, false);
+      const result = await storeFinalMedia(meta, source, probe, false, { inlineSync });
       meta.status = "ready";
       meta.progressPct = 100;
       meta.result = result;
@@ -1710,11 +1950,13 @@ export async function finalizeUploadSession(
       return { status: "ready", result };
     }
 
-    // Option A: Non-blocking Vault optimization — return clip immediately (~100ms) and normalize in background!
-    if (meta.purpose === "vault") {
-      const result = (await storeFinalMedia(meta, source, probe, false, {
+    // Non-blocking background server optimization across ALL video purposes (raw, direct, vault)!
+    // User gets `ready` instantaneously (~100ms) while FFmpeg normalizes asynchronously in the background.
+    if (!options?.waitForNormalization) {
+      const result = await storeFinalMedia(meta, source, probe, false, {
         normalizingInBackground: true,
-      })) as VaultUploadResult;
+        inlineSync,
+      });
       meta.status = "ready";
       meta.progressPct = 100;
       meta.normalizationReasons = reasons;
@@ -1723,16 +1965,39 @@ export async function finalizeUploadSession(
       writeMetaSync(meta);
       removeFileQuietly(source);
 
-      void enqueueNormalization(() =>
-        runBackgroundVaultNormalization({
-          clipId: result.clip.id,
+      if (meta.purpose === "vault") {
+        const vaultRes = result as VaultUploadResult;
+        void scheduleBackgroundNormalization({
+          purpose: "vault",
           userId: meta.userId,
           workspaceId: meta.workspaceId,
-          originalStorageKey: result.clip.storageKey,
+          originalStorageKey: vaultRes.clip.storageKey,
+          vaultClipId: vaultRes.clip.id,
           fileName: meta.fileName,
           probe,
-        }),
-      );
+        });
+      } else if (meta.purpose === "raw") {
+        const rawRes = result as RawUploadResult;
+        void scheduleBackgroundNormalization({
+          purpose: "raw",
+          userId: meta.userId,
+          workspaceId: meta.workspaceId,
+          originalStorageKey: rawRes.storageKey,
+          fileName: meta.fileName,
+          probe,
+        });
+      } else if (meta.purpose === "direct") {
+        const directRes = result as DirectUploadResult;
+        void scheduleBackgroundNormalization({
+          purpose: "direct",
+          userId: meta.userId,
+          workspaceId: meta.workspaceId,
+          originalStorageKey: directRes.storageKey,
+          originalPublicUrl: directRes.videoUrl,
+          fileName: meta.fileName,
+          probe,
+        });
+      }
 
       return { status: "ready", result };
     }

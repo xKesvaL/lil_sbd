@@ -28,6 +28,7 @@ import {
   type RawUploadResult,
   UploadError,
   verifyUploadSessionToken,
+  waitForPendingNormalization,
 } from "./media-upload.server";
 import { alignOnsetEnvelopes } from "./audio-sync.server";
 
@@ -300,7 +301,7 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(finalizedRetry).toEqual(finalized);
     });
 
-    it("runs async server FFmpeg normalization (202 -> ready) for high-res/high-fps fallback clips", async () => {
+    it("returns ready immediately with non-blocking background FFmpeg normalization for oversized raw clips, and supports blocking waitForNormalization", async () => {
       const oversizedPath = join(fixturesDir, "highres-60fps.mp4");
       // 1440x2560 @ 60fps exceeds raw ceiling (1080x1920 @ 30fps)
       runFfmpeg([
@@ -328,6 +329,35 @@ describe("hybrid video upload & optimization pipeline", () => {
       ]);
       const videoBytes = new Uint8Array(readFileSync(oversizedPath));
 
+      // 1. Default non-blocking mode: returns ready instantaneously while normalizing in background!
+      const { uploadId: bgId } = initUploadSession("user-a", {
+        purpose: "raw",
+        fileName: "phone-4k60-bg.mov",
+        totalSize: videoBytes.byteLength,
+        mimeType: "video/quicktime",
+      });
+      await uploadBufferInChunks("user-a", bgId, videoBytes, Math.ceil(videoBytes.byteLength / 2));
+
+      const bgFin = await finalizeUploadSession("user-a", bgId);
+      expect(bgFin.status).toBe("ready");
+      if (bgFin.status !== "ready") throw new Error("Expected instant ready");
+      const bgRes = bgFin.result as RawUploadResult;
+      expect(bgRes.normalizingInBackground).toBe(true);
+      expect(existsSync(join(getUploadStagingRoot(), bgId, "payload.part"))).toBe(false);
+
+      // Awaiting background normalization produces the compact 1080x1920 @ <=32fps H.264 file!
+      const swappedKey = await waitForPendingNormalization(bgRes.storageKey);
+      expect(swappedKey).toMatch(/^raw\/.*\.mp4$/);
+      const bgNormalizedPath = resolveLocalMediaPath(swappedKey);
+      expect(existsSync(bgNormalizedPath)).toBe(true);
+      const bgProbed = await probeUploadedVideo(bgNormalizedPath);
+      expect(bgProbed.width).toBe(1080);
+      expect(bgProbed.height).toBe(1920);
+      expect(bgProbed.fps).toBeLessThanOrEqual(32);
+      expect(bgProbed.videoCodec).toBe("h264");
+      expect(bgProbed.hasAudio).toBe(true);
+
+      // 2. Explicit blocking waitForNormalization mode (202 -> processing -> ready) still works
       const { uploadId } = initUploadSession("user-a", {
         purpose: "raw",
         fileName: "phone-4k60.mov",
@@ -336,10 +366,11 @@ describe("hybrid video upload & optimization pipeline", () => {
       });
       await uploadBufferInChunks("user-a", uploadId, videoBytes, Math.ceil(videoBytes.byteLength / 2));
 
-      const finalized = await finalizeUploadSession("user-a", uploadId);
+      const finalized = await finalizeUploadSession("user-a", uploadId, {
+        waitForNormalization: true,
+      });
       expect(finalized.status).toBe("processing");
 
-      // Poll until background FFmpeg completes
       let status = getUploadSessionStatus("user-a", uploadId);
       const deadline = Date.now() + 30_000;
       while (status.status === "processing" && Date.now() < deadline) {
@@ -355,7 +386,6 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(result.height).toBe(1920);
       expect(result.fps).toBeLessThanOrEqual(32);
 
-      // Verify normalized file on disk is a valid playable MP4 and original payload.part was deleted
       const finalPath = resolveLocalMediaPath(result.storageKey);
       expect(existsSync(finalPath)).toBe(true);
       const probed = await probeUploadedVideo(finalPath);

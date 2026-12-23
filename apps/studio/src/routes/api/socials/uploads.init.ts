@@ -36,6 +36,7 @@ export const Route = createFileRoute("/api/socials/uploads/init")({
             mimeType: body.mimeType,
             clientDurationSec: body.clientDurationSec,
             optimizedOnDevice: body.optimizedOnDevice,
+            syncTrackId: body.syncTrackId,
             vault,
           });
           return Response.json(created, { status: 201 });

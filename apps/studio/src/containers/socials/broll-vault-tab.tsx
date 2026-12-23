@@ -46,9 +46,13 @@ import type {
   SocialRawClipRecord,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
-import { type UploadController } from "#/lib/chunked-uploader";
-import { runPipelinedBatchUpload } from "#/lib/batch-upload-pipeline";
+import {
+  type BatchUploadController,
+  type BatchUploadSnapshot,
+  runPipelinedBatchUpload,
+} from "#/lib/batch-upload-pipeline";
 import { MAX_VIDEO_DURATION_SEC } from "#/lib/upload-policy";
+import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import {
   bulkUpdateBrollClipsServerFn,
   deleteBrollClipServerFn,
@@ -470,12 +474,9 @@ export function BrollVaultTab({
   const [uploadEnergy, setUploadEnergy] = useState<BrollEnergyLevel>("high");
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
-  const [uploadProgressText, setUploadProgressText] = useState("");
-  const [uploadProgressPct, setUploadProgressPct] = useState<number | null>(null);
-  const [uploadSubtext, setUploadSubtext] = useState("");
-  const [canSkipDeviceOpt, setCanSkipDeviceOpt] = useState(false);
+  const [uploadSnapshot, setUploadSnapshot] = useState<BatchUploadSnapshot | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
-  const uploadControllerRef = useRef<UploadController | null>(null);
+  const uploadControllerRef = useRef<BatchUploadController | null>(null);
   const [uploadResults, setUploadResults] = useState<
     Array<{ name: string; ok: boolean; error?: string }>
   >([]);
@@ -711,9 +712,7 @@ export function BrollVaultTab({
     const abortController = new AbortController();
     uploadAbortRef.current = abortController;
     setIsUploading(true);
-    setUploadProgressPct(0);
-    setUploadSubtext("");
-    setCanSkipDeviceOpt(false);
+    setUploadSnapshot(null);
     setUploadResults([]);
     let uploaded = 0;
     let failed = 0;
@@ -721,12 +720,6 @@ export function BrollVaultTab({
     const perFileResults: Array<{ name: string; ok: boolean; error?: string }> = [];
 
     try {
-      setUploadProgressText(
-        videoFiles.length > 1
-          ? `Uploading ${videoFiles.length} clips in parallel...`
-          : `${videoFiles[0]!.name} — Checking video...`,
-      );
-
       const batch = await runPipelinedBatchUpload({
         files: videoFiles,
         purpose: "vault",
@@ -738,11 +731,8 @@ export function BrollVaultTab({
         onController: (ctrl) => {
           uploadControllerRef.current = ctrl;
         },
-        onProgress: (prog) => {
-          setUploadProgressPct(prog.overallPct);
-          setUploadProgressText(prog.label);
-          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
-          setUploadSubtext(prog.subtext || "Probing resolution & generating preview thumbnail...");
+        onSnapshot: (snap) => {
+          setUploadSnapshot(snap);
         },
         onItemComplete: (_idx, name) => {
           uploaded++;
@@ -775,15 +765,15 @@ export function BrollVaultTab({
       }
     } finally {
       uploadAbortRef.current = null;
-      uploadControllerRef.current = null;
       if (uploaded > 0) {
         await onRefresh().catch(() => {});
       }
       setIsUploading(false);
-      setUploadProgressText("");
-      setUploadProgressPct(null);
-      setUploadSubtext("");
-      setCanSkipDeviceOpt(false);
+      // Clear snapshot automatically when everything succeeded; keep panel visible if any clip failed for 1-click Retry!
+      if (failed === 0) {
+        uploadControllerRef.current = null;
+        setUploadSnapshot(null);
+      }
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -1418,52 +1408,27 @@ export function BrollVaultTab({
               isDragging
                 ? "border-violet-400 bg-primary/18"
                 : "border-border/80 bg-card/35 hover:border-violet-400/65 hover:bg-card/55",
-              isUploading && "cursor-wait opacity-90",
+              isUploading && "cursor-default border-primary/40 bg-transparent p-0 border-none",
             )}
           >
-            {isUploading ? (
-              <>
+            {uploadSnapshot ? (
+              <UploadPipelinePanel
+                snapshot={uploadSnapshot}
+                controller={uploadControllerRef.current}
+                onCancelAll={() => {
+                  uploadAbortRef.current?.abort();
+                }}
+                onDismiss={() => {
+                  uploadControllerRef.current = null;
+                  setUploadSnapshot(null);
+                  setUploadResults([]);
+                }}
+              />
+            ) : isUploading ? (
+              <div className="flex flex-col items-center gap-2 py-4">
                 <IconLoader2 className="size-7 animate-spin text-violet-300" />
-                <p className="text-sm font-bold text-foreground">{uploadProgressText}</p>
-                {uploadProgressPct !== null ? (
-                  <div className="h-1.5 w-full max-w-xs overflow-hidden bg-muted">
-                    <div
-                      className="h-full bg-primary transition-all duration-150"
-                      style={{ width: `${Math.max(4, uploadProgressPct)}%` }}
-                    />
-                  </div>
-                ) : null}
-                <p className="text-xs text-muted-foreground">
-                  {uploadSubtext || "Probing resolution & generating preview thumbnail..."}
-                </p>
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                  {canSkipDeviceOpt ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        uploadControllerRef.current?.skipDeviceOptimization();
-                      }}
-                    >
-                      Skip &amp; upload raw
-                    </Button>
-                  ) : null}
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      uploadControllerRef.current?.cancel();
-                      uploadAbortRef.current?.abort();
-                    }}
-                  >
-                    Cancel Upload
-                  </Button>
-                </div>
-              </>
+                <p className="text-sm font-semibold text-foreground">Preparing upload...</p>
+              </div>
             ) : (
               <>
                 <div className="flex size-10 items-center justify-center border border-violet-400/35 bg-primary/18 text-violet-200">

@@ -12,6 +12,7 @@ import {
   isWebCodecsSupported,
   optimizeVideoInBrowser,
   probeVideoMetadataFast,
+  recordDeviceEncodeSpeed,
   recordUploadThroughput,
   shouldOptimizeVideoInBrowser,
   shouldStreamOptimizeInBrowser,
@@ -51,6 +52,10 @@ export interface UploadProgressEvent {
   label: string;
   /** True while the user can skip on-device transcoding and upload the raw file. */
   canSkipDeviceOptimization: boolean;
+  /** True when streaming fMP4 chunks live while GPU is encoding. */
+  streamingLive?: boolean;
+  /** Live smoothed upload transfer speed in bytes/sec (when uploading). */
+  speedBps?: number;
   originalSizeBytes: number;
   uploadSizeBytes: number;
   uploadedBytes: number;
@@ -75,6 +80,10 @@ export interface UploadMediaOptions {
   originalSizeBytesOverride?: number;
   /** Optional cap on parallel proxy chunk workers (used by batch coordinator to share bandwidth). */
   maxChunkConcurrency?: number;
+  /** Optional catalog track ID to run zero-RTT inline acoustic sync inside raw upload finalize. */
+  syncTrackId?: string | null;
+  /** Fires the exact millisecond all payload bytes finish uploading (before server finalize/sync). */
+  onBytesUploaded?: () => void;
   vault?: {
     tags?: string[];
     energyLevel?: string;
@@ -1218,8 +1227,10 @@ async function tryOneShotProxyUpload<TResult>(params: {
   purpose: UploadPurpose;
   clientDurationSec?: number;
   optimizedOnDevice: boolean;
+  syncTrackId?: string | null;
   vault?: UploadMediaOptions["vault"];
   signal: AbortSignal;
+  onBytesUploaded?: () => void;
   emit: (
     stage: UploadStage,
     stagePct: number,
@@ -1227,7 +1238,17 @@ async function tryOneShotProxyUpload<TResult>(params: {
     extra?: { uploadSizeBytes?: number; uploadedBytes?: number },
   ) => void;
 }): Promise<{ handled: true; result: TResult } | { handled: false }> {
-  const { file, purpose, clientDurationSec, optimizedOnDevice, vault, signal, emit } = params;
+  const {
+    file,
+    purpose,
+    clientDurationSec,
+    optimizedOnDevice,
+    syncTrackId,
+    vault,
+    signal,
+    onBytesUploaded,
+    emit,
+  } = params;
   if (file.size > ONESHOT_UPLOAD_MAX_BYTES) {
     return { handled: false };
   }
@@ -1238,6 +1259,7 @@ async function tryOneShotProxyUpload<TResult>(params: {
     mimeType: file.type,
     clientDurationSec: clientDurationSec ?? null,
     optimizedOnDevice,
+    ...(purpose === "raw" && syncTrackId ? { syncTrackId } : {}),
     ...(purpose === "vault" && vault ? { vault } : {}),
   });
 
@@ -1289,6 +1311,7 @@ async function tryOneShotProxyUpload<TResult>(params: {
   }
 
   recordUploadThroughput(payload.size, Date.now() - startMs);
+  onBytesUploaded?.();
   emit("uploading", 100, "Uploading (100%)...", {
     uploadSizeBytes: file.size,
     uploadedBytes: file.size,
@@ -1321,16 +1344,19 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
   file: File;
   purpose: Exclude<UploadPurpose, "master" | "direct">;
   clientDurationSec?: number;
+  syncTrackId?: string | null;
   vault?: UploadMediaOptions["vault"];
   cancelSignal: AbortSignal;
   skipSignal: AbortSignal;
   maxChunkConcurrency: number;
+  onBytesUploaded?: () => void;
   emit: (
     stage: UploadStage,
     stagePct: number,
     label: string,
     extra?: {
       canSkipDeviceOptimization?: boolean;
+      streamingLive?: boolean;
       uploadSizeBytes?: number;
       uploadedBytes?: number;
     },
@@ -1340,10 +1366,12 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
     file,
     purpose,
     clientDurationSec,
+    syncTrackId,
     vault,
     cancelSignal,
     skipSignal,
     maxChunkConcurrency,
+    onBytesUploaded,
     emit,
   } = params;
 
@@ -1375,6 +1403,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
           mimeType: "video/mp4",
           clientDurationSec: clientDurationSec ?? null,
           optimizedOnDevice: true,
+          ...(purpose === "raw" && syncTrackId ? { syncTrackId } : {}),
           ...(purpose === "vault" && vault ? { vault } : {}),
         }),
       },
@@ -1395,6 +1424,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
 
     emit("optimizing_device", 0, "Optimizing & uploading live (0%)...", {
       canSkipDeviceOptimization: true,
+      streamingLive: true,
     });
 
     // Bounded parallel chunk uploader fed directly by the Web Worker StreamTarget
@@ -1453,6 +1483,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
                     `Optimizing & uploading live (${encodePct}% • ${formatUploadBytes(uploadedBytes)} sent)...`,
                     {
                       canSkipDeviceOptimization: true,
+                      streamingLive: true,
                       uploadedBytes,
                     },
                   );
@@ -1482,6 +1513,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
       }
     };
 
+    const streamEncodeStart = Date.now();
     const outcome = await streamOptimizeVideoInBrowser(file, purpose, {
       signal: streamAbort.signal,
       chunkSize: STREAMING_ENCODE_CHUNK_BYTES,
@@ -1500,6 +1532,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
             : `Optimizing & uploading live (${pct}%)...`,
           {
             canSkipDeviceOptimization: true,
+            streamingLive: true,
             uploadedBytes,
           },
         );
@@ -1512,6 +1545,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
       if (uploadId) abortRemoteSession(uploadId, uploadToken);
       return { handled: false };
     }
+    recordDeviceEncodeSpeed(outcome.durationSec ?? clientDurationSec, Date.now() - streamEncodeStart);
 
     // Drain any final in-flight chunks
     if (activeUploads > 0 || queue.length > 0) {
@@ -1532,6 +1566,7 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
       return { handled: false };
     }
 
+    onBytesUploaded?.();
     emit("finalizing", 100, "Finalizing upload...", {
       uploadSizeBytes: outcome.totalSize,
       uploadedBytes: outcome.totalSize,
@@ -1792,25 +1827,56 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
   };
   onController?.(controller);
 
+  let lastSpeedSampleMs = 0;
+  let lastSpeedSampleBytes = 0;
+  let smoothedSpeedBps = 0;
+
   const emit = (
     stage: UploadStage,
     stagePct: number,
     label: string,
     extra?: {
       canSkipDeviceOptimization?: boolean;
+      streamingLive?: boolean;
       uploadSizeBytes?: number;
       uploadedBytes?: number;
     },
   ) => {
+    const uploadedBytes = extra?.uploadedBytes ?? 0;
+    const now = Date.now();
+    if ((stage === "uploading" || extra?.streamingLive) && uploadedBytes > lastSpeedSampleBytes) {
+      if (lastSpeedSampleMs > 0) {
+        const dtSec = (now - lastSpeedSampleMs) / 1000;
+        if (dtSec >= 0.15) {
+          const instantBps = (uploadedBytes - lastSpeedSampleBytes) / dtSec;
+          smoothedSpeedBps =
+            smoothedSpeedBps > 0 ? smoothedSpeedBps * 0.65 + instantBps * 0.35 : instantBps;
+          lastSpeedSampleMs = now;
+          lastSpeedSampleBytes = uploadedBytes;
+        }
+      } else {
+        lastSpeedSampleMs = now;
+        lastSpeedSampleBytes = uploadedBytes;
+      }
+    }
     onProgress?.({
       stage,
       stagePct: Math.max(0, Math.min(100, Math.round(stagePct))),
       label,
       canSkipDeviceOptimization: extra?.canSkipDeviceOptimization ?? false,
+      streamingLive: extra?.streamingLive ?? false,
+      speedBps: stage === "uploading" || extra?.streamingLive ? smoothedSpeedBps : 0,
       originalSizeBytes: reportedOriginalSize,
       uploadSizeBytes: extra?.uploadSizeBytes ?? file.size,
-      uploadedBytes: extra?.uploadedBytes ?? 0,
+      uploadedBytes,
     });
+  };
+
+  let bytesUploadedNotified = false;
+  const notifyBytesUploaded = () => {
+    if (bytesUploadedNotified) return;
+    bytesUploadedNotified = true;
+    options.onBytesUploaded?.();
   };
 
   try {
@@ -1856,10 +1922,12 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
             file,
             purpose,
             clientDurationSec,
+            syncTrackId: options.syncTrackId,
             vault: options.vault,
             cancelSignal: cancelController.signal,
             skipSignal: skipController.signal,
             maxChunkConcurrency: proxyConcurrency,
+            onBytesUploaded: notifyBytesUploaded,
             emit,
           });
           if (streamed.handled) {
@@ -1878,6 +1946,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           const abortOpt = () => optController.abort();
           cancelController.signal.addEventListener("abort", abortOpt, { once: true });
           skipController.signal.addEventListener("abort", abortOpt, { once: true });
+          const encodeStartMs = Date.now();
 
           try {
             const outcome = await optimizeVideoInBrowser(file, purpose, {
@@ -1894,6 +1963,10 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
               clientDurationSec = outcome.durationSec;
             }
             if (outcome.optimized) {
+              recordDeviceEncodeSpeed(
+                outcome.durationSec ?? clientDurationSec,
+                Date.now() - encodeStartMs,
+              );
               uploadFile = outcome.file;
               optimizedOnDevice = true;
             }
@@ -1923,21 +1996,25 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       emit,
     });
     if (directAttempt.handled) {
+      notifyBytesUploaded();
       return directAttempt.result;
     }
 
-    // 1B. Single-Request Atomic Fast Path for <= 12 MB Proxy Uploads (1 HTTP RTT!)
+    // 1B. Single-Request Atomic Fast Path for <= 16 MB Proxy Uploads (1 HTTP RTT!)
     if (uploadFile.size <= ONESHOT_UPLOAD_MAX_BYTES) {
       const oneShot = await tryOneShotProxyUpload<TResult>({
         file: uploadFile,
         purpose,
         clientDurationSec,
         optimizedOnDevice,
+        syncTrackId: options.syncTrackId,
         vault: options.vault,
         signal: cancelController.signal,
+        onBytesUploaded: notifyBytesUploaded,
         emit,
       });
       if (oneShot.handled) {
+        notifyBytesUploaded();
         return oneShot.result;
       }
     }
@@ -1962,6 +2039,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           mimeType: uploadFile.type,
           clientDurationSec: clientDurationSec ?? null,
           optimizedOnDevice,
+          ...(purpose === "raw" && options.syncTrackId ? { syncTrackId: options.syncTrackId } : {}),
           ...(purpose === "vault" && options.vault ? { vault: options.vault } : {}),
         }),
       },
@@ -2048,6 +2126,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       });
       if (bgProxy.handled) {
         uploadId = null;
+        notifyBytesUploaded();
         return bgProxy.result;
       }
     } catch (err) {
@@ -2076,6 +2155,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       });
       if (swProxy.handled) {
         uploadId = null;
+        notifyBytesUploaded();
         return swProxy.result;
       }
     } catch (err) {
@@ -2329,6 +2409,9 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         }
       }
     }
+
+    // All payload bytes are now persisted on the server — release any batch uplink slot immediately!
+    notifyBytesUploaded();
 
     // 3. Finalize (idempotent; retried automatically on transient network/5xx errors)
     emit("finalizing", 100, "Finalizing upload...", {
