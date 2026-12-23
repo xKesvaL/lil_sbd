@@ -51,6 +51,7 @@ import {
   type UploadController,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
+import { type StagedUploadFile, stageFilesForBatchUpload } from "#/lib/file-staging";
 import {
   formatUploadBytes,
   MAX_VIDEO_DURATION_SEC,
@@ -726,18 +727,26 @@ export function BrollVaultTab({
     let failed = 0;
     let cancelled = false;
     const perFileResults: Array<{ name: string; ok: boolean; error?: string }> = [];
+    let stagedFiles: StagedUploadFile[] = [];
 
     try {
-      for (let i = 0; i < videoFiles.length; i++) {
+      if (videoFiles.length > 1) {
+        setUploadProgressText(`Preparing ${videoFiles.length} clips for batch upload...`);
+        setUploadSubtext("Locking queued files so mobile browsers keep access between clips...");
+      }
+      stagedFiles = await stageFilesForBatchUpload(videoFiles);
+
+      for (let i = 0; i < stagedFiles.length; i++) {
         if (abortController.signal.aborted) {
           cancelled = true;
           break;
         }
-        const file = videoFiles[i]!;
+        const staged = stagedFiles[i]!;
+        const file = staged.file;
         const prefix =
-          videoFiles.length > 1
-            ? `${i + 1}/${videoFiles.length} ${file.name}`
-            : file.name;
+          stagedFiles.length > 1
+            ? `${i + 1}/${stagedFiles.length} ${staged.originalName}`
+            : staged.originalName;
         setUploadProgressPct(0);
         setUploadProgressText(`${prefix} — Checking video...`);
 
@@ -776,7 +785,7 @@ export function BrollVaultTab({
             },
           });
           uploaded++;
-          perFileResults.push({ name: file.name, ok: true });
+          perFileResults.push({ name: staged.originalName, ok: true });
         } catch (err) {
           if (isUploadAbortError(err)) {
             cancelled = true;
@@ -784,10 +793,12 @@ export function BrollVaultTab({
           }
           failed++;
           perFileResults.push({
-            name: file.name,
+            name: staged.originalName,
             ok: false,
             error: err instanceof Error ? err.message : "Upload failed",
           });
+        } finally {
+          await staged.cleanup();
         }
         setUploadResults([...perFileResults]);
       }
@@ -808,6 +819,7 @@ export function BrollVaultTab({
         toast.error(perFileResults[0]?.error || "Vault upload failed");
       }
     } finally {
+      await Promise.all(stagedFiles.map((s) => s.cleanup()));
       uploadAbortRef.current = null;
       uploadControllerRef.current = null;
       if (uploaded > 0) {

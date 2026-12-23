@@ -97,6 +97,7 @@ import {
   type UploadProgressEvent,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
+import { type StagedUploadFile, stageFilesForBatchUpload } from "#/lib/file-staging";
 import {
   formatUploadBytes,
   MAX_VIDEO_DURATION_SEC,
@@ -3343,7 +3344,15 @@ export function CreateReviewTab({
       }
     };
 
+    let stagedFiles: StagedUploadFile[] = [];
+
     try {
+      if (videoFiles.length > 1) {
+        setUploadCountText(`Preparing ${videoFiles.length} clips for batch upload...`);
+        setUploadStageSubtext("Locking queued files so mobile browsers keep access between clips...");
+      }
+      stagedFiles = await stageFilesForBatchUpload(videoFiles);
+
       if (useAutoEdit && selectedTrack) {
         const uploadedTakes: Array<{
           storageKey: string;
@@ -3355,29 +3364,35 @@ export function CreateReviewTab({
           fps?: number | null;
         }> = [];
 
-        for (let i = 0; i < videoFiles.length; i++) {
-          const file = videoFiles[i]!;
+        for (let i = 0; i < stagedFiles.length; i++) {
+          const staged = stagedFiles[i]!;
+          const file = staged.file;
           const prefix =
-            videoFiles.length > 1
-              ? `Take ${i + 1}/${videoFiles.length}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${file.name}`
-              : file.name;
+            stagedFiles.length > 1
+              ? `Take ${i + 1}/${stagedFiles.length}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${staged.originalName}`
+              : staged.originalName;
           setUploadProgressPct(0);
           setUploadCountText(`${prefix} — Checking video...`);
-          const json = await uploadMediaWithOptimization<RawUploadApiResult>({
-            file,
-            purpose: "raw",
-            signal: abortController.signal,
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: bindProgress(prefix),
-          });
+          let json: RawUploadApiResult;
+          try {
+            json = await uploadMediaWithOptimization<RawUploadApiResult>({
+              file,
+              purpose: "raw",
+              signal: abortController.signal,
+              onController: (ctrl) => {
+                uploadControllerRef.current = ctrl;
+              },
+              onProgress: bindProgress(prefix),
+            });
+          } finally {
+            await staged.cleanup();
+          }
           if (!json?.storageKey) {
-            throw new Error(`Failed to upload clip ${file.name}`);
+            throw new Error(`Failed to upload clip ${staged.originalName}`);
           }
           uploadedTakes.push({
             storageKey: json.storageKey,
-            fileName: json.fileName || file.name,
+            fileName: json.fileName || staged.originalName,
             sizeBytes: json.sizeBytes ?? file.size,
             durationSec: json.durationSec ?? null,
             width: json.width ?? null,
@@ -3444,26 +3459,32 @@ export function CreateReviewTab({
         return;
       }
 
-      for (let i = 0; i < videoFiles.length; i++) {
-        const file = videoFiles[i]!;
+      for (let i = 0; i < stagedFiles.length; i++) {
+        const staged = stagedFiles[i]!;
+        const file = staged.file;
         const prefix =
-          videoFiles.length > 1
-            ? `${i + 1}/${videoFiles.length} ${file.name}`
-            : file.name;
+          stagedFiles.length > 1
+            ? `${i + 1}/${stagedFiles.length} ${staged.originalName}`
+            : staged.originalName;
         setUploadProgressPct(0);
         setUploadCountText(`${prefix} — Checking video...`);
 
-        const json = await uploadMediaWithOptimization<DirectUploadApiResult>({
-          file,
-          purpose: "direct",
-          signal: abortController.signal,
-          onController: (ctrl) => {
-            uploadControllerRef.current = ctrl;
-          },
-          onProgress: bindProgress(prefix),
-        });
+        let json: DirectUploadApiResult;
+        try {
+          json = await uploadMediaWithOptimization<DirectUploadApiResult>({
+            file,
+            purpose: "direct",
+            signal: abortController.signal,
+            onController: (ctrl) => {
+              uploadControllerRef.current = ctrl;
+            },
+            onProgress: bindProgress(prefix),
+          });
+        } finally {
+          await staged.cleanup();
+        }
         if (!json?.videoUrl) {
-          throw new Error(`Failed to upload ${file.name}`);
+          throw new Error(`Failed to upload ${staged.originalName}`);
         }
 
         await createAutopilotDraftServerFn({
@@ -3473,7 +3494,7 @@ export function CreateReviewTab({
             creatorNotes: creatorTopicNote.trim() || undefined,
             useAiCopy: useCreatorAiCopy,
             videoUrl: json.videoUrl,
-            videoFileName: json.videoFileName || file.name,
+            videoFileName: json.videoFileName || staged.originalName,
             videoSizeBytes: json.videoSizeBytes ?? file.size,
             platforms: selectedPlatforms,
             editMode: "manual",
@@ -3497,6 +3518,7 @@ export function CreateReviewTab({
         toast.error(err instanceof Error ? err.message : "Upload failed");
       }
     } finally {
+      await Promise.all(stagedFiles.map((s) => s.cleanup()));
       uploadAbortRef.current = null;
       uploadControllerRef.current = null;
       if (createdCount > 0) {

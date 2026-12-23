@@ -418,4 +418,103 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(existsSync(dir)).toBe(false);
     });
   });
+
+  describe("parallel / Background Fetch chunk uploads & service worker", () => {
+    it("merges out-of-order chunks losslessly and blocks finalization when gaps remain", async () => {
+      const wavPath = join(fixturesDir, "fixture-parallel.wav");
+      runFfmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-ar", "48000", wavPath]);
+      const wavBytes = new Uint8Array(readFileSync(wavPath));
+      const mid1 = Math.floor(wavBytes.byteLength / 3);
+      const mid2 = Math.floor((wavBytes.byteLength * 2) / 3);
+
+      const { uploadId } = initUploadSession("user-a", {
+        purpose: "master",
+        fileName: "bg-fetch-master.wav",
+        totalSize: wavBytes.byteLength,
+        mimeType: "audio/wav",
+      });
+
+      // Upload chunk 3 first, then chunk 1 (leaving a middle gap)
+      const c3 = await appendUploadChunk("user-a", uploadId, mid2, wavBytes.subarray(mid2), {
+        allowOutOfOrder: true,
+      });
+      expect(c3.complete).toBe(false);
+
+      const c1 = await appendUploadChunk("user-a", uploadId, 0, wavBytes.subarray(0, mid1), {
+        allowOutOfOrder: true,
+      });
+      expect(c1.complete).toBe(false);
+
+      // Finalizing with a missing middle range must reject with 400
+      await expect(finalizeUploadSession("user-a", uploadId)).rejects.toMatchObject({
+        status: 400,
+      });
+
+      // Fill the middle gap (including idempotent duplicate of chunk 3)
+      await appendUploadChunk("user-a", uploadId, mid2, wavBytes.subarray(mid2), {
+        allowOutOfOrder: true,
+      });
+      const c2 = await appendUploadChunk("user-a", uploadId, mid1, wavBytes.subarray(mid1, mid2), {
+        allowOutOfOrder: true,
+      });
+      expect(c2.complete).toBe(true);
+      expect(c2.receivedBytes).toBe(wavBytes.byteLength);
+
+      const finalized = await finalizeUploadSession("user-a", uploadId);
+      expect(finalized.status).toBe("ready");
+      if (finalized.status !== "ready") throw new Error("Expected ready");
+      const result = finalized.result as MasterUploadResult;
+      const storedBytes = new Uint8Array(readFileSync(resolveLocalMediaPath(result.masterAudioPath)));
+      expect(Buffer.compare(Buffer.from(storedBytes), Buffer.from(wavBytes))).toBe(0);
+    });
+
+    it("ships a syntactically valid Service Worker at public/sw.js", () => {
+      const swPath = join(process.cwd(), "public", "sw.js");
+      expect(existsSync(swPath)).toBe(true);
+      const swSource = readFileSync(swPath, "utf8");
+      expect(swSource).toContain("backgroundfetchsuccess");
+      expect(swSource).toContain("SW_START_UPLOAD");
+      // Verify valid JavaScript syntax without executing SW globals
+      expect(() => new Function(swSource)).not.toThrow();
+    });
+
+    it("ignores idle abandoned uploading sessions older than 10 minutes when enforcing concurrency limits", () => {
+      const staleUser = "user-stale-429-test";
+      const createdIds: string[] = [];
+      for (let i = 0; i < 24; i++) {
+        const { uploadId } = initUploadSession(staleUser, {
+          purpose: "raw",
+          fileName: `stale-${i}.mp4`,
+          totalSize: 1024,
+        });
+        createdIds.push(uploadId);
+      }
+
+      // 25th active session within 10 minutes still hits 429
+      expect(() =>
+        initUploadSession(staleUser, {
+          purpose: "raw",
+          fileName: "overflow.mp4",
+          totalSize: 1024,
+        }),
+      ).toThrowError(/Too many uploads in progress/);
+
+      // Backdate one session's meta.json updatedAt by 15 minutes so it is treated as abandoned
+      const metaFile = join(getUploadStagingRoot(), createdIds[0]!, "meta.json");
+      const meta = JSON.parse(readFileSync(metaFile, "utf8")) as { updatedAt: string };
+      meta.updatedAt = new Date(Date.now() - 15 * 60_000).toISOString();
+      spawnSync("node", [
+        "-e",
+        `require("node:fs").writeFileSync(${JSON.stringify(metaFile)}, ${JSON.stringify(JSON.stringify(meta))})`,
+      ]);
+
+      // New upload succeeds immediately without phantom 429
+      const fresh = initUploadSession(staleUser, {
+        purpose: "raw",
+        fileName: "fresh-after-stale.mp4",
+        totalSize: 1024,
+      });
+      expect(fresh.uploadId).toBeTruthy();
+    });
+  });
 });

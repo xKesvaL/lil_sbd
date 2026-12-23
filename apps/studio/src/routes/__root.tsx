@@ -10,11 +10,13 @@ import {
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
+import { useEffect } from "react";
 import { getPublicSiteOrigin } from "@lilsbd/catalog/urls";
 import { Button, buttonVariants } from "@lilsbd/ui/components/button";
 import { Toaster } from "@lilsbd/ui/components/sonner";
 import { TooltipProvider } from "@lilsbd/ui/components/tooltip";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { registerStudioServiceWorker } from "#/lib/background-upload";
 import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import appCss from "../styles.css?url";
 
@@ -123,6 +125,10 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {
+  useEffect(() => {
+    void registerStudioServiceWorker();
+  }, []);
+
   return (
     <html lang="en" className="dark">
       <head>

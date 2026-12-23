@@ -1,4 +1,13 @@
 import {
+  acquireUploadWakeLock,
+  type BackgroundUploadJobSnapshot,
+  tryRunBackgroundFetchDirectS3Upload,
+  tryRunBackgroundFetchProxyUpload,
+  tryRunServiceWorkerDirectS3Upload,
+  tryRunServiceWorkerProxyUpload,
+} from "#/lib/background-upload";
+import { LocalFileReadError, readChunkBlobSafely } from "#/lib/file-staging";
+import {
   isWebCodecsSupported,
   optimizeVideoInBrowser,
   probeBrowserVideoMetadata,
@@ -196,6 +205,7 @@ export async function clearUploadCheckpoint(fingerprint: string): Promise<void> 
 
 async function tryDirectS3MultipartUpload<TResult>(params: {
   file: File;
+  originalSizeBytes: number;
   purpose: UploadPurpose;
   clientDurationSec?: number | null;
   vault?: UploadMediaOptions["vault"];
@@ -207,8 +217,21 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
     extra?: { canSkip?: boolean; uploadSizeBytes?: number; uploadedBytes?: number },
   ) => void;
 }): Promise<{ handled: true; result: TResult } | { handled: false }> {
-  const { file, purpose, clientDurationSec, vault, signal, emit } = params;
+  const { file, originalSizeBytes, purpose, clientDurationSec, vault, signal, emit } = params;
   const fingerprint = buildUploadFingerprint(file, purpose);
+
+  const emitFromSw = (snap: BackgroundUploadJobSnapshot) => {
+    const mappedStage: UploadStage =
+      snap.stage === "finalizing"
+        ? "finalizing"
+        : snap.stage === "optimizing_server"
+          ? "optimizing_server"
+          : "uploading";
+    emit(mappedStage, snap.stagePct, snap.label, {
+      uploadSizeBytes: snap.totalSize,
+      uploadedBytes: snap.uploadedBytes,
+    });
+  };
 
   let checkpoint = await loadUploadCheckpoint(fingerprint);
   let objectId: string;
@@ -306,6 +329,48 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
   const remainingQueue = parts.filter((p) => !completedParts[p.partNumber]);
   let cursor = 0;
 
+  // Tier 1 (OS Background Fetch) & Tier 2 (Service Worker) for Direct S3/R2
+  if (Object.keys(completedParts).length === 0) {
+    const bgS3 = await tryRunBackgroundFetchDirectS3Upload<TResult>({
+      file,
+      originalSizeBytes,
+      purpose,
+      objectId,
+      s3UploadId: uploadId,
+      storageKey,
+      partSize,
+      parts,
+      clientDurationSec,
+      vault,
+      signal,
+      onSnapshot: emitFromSw,
+    });
+    if (bgS3.handled) {
+      await clearUploadCheckpoint(fingerprint);
+      return bgS3;
+    }
+  }
+
+  const swS3 = await tryRunServiceWorkerDirectS3Upload<TResult>({
+    file,
+    originalSizeBytes,
+    purpose,
+    objectId,
+    s3UploadId: uploadId,
+    storageKey,
+    partSize,
+    parts,
+    completedParts,
+    clientDurationSec,
+    vault,
+    signal,
+    onSnapshot: emitFromSw,
+  });
+  if (swS3.handled) {
+    await clearUploadCheckpoint(fingerprint);
+    return swS3;
+  }
+
   try {
     const worker = async () => {
       while (true) {
@@ -315,7 +380,7 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
         const part = remainingQueue[myIndex]!;
         const start = (part.partNumber - 1) * partSize;
         const end = Math.min(file.size, start + partSize);
-        const blob = file.slice(start, end);
+        const blob = await readChunkBlobSafely(file.slice(start, end));
 
         let etag: string | null = null;
         let attempt = 0;
@@ -493,6 +558,60 @@ function isBrowserOffline(): boolean {
   return typeof navigator !== "undefined" && navigator.onLine === false;
 }
 
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.visibilityState === "hidden";
+}
+
+function waitForPageVisible(signal: AbortSignal, onHidden?: () => void): Promise<void> {
+  if (!isDocumentHidden()) return Promise.resolve();
+  onHidden?.();
+
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(makeAbortError());
+      return;
+    }
+
+    const cleanup = () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("pageshow", onFocus);
+      }
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const onVisible = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onVisibility = () => {
+      if (!isDocumentHidden()) onVisible();
+    };
+
+    const onFocus = () => {
+      if (!isDocumentHidden()) onVisible();
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(makeAbortError());
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus);
+      window.addEventListener("pageshow", onFocus);
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function waitForOnline(signal: AbortSignal, onOffline?: () => void): Promise<void> {
   if (!isBrowserOffline()) return Promise.resolve();
   onOffline?.();
@@ -573,7 +692,7 @@ async function fetchJsonWithRetry<T extends Record<string, unknown>>(
     maxRetries: number;
     timeoutMs: number;
     fallbackError: string;
-    onRetry?: (attempt: number, maxRetries: number) => void;
+    onRetry?: (attempt: number, maxRetries: number, reason: { status: number | null; message: string }) => void;
     onOffline?: () => void;
   },
 ): Promise<{ status: number; ok: boolean; body: T }> {
@@ -583,6 +702,9 @@ async function fetchJsonWithRetry<T extends Record<string, unknown>>(
     await waitForOnline(options.signal, options.onOffline);
     if (options.signal.aborted) throw makeAbortError();
 
+    let failureStatus: number | null = null;
+    let failureMessage = options.fallbackError;
+
     try {
       const res = await fetchWithTimeout(url, init, options.signal, options.timeoutMs);
       const body = (await res.json().catch(() => ({}))) as T;
@@ -590,17 +712,35 @@ async function fetchJsonWithRetry<T extends Record<string, unknown>>(
       if (res.ok || !isRetryableStatus(res.status) || attempt >= options.maxRetries) {
         return { status: res.status, ok: res.ok, body };
       }
+      failureStatus = res.status;
+      failureMessage =
+        typeof body.error === "string" && body.error
+          ? body.error
+          : `HTTP ${res.status}`;
     } catch (err) {
       if (isUploadAbortError(err) || options.signal.aborted) throw makeAbortError();
+      failureMessage = err instanceof Error ? err.message : options.fallbackError;
       if (attempt >= options.maxRetries) {
         throw err instanceof Error ? err : new Error(options.fallbackError);
       }
     }
 
     attempt++;
-    options.onRetry?.(attempt, options.maxRetries);
+    if (typeof console !== "undefined") {
+      console.warn("[studio-upload] request retry", {
+        url,
+        attempt,
+        status: failureStatus,
+        message: failureMessage,
+      });
+    }
+    options.onRetry?.(attempt, options.maxRetries, {
+      status: failureStatus,
+      message: failureMessage,
+    });
     await waitForOnline(options.signal, options.onOffline);
-    await sleep(computeBackoffMs(attempt), options.signal);
+    const delayMs = attempt === 1 && failureStatus === null ? 350 : computeBackoffMs(attempt);
+    await sleep(delayMs, options.signal);
   }
 }
 
@@ -789,6 +929,19 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
   const cancelController = new AbortController();
   const skipController = new AbortController();
   let uploadId: string | null = null;
+  const releaseWakeLock = acquireUploadWakeLock();
+
+  // Track when the browser tab goes to the background so foreground fallback pauses
+  // gracefully instead of misreporting mobile app-switching as "Connection unstable".
+  let lastHiddenAtMs = isDocumentHidden() ? Date.now() : 0;
+  const onPageVisibilityChange = () => {
+    if (isDocumentHidden()) {
+      lastHiddenAtMs = Date.now();
+    }
+  };
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onPageVisibilityChange);
+  }
 
   const onExternalAbort = () => {
     cancelController.abort();
@@ -903,10 +1056,11 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       uploadedBytes: 0,
     });
 
-    // 1A. Prefer Direct-to-R2/S3 Parallel Multipart Upload (with IndexedDB checkpoint resume)
+    // 1A. Prefer Direct-to-R2/S3 Parallel Multipart Upload (with Background Fetch / SW / IndexedDB resume)
     // whenever R2/S3 is configured on the server; falls back seamlessly to proxy chunked upload on local NVMe.
     const directAttempt = await tryDirectS3MultipartUpload<TResult>({
       file: uploadFile,
+      originalSizeBytes: file.size,
       purpose,
       clientDurationSec,
       vault: options.vault,
@@ -944,8 +1098,16 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         maxRetries: MAX_INIT_RETRIES,
         timeoutMs: 30_000,
         fallbackError: "Could not start upload",
-        onRetry: (attempt, maxRetries) => {
-          emit("uploading", 0, `Connection unstable — starting upload (${attempt}/${maxRetries})...`, {
+        onRetry: (attempt, maxRetries, reason) => {
+          // Quietly recover from a single stale keep-alive reset without flashing a false alarm
+          if (attempt === 1 && reason.status === null) return;
+          const label =
+            reason.status === 429
+              ? `Server busy (429) — retrying (${attempt}/${maxRetries})...`
+              : reason.status && reason.status >= 500
+                ? `Server hiccup (${reason.status}) — retrying (${attempt}/${maxRetries})...`
+                : `Reconnecting — starting upload (${attempt}/${maxRetries})...`;
+          emit("uploading", 0, label, {
             uploadSizeBytes: uploadFile.size,
             uploadedBytes: 0,
           });
@@ -985,7 +1147,74 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
 
     const sessionUrl = `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
 
-    // 2. Stream sequential adaptive chunks with stall watchdog, retries & offset reconciliation
+    const emitFromSwSnapshot = (snap: BackgroundUploadJobSnapshot) => {
+      const mappedStage: UploadStage =
+        snap.stage === "finalizing"
+          ? "finalizing"
+          : snap.stage === "optimizing_server"
+            ? "optimizing_server"
+            : "uploading";
+      emit(mappedStage, snap.stagePct, snap.label, {
+        uploadSizeBytes: snap.totalSize,
+        uploadedBytes: snap.uploadedBytes,
+      });
+    };
+
+    // 1C. Tier 1: OS-level Background Fetch API (Chrome/Edge Android & Desktop).
+    // Transfers survive switching apps, locking the phone, or closing the tab.
+    try {
+      const bgProxy = await tryRunBackgroundFetchProxyUpload<TResult>({
+        file: uploadFile,
+        originalSizeBytes: file.size,
+        purpose,
+        uploadId,
+        clientDurationSec,
+        optimizedOnDevice,
+        vault: options.vault,
+        signal: cancelController.signal,
+        onSnapshot: emitFromSwSnapshot,
+      });
+      if (bgProxy.handled) {
+        uploadId = null;
+        return bgProxy.result;
+      }
+    } catch (err) {
+      if (isUploadAbortError(err) || cancelController.signal.aborted) {
+        uploadId = null; // Already aborted by SW cancellation handler
+      }
+      throw err;
+    }
+
+    // 1D. Tier 2: Service Worker-managed chunked upload persisted in IndexedDB.
+    // Survives in-app navigation and auto-resumes from exact byte offset on return.
+    try {
+      const swProxy = await tryRunServiceWorkerProxyUpload<TResult>({
+        file: uploadFile,
+        originalSizeBytes: file.size,
+        purpose,
+        uploadId,
+        chunkSize: currentChunkSize,
+        minChunkSize,
+        maxChunkSize: maxAdaptiveChunkSize,
+        clientDurationSec,
+        optimizedOnDevice,
+        vault: options.vault,
+        signal: cancelController.signal,
+        onSnapshot: emitFromSwSnapshot,
+      });
+      if (swProxy.handled) {
+        uploadId = null;
+        return swProxy.result;
+      }
+    } catch (err) {
+      if (isUploadAbortError(err) || cancelController.signal.aborted) {
+        uploadId = null; // Already aborted by SW cancellation handler
+      }
+      throw err;
+    }
+
+    // 2. Tier 3 Foreground Fallback: Stream sequential adaptive chunks with stall watchdog,
+    // visibility-aware background pause/resume, retries & offset reconciliation
     let offset = 0;
     let highWaterBytes = 0;
 
@@ -1001,6 +1230,12 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           99,
           Math.round((Math.max(offset, highWaterBytes) / uploadFile.size) * 100),
         );
+        await waitForPageVisible(cancelController.signal, () => {
+          emit("uploading", currentPct, "Paused in background — resumes automatically...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+        });
         await waitForOnline(cancelController.signal, () => {
           emit("uploading", currentPct, "Offline — waiting for connection...", {
             uploadSizeBytes: uploadFile.size,
@@ -1009,10 +1244,14 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         });
 
         const end = Math.min(offset + currentChunkSize, uploadFile.size);
-        const chunk = uploadFile.slice(offset, end);
+        // Materialize the chunk bytes into memory before XHR so Chromium never fires a spurious
+        // `net::ERR_UPLOAD_FILE_CHANGED` on mobile photo-picker handles, and so unreadable local
+        // files throw `LocalFileReadError` immediately instead of retrying as "Connection unstable".
+        const chunk = await readChunkBlobSafely(uploadFile.slice(offset, end));
         const wasFullChunk = chunk.size === currentChunkSize;
         const attemptStartMs = Date.now();
         let lastFailureError: Error | null = null;
+        let lastFailureStatus: number | null = null;
         let nonRetryableError: Error | null = null;
 
         try {
@@ -1066,6 +1305,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
             typeof res.body?.error === "string"
               ? res.body.error
               : `Upload failed (${res.status})`;
+          lastFailureStatus = res.status;
           if (!isRetryableStatus(res.status)) {
             nonRetryableError = new Error(serverMsg);
           } else {
@@ -1073,11 +1313,55 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           }
         } catch (err) {
           if (isUploadAbortError(err) || cancelController.signal.aborted) throw makeAbortError();
+          if (err instanceof LocalFileReadError) throw err;
           lastFailureError = err instanceof Error ? err : new Error("Network error while uploading chunk");
         }
 
         if (nonRetryableError) {
           throw nonRetryableError;
+        }
+
+        // If the browser suspended/dropped the socket because the user switched to another app,
+        // wait until the tab returns without shrinking chunk size, burning retries, or blaming
+        // the network with a false "Connection unstable" banner.
+        const interruptedByBackground =
+          isDocumentHidden() || (lastHiddenAtMs > 0 && lastHiddenAtMs >= attemptStartMs);
+        if (interruptedByBackground) {
+          const pausedPct = Math.min(
+            99,
+            Math.round((Math.max(offset, highWaterBytes) / uploadFile.size) * 100),
+          );
+          emit("uploading", pausedPct, "Paused in background — resuming automatically...", {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+          await waitForPageVisible(cancelController.signal);
+          await waitForOnline(cancelController.signal, () => {
+            emit("uploading", pausedPct, "Offline — waiting for connection...", {
+              uploadSizeBytes: uploadFile.size,
+              uploadedBytes: offset,
+            });
+          });
+          const resumedRemote = await reconcileRemoteOffset(sessionUrl, cancelController.signal);
+          if (resumedRemote !== null && resumedRemote > offset) {
+            offset = resumedRemote;
+            highWaterBytes = Math.max(highWaterBytes, offset);
+            const pct =
+              offset >= uploadFile.size
+                ? 100
+                : Math.min(99, Math.round((offset / uploadFile.size) * 100));
+            emit("uploading", pct, `Resuming upload (${pct}%)...`, {
+              uploadSizeBytes: uploadFile.size,
+              uploadedBytes: offset,
+            });
+            chunkSent = true;
+            continue;
+          }
+          emit("uploading", pausedPct, `Resuming upload (${pausedPct}%)...`, {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: offset,
+          });
+          continue;
         }
 
         // Shrink chunk size so slow or flaky connections succeed on the next attempt
@@ -1110,19 +1394,36 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         }
 
         attempt++;
+        if (typeof console !== "undefined") {
+          console.warn("[studio-upload] chunk retry", {
+            attempt,
+            offset,
+            chunkSize: currentChunkSize,
+            status: lastFailureStatus,
+            message: lastFailureError?.message,
+          });
+        }
+
         const retryPct = Math.min(
           99,
           Math.round((Math.max(offset, highWaterBytes) / uploadFile.size) * 100),
         );
-        emit(
-          "uploading",
-          retryPct,
-          `Connection unstable — retrying (${attempt}/${MAX_CHUNK_RETRIES})...`,
-          {
+
+        // Give a single stale keep-alive socket reset a quick silent retry (350ms) before
+        // flashing a warning label — especially common right after a previous upload finishes.
+        const isFirstQuickSocketReset = attempt === 1 && lastFailureStatus === null;
+        if (!isFirstQuickSocketReset) {
+          const retryLabel =
+            lastFailureStatus === 429
+              ? `Server busy (429) — retrying (${attempt}/${MAX_CHUNK_RETRIES})...`
+              : lastFailureStatus && lastFailureStatus >= 500
+                ? `Server hiccup (${lastFailureStatus}) — retrying (${attempt}/${MAX_CHUNK_RETRIES})...`
+                : `Reconnecting — retrying (${attempt}/${MAX_CHUNK_RETRIES})...`;
+          emit("uploading", retryPct, retryLabel, {
             uploadSizeBytes: uploadFile.size,
             uploadedBytes: offset,
-          },
-        );
+          });
+        }
 
         await waitForOnline(cancelController.signal, () => {
           emit("uploading", retryPct, "Offline — waiting for connection...", {
@@ -1130,7 +1431,10 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
             uploadedBytes: offset,
           });
         });
-        await sleep(computeBackoffMs(attempt), cancelController.signal);
+        await sleep(
+          isFirstQuickSocketReset ? 350 : computeBackoffMs(attempt),
+          cancelController.signal,
+        );
       }
     }
 
@@ -1153,16 +1457,16 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         maxRetries: MAX_FINALIZE_RETRIES,
         timeoutMs: FINALIZE_TIMEOUT_MS,
         fallbackError: "Could not finish upload",
-        onRetry: (attempt, maxRetries) => {
-          emit(
-            "finalizing",
-            100,
-            `Connection unstable — retrying finalization (${attempt}/${maxRetries})...`,
-            {
-              uploadSizeBytes: uploadFile.size,
-              uploadedBytes: uploadFile.size,
-            },
-          );
+        onRetry: (attempt, maxRetries, reason) => {
+          if (attempt === 1 && reason.status === null) return;
+          const label =
+            reason.status && reason.status >= 500
+              ? `Server hiccup (${reason.status}) — retrying finalization (${attempt}/${maxRetries})...`
+              : `Reconnecting — retrying finalization (${attempt}/${maxRetries})...`;
+          emit("finalizing", 100, label, {
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: uploadFile.size,
+          });
         },
         onOffline: () => {
           emit("finalizing", 100, "Offline — waiting to finish upload...", {
@@ -1264,6 +1568,10 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     }
     throw err;
   } finally {
+    releaseWakeLock();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onPageVisibilityChange);
+    }
     options.signal?.removeEventListener("abort", onExternalAbort);
   }
 }

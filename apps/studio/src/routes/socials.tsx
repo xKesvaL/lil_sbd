@@ -34,7 +34,7 @@ import {
   useRouter,
   useRouterState,
 } from "@tanstack/react-router";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { getPublicSiteOrigin } from "@lilsbd/catalog/urls";
 import { signOut } from "@lilsbd/auth/client";
@@ -79,6 +79,7 @@ import {
 import { Textarea } from "@lilsbd/ui/components/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@lilsbd/ui/components/tooltip";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { BackgroundUploadTray } from "#/containers/socials/background-upload-tray";
 import {
   formatRelativeTime,
   PLATFORM_META,
@@ -405,6 +406,10 @@ function SocialAutopilotStudioLayout() {
       // ignore
     }
   };
+
+  const handleBackgroundUploadCompleted = useCallback(() => {
+    void router.invalidate();
+  }, [router]);
 
   const handleSignOut = async () => {
     setIsSigningOut(true);
@@ -1578,6 +1583,9 @@ function SocialAutopilotStudioLayout() {
           }
         }}
       />
+
+      {/* Persistent Service Worker / Background Fetch Upload Tray */}
+      <BackgroundUploadTray onUploadCompleted={handleBackgroundUploadCompleted} />
 
       {/* Unsaved-Changes Route Navigation Blocker */}
       <ConfirmActionDialog

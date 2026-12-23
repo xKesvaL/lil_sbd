@@ -61,6 +61,8 @@ export interface UploadSessionMeta {
   mimeType: string;
   totalSize: number;
   receivedBytes: number;
+  /** Merged half-open byte intervals `[start, end)` written to `payload.part`. */
+  receivedRanges?: Array<[number, number]>;
   status: UploadSessionStatus;
   progressPct: number | null;
   clientDurationSec: number | null;
@@ -115,6 +117,7 @@ export interface UploadStatusResponse {
   status: UploadSessionStatus;
   progressPct: number | null;
   receivedBytes: number;
+  receivedRanges?: Array<[number, number]>;
   totalSize: number;
   result?: unknown;
   error?: string;
@@ -137,7 +140,8 @@ export class UploadError extends Error {
 // ============================================================================
 
 const UPLOAD_ID_PATTERN = /^[a-f0-9-]{36}$/;
-const MAX_ACTIVE_SESSIONS_PER_USER = 12;
+const MAX_ACTIVE_SESSIONS_PER_USER = 24;
+const ACTIVE_UPLOAD_IDLE_WINDOW_MS = 10 * 60_000;
 const NORMALIZE_TIMEOUT_MS = 30 * 60_000;
 const PROGRESS_WRITE_INTERVAL_MS = 1000;
 
@@ -393,12 +397,23 @@ export interface InitUploadInput {
 
 function countActiveSessionsForUser(userId: string): number {
   const root = getUploadStagingRoot();
+  const staleCutoffMs = Date.now() - ACTIVE_UPLOAD_IDLE_WINDOW_MS;
   let count = 0;
   for (const entry of readdirSync(root)) {
     if (!UPLOAD_ID_PATTERN.test(entry)) continue;
     const meta = readMeta(entry);
-    if (meta?.userId === userId && (meta.status === "uploading" || meta.status === "processing")) {
+    if (!meta || meta.userId !== userId) continue;
+    if (meta.status === "processing") {
       count++;
+      continue;
+    }
+    if (meta.status === "uploading") {
+      // Ignore abandoned mobile upload sessions that have had zero chunk activity for >10 min
+      // so interrupted retries never trigger phantom HTTP 429 limits.
+      const updatedMs = Date.parse(meta.updatedAt || meta.createdAt || "");
+      if (isUploadSessionBusy(entry) || !Number.isFinite(updatedMs) || updatedMs >= staleCutoffMs) {
+        count++;
+      }
     }
   }
   return count;
@@ -493,6 +508,7 @@ export function initUploadSession(
     mimeType: typeof input.mimeType === "string" ? input.mimeType.slice(0, 100) : "",
     totalSize,
     receivedBytes: 0,
+    receivedRanges: [],
     status: "uploading",
     progressPct: null,
     clientDurationSec,
@@ -514,12 +530,63 @@ export function initUploadSession(
   };
 }
 
+function getNormalizedRanges(meta: UploadSessionMeta): Array<[number, number]> {
+  if (Array.isArray(meta.receivedRanges)) {
+    return meta.receivedRanges.map(([s, e]) => [s, e]);
+  }
+  return meta.receivedBytes > 0 ? [[0, meta.receivedBytes]] : [];
+}
+
+function mergeByteRanges(
+  existing: Array<[number, number]>,
+  start: number,
+  end: number,
+): Array<[number, number]> {
+  const sorted = [...existing, [start, end] as [number, number]].sort((a, b) => a[0] - b[0]);
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of sorted) {
+    if (e <= s) continue;
+    const prev = merged[merged.length - 1];
+    if (!prev || s > prev[1]) {
+      merged.push([s, e]);
+    } else if (e > prev[1]) {
+      prev[1] = e;
+    }
+  }
+  return merged;
+}
+
+function countBytesInRanges(ranges: Array<[number, number]>): number {
+  let total = 0;
+  for (const [s, e] of ranges) total += Math.max(0, e - s);
+  return total;
+}
+
+function isRangeCovered(ranges: Array<[number, number]>, start: number, end: number): boolean {
+  return ranges.some(([s, e]) => s <= start && e >= end);
+}
+
+function contiguousBytesFromZero(ranges: Array<[number, number]>): number {
+  const first = ranges[0];
+  return first && first[0] === 0 ? first[1] : 0;
+}
+
+function isFileComplete(ranges: Array<[number, number]>, totalSize: number): boolean {
+  return ranges.length === 1 && ranges[0]![0] === 0 && ranges[0]![1] === totalSize;
+}
+
 export async function appendUploadChunk(
   userId: string,
   uploadId: string,
   offset: number,
   chunk: Uint8Array,
-): Promise<{ receivedBytes: number; totalSize: number; complete: boolean }> {
+  options?: { allowOutOfOrder?: boolean },
+): Promise<{
+  receivedBytes: number;
+  receivedRanges: Array<[number, number]>;
+  totalSize: number;
+  complete: boolean;
+}> {
   assertUploadId(uploadId);
   return withSessionLock(uploadId, async () => {
     const meta = loadOwnedSession(userId, uploadId);
@@ -538,18 +605,27 @@ export async function appendUploadChunk(
       throw new UploadError(413, "Chunk too large");
     }
 
+    const endOffset = offset + chunk.byteLength;
+    const ranges = getNormalizedRanges(meta);
+
     // Idempotent retry: this exact chunk was already persisted (response got lost).
-    if (offset < meta.receivedBytes && offset + chunk.byteLength <= meta.receivedBytes) {
+    if (isRangeCovered(ranges, offset, endOffset)) {
       return {
         receivedBytes: meta.receivedBytes,
+        receivedRanges: ranges,
         totalSize: meta.totalSize,
-        complete: meta.receivedBytes === meta.totalSize,
+        complete: isFileComplete(ranges, meta.totalSize),
       };
     }
-    if (offset !== meta.receivedBytes) {
-      throw new UploadError(409, "Chunk offset mismatch", { receivedBytes: meta.receivedBytes });
+
+    if (!options?.allowOutOfOrder) {
+      const contiguous = contiguousBytesFromZero(ranges);
+      if (offset !== contiguous) {
+        throw new UploadError(409, "Chunk offset mismatch", { receivedBytes: contiguous });
+      }
     }
-    if (offset + chunk.byteLength > meta.totalSize) {
+
+    if (endOffset > meta.totalSize) {
       throw new UploadError(400, "Chunk exceeds declared file size");
     }
 
@@ -560,12 +636,15 @@ export async function appendUploadChunk(
       await handle.close();
     }
 
-    meta.receivedBytes = offset + chunk.byteLength;
+    const nextRanges = mergeByteRanges(ranges, offset, endOffset);
+    meta.receivedRanges = nextRanges;
+    meta.receivedBytes = countBytesInRanges(nextRanges);
     writeMeta(meta);
     return {
       receivedBytes: meta.receivedBytes,
+      receivedRanges: nextRanges,
       totalSize: meta.totalSize,
-      complete: meta.receivedBytes === meta.totalSize,
+      complete: isFileComplete(nextRanges, meta.totalSize),
     };
   });
 }
@@ -876,7 +955,8 @@ export async function finalizeUploadSession(
     if (meta.status !== "uploading") {
       throw new UploadError(409, meta.error || "Upload is no longer active");
     }
-    if (meta.receivedBytes !== meta.totalSize) {
+    const ranges = getNormalizedRanges(meta);
+    if (meta.receivedBytes !== meta.totalSize || !isFileComplete(ranges, meta.totalSize)) {
       throw new UploadError(400, "Upload is incomplete", {
         receivedBytes: meta.receivedBytes,
         totalSize: meta.totalSize,
@@ -976,6 +1056,7 @@ export function getUploadSessionStatus(userId: string, uploadId: string): Upload
     status: meta.status,
     progressPct: meta.progressPct,
     receivedBytes: meta.receivedBytes,
+    receivedRanges: getNormalizedRanges(meta),
     totalSize: meta.totalSize,
     ...(meta.status === "ready" ? { result: meta.result } : {}),
     ...(meta.error ? { error: meta.error } : {}),

@@ -306,4 +306,189 @@ describe("chunked uploader resilience", () => {
     expect(res.masterAudioPath).toBe("masters/slow.wav");
     expect(putCall).toBe(2);
   });
+
+  it("pauses cleanly without 'Connection unstable' when the tab is backgrounded and resumes on return", async () => {
+    let putCalls = 0;
+    let visibilityState: DocumentVisibilityState = "visible";
+    const labels: string[] = [];
+
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibilityState,
+    });
+
+    try {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (url === "/api/socials/uploads/init" && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              uploadId: "22c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+              chunkSize: 256 * 1024,
+              minChunkSize: 256 * 1024,
+              maxChunkSize: 8 * 1024 * 1024,
+            }),
+            { status: 201 },
+          );
+        }
+        if (url.startsWith("/api/socials/uploads/") && method === "GET") {
+          return new Response(JSON.stringify({ status: "uploading", receivedBytes: 0 }), {
+            status: 200,
+          });
+        }
+        if (url.startsWith("/api/socials/uploads/") && method === "POST") {
+          return new Response(
+            JSON.stringify({ status: "ready", result: { masterAudioPath: "masters/bg.wav" } }),
+            { status: 200 },
+          );
+        }
+        return new Response("Not found", { status: 404 });
+      }) as typeof fetch;
+
+      class BackgroundInterruptedXHR implements MockXhrInstance {
+        method = "";
+        url = "";
+        headers: Record<string, string> = {};
+        timeout = 0;
+        status = 0;
+        responseText = "";
+        aborted = false;
+        body: Blob | null = null;
+        upload: MockXhrInstance["upload"] = { onprogress: null, onload: null };
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        ontimeout: (() => void) | null = null;
+        onabort: (() => void) | null = null;
+
+        open(method: string, url: string) {
+          this.method = method;
+          this.url = url;
+        }
+        setRequestHeader(name: string, value: string) {
+          this.headers[name.toLowerCase()] = value;
+        }
+        abort() {
+          this.aborted = true;
+          this.onabort?.();
+        }
+        send(body: Blob) {
+          this.body = body;
+          putCalls++;
+          if (putCalls === 1) {
+            // Simulate user switching apps on their phone, causing OS to drop socket
+            setTimeout(() => {
+              visibilityState = "hidden";
+              document.dispatchEvent(new Event("visibilitychange"));
+              this.onerror?.();
+              // User returns to the Studio app 1 minute later
+              setTimeout(() => {
+                visibilityState = "visible";
+                document.dispatchEvent(new Event("visibilitychange"));
+              }, 60_000);
+            }, 50);
+            return;
+          }
+          setTimeout(() => {
+            this.status = 200;
+            this.responseText = JSON.stringify({
+              receivedBytes: body.size,
+              complete: true,
+            });
+            this.onload?.();
+          }, 50);
+        }
+      }
+
+      globalThis.XMLHttpRequest = BackgroundInterruptedXHR as unknown as typeof XMLHttpRequest;
+
+      const file = new File([new Uint8Array(256 * 1024)], "bg.wav", { type: "audio/wav" });
+      const uploadPromise = uploadMediaWithOptimization<{ masterAudioPath: string }>({
+        file,
+        purpose: "master",
+        onProgress: (ev) => labels.push(ev.label),
+      });
+
+      await vi.runAllTimersAsync();
+      const res = await uploadPromise;
+      expect(res.masterAudioPath).toBe("masters/bg.wav");
+      expect(putCalls).toBe(2);
+      expect(labels.some((l) => l.includes("Paused in background"))).toBe(true);
+      expect(labels.some((l) => l.includes("Connection unstable"))).toBe(false);
+    } finally {
+      if (visibilityDescriptor) {
+        Object.defineProperty(document, "visibilityState", visibilityDescriptor);
+      } else {
+        delete (document as { visibilityState?: unknown }).visibilityState;
+      }
+    }
+  });
+
+  it("fails immediately with a clear error when a mobile file handle expires instead of retrying as unstable connection", async () => {
+    let putCalls = 0;
+    const labels: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/socials/uploads/init" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            uploadId: "33c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+            chunkSize: 256 * 1024,
+            minChunkSize: 256 * 1024,
+            maxChunkSize: 8 * 1024 * 1024,
+          }),
+          { status: 201 },
+        );
+      }
+      return new Response(null, { status: 204 });
+    }) as typeof fetch;
+
+    class NeverReachedXHR implements MockXhrInstance {
+      method = "";
+      url = "";
+      headers: Record<string, string> = {};
+      timeout = 0;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      body: Blob | null = null;
+      upload: MockXhrInstance["upload"] = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      abort() {}
+      send() {
+        putCalls++;
+      }
+    }
+
+    globalThis.XMLHttpRequest = NeverReachedXHR as unknown as typeof XMLHttpRequest;
+
+    const expiredFile = new File([new Uint8Array(64 * 1024)], "clip-2.wav", { type: "audio/wav" });
+    vi.spyOn(expiredFile, "slice").mockImplementation(
+      () =>
+        ({
+          size: 64 * 1024,
+          arrayBuffer: () =>
+            Promise.reject(new DOMException("The requested file could not be read", "NotReadableError")),
+        }) as unknown as Blob,
+    );
+
+    await expect(
+      uploadMediaWithOptimization({
+        file: expiredFile,
+        purpose: "master",
+        onProgress: (ev) => labels.push(ev.label),
+      }),
+    ).rejects.toThrowError(/closed access to this video/i);
+
+    expect(putCalls).toBe(0);
+    expect(labels.some((l) => l.includes("Connection unstable") || l.includes("retrying"))).toBe(false);
+  });
 });

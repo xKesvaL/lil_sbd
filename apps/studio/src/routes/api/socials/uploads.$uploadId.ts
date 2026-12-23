@@ -48,13 +48,24 @@ export const Route = createFileRoute("/api/socials/uploads/$uploadId")({
             return Response.json({ error: "Chunk too large" }, { status: 413 });
           }
           const offset = Number(request.headers.get("x-chunk-offset"));
+          const allowOutOfOrder =
+            request.headers.get("x-chunk-mode")?.trim().toLowerCase() === "parallel";
           let chunk: Uint8Array;
           try {
             chunk = await readStreamWithLimit(request.body, MAX_UPLOAD_CHUNK_BYTES);
-          } catch {
-            return Response.json({ error: "Chunk too large" }, { status: 413 });
+          } catch (readErr) {
+            const msg = readErr instanceof Error ? readErr.message : "";
+            if (msg.includes("exceeds maximum allowed size")) {
+              return Response.json({ error: "Chunk too large" }, { status: 413 });
+            }
+            return Response.json(
+              { error: "Upload stream interrupted before chunk finished" },
+              { status: 408 },
+            );
           }
-          const res = await appendUploadChunk(userId, params.uploadId, offset, chunk);
+          const res = await appendUploadChunk(userId, params.uploadId, offset, chunk, {
+            allowOutOfOrder,
+          });
           return Response.json(res);
         } catch (err) {
           return uploadErrorToResponse(err, "Chunk upload failed");
