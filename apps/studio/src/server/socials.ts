@@ -1,5 +1,16 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
+import {
+  approveReviewPostInputSchema,
+  createAutoEditPostInputSchema,
+  createAutopilotDraftInputSchema,
+  createContentPackInputSchema,
+  previewSyncRawClipsInputSchema,
+  rerenderPostInputSchema,
+  setPostCoverFrameInputSchema,
+  updateReviewPostInputSchema,
+  updateTrackAudioMetadataInputSchema,
+} from "./socials.schemas";
 import type {
   BrollEnergyLevel,
   BrollVibeTag,
@@ -160,22 +171,7 @@ export const sendWeeklyDigestNowServerFn = createServerFn({ method: "POST" })
   });
 
 export const createAutopilotDraftServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      catalogItemId: z.string().nullable().optional(),
-      contentMode: z.enum(["music", "creator_brand"]).optional(),
-      creatorNotes: z.string().max(600).optional(),
-      useAiCopy: z.boolean().optional(),
-      title: z.string().optional(),
-      videoUrl: z.string().min(1),
-      videoFileName: z.string().nullable().optional(),
-      videoSizeBytes: z.number().int().nullable().optional(),
-      caption: z.string().optional(),
-      hashtags: z.array(z.string()).optional(),
-      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
-      editMode: z.enum(["single_take", "multi_take", "manual"]).optional(),
-    }),
-  )
+  .validator(createAutopilotDraftInputSchema)
   .handler(async ({ data }) => {
     const { createAutopilotDraftImpl } = await import("./socials.server");
     return createAutopilotDraftImpl({
@@ -186,12 +182,7 @@ export const createAutopilotDraftServerFn = createServerFn({ method: "POST" })
   });
 
 export const approveReviewPostServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string(),
-      scheduledFor: z.string().nullable().optional(),
-    }),
-  )
+  .validator(approveReviewPostInputSchema)
   .handler(async ({ data }) => {
     const { approveReviewPostImpl } = await import("./socials.server");
     return approveReviewPostImpl(data);
@@ -205,44 +196,7 @@ export const approveAllReviewPostsServerFn = createServerFn({ method: "POST" }).
 );
 
 export const updateReviewPostServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string(),
-      title: z.string().optional(),
-      caption: z.string().optional(),
-      onScreenHook: z.string().optional(),
-      hashtags: z.array(z.string()).optional(),
-      platformCopy: z
-        .object({
-          youtube_shorts: z
-            .object({
-              title: z.string().max(100).optional(),
-              description: z.string().max(900).optional(),
-            })
-            .optional(),
-          instagram_reels: z
-            .object({
-              caption: z.string().max(600).optional(),
-              hashtags: z.array(z.string()).optional(),
-            })
-            .optional(),
-          tiktok: z
-            .object({
-              caption: z.string().max(400).optional(),
-              hashtags: z.array(z.string()).optional(),
-            })
-            .optional(),
-        })
-        .optional(),
-      autoFirstComment: z.boolean().optional(),
-      firstCommentText: z.string().max(400).optional(),
-      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
-      catalogItemId: z.string().nullable().optional(),
-      scheduledFor: z.string().nullable().optional(),
-      reviewStatus: z.enum(["needs_review", "approved"]).optional(),
-      autoPublish: z.boolean().optional(),
-    }),
-  )
+  .validator(updateReviewPostInputSchema)
   .handler(async ({ data }) => {
     const { updateReviewPostImpl } = await import("./socials.server");
     return updateReviewPostImpl({
@@ -265,34 +219,8 @@ export const retryFailedPublishServerFn = createServerFn({ method: "POST" })
     return retryFailedPublishImpl(data);
   });
 
-const rawClipInputSchema = z.object({
-  storageKey: z.string().min(1),
-  fileName: z.string().min(1),
-  sizeBytes: z.number().int().min(0),
-  durationSec: z.number().nullable().optional(),
-  width: z.number().int().nullable().optional(),
-  height: z.number().int().nullable().optional(),
-  fps: z.number().nullable().optional(),
-  detectedOffsetSec: z.number().min(0).nullable().optional(),
-  syncConfidence: z.number().min(0).max(1).nullable().optional(),
-});
-
 export const createAutoEditPostServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      catalogItemId: z.string().min(1),
-      existingPostId: z.string().min(1).optional(),
-      rawClip: rawClipInputSchema.optional(),
-      rawClips: z.array(rawClipInputSchema).min(1).max(6).optional(),
-      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
-      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
-      burnHookOverlay: z.boolean().optional(),
-      hookOverlayText: z.string().optional(),
-      fullAutopilot: z.boolean().optional(),
-      overrideMasterStartSec: z.number().min(0).optional(),
-      overrideDurationSec: z.number().min(3).max(45).optional(),
-    }),
-  )
+  .validator(createAutoEditPostInputSchema)
   .handler(async ({ data }) => {
     const { createAutoEditPostImpl } = await import("./socials.server");
     return createAutoEditPostImpl({
@@ -302,18 +230,7 @@ export const createAutoEditPostServerFn = createServerFn({ method: "POST" })
   });
 
 export const createContentPackServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      catalogItemId: z.string().min(1),
-      rawClips: z.array(rawClipInputSchema).min(1).max(6),
-      packCount: z.union([z.literal("auto"), z.number().int().min(2).max(8)]).default("auto"),
-      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
-      platforms: z.array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"])).optional(),
-      burnHookOverlay: z.boolean().optional(),
-      hookOverlayText: z.string().optional(),
-      fullAutopilot: z.boolean().optional(),
-    }),
-  )
+  .validator(createContentPackInputSchema)
   .handler(async ({ data }) => {
     const { createContentPackImpl } = await import("./socials.server");
     return createContentPackImpl({
@@ -323,44 +240,14 @@ export const createContentPackServerFn = createServerFn({ method: "POST" })
   });
 
 export const previewSyncRawClipsServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      catalogItemId: z.string().min(1),
-      clips: z
-        .array(
-          z.object({
-            storageKey: z.string().min(1),
-            durationSec: z.number().nullable().optional(),
-          }),
-        )
-        .min(1)
-        .max(6),
-    }),
-  )
+  .validator(previewSyncRawClipsInputSchema)
   .handler(async ({ data }) => {
     const { previewSyncRawClipsImpl } = await import("./socials.server");
     return previewSyncRawClipsImpl(data);
   });
 
 export const rerenderPostServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string().min(1),
-      preset: z.enum(["subtle", "punchy", "hard"]).optional(),
-      colorGrade: z
-        .enum(["clean_natural", "midnight_purple", "club_tungsten", "raw_hard"])
-        .optional(),
-      overrideOffsetSec: z.number().optional(),
-      overrideClipOffsets: z.record(z.string(), z.number().min(0).max(3600)).optional(),
-      overrideMasterStartSec: z.number().optional(),
-      overrideDurationSec: z.number().min(3).max(45).optional(),
-      audioHeadroomDb: z.number().min(-6).max(0).optional(),
-      burnHookOverlay: z.boolean().optional(),
-      hookOverlayText: z.string().optional(),
-      forceResync: z.boolean().optional(),
-      variationSeed: z.number().int().optional(),
-    }),
-  )
+  .validator(rerenderPostInputSchema)
   .handler(async ({ data }) => {
     const { rerenderPostImpl } = await import("./socials.server");
     return rerenderPostImpl(data);
@@ -547,26 +434,7 @@ export const analyzeAllCatalogTracksServerFn = createServerFn({ method: "POST" }
   });
 
 export const updateTrackAudioMetadataServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      catalogItemId: z.string().min(1),
-      bpm: z.number().int().min(60).max(350).optional(),
-      bpmLocked: z.boolean().optional(),
-      addMarker: z
-        .object({
-          kind: z.enum(["drop", "highlight", "kick_switch", "kickroll"]),
-          dropImpactSec: z.number().min(0).max(3600),
-          label: z.string().max(48).optional(),
-        })
-        .optional(),
-      removeMarkerIndex: z.number().int().min(0).optional(),
-      removeMarkerId: z.string().optional(),
-      promotePreDropId: z.string().optional(),
-      promotePreDropIndex: z.number().int().min(0).optional(),
-      removePreDropId: z.string().optional(),
-      removePreDropIndex: z.number().int().min(0).optional(),
-    }),
-  )
+  .validator(updateTrackAudioMetadataInputSchema)
   .handler(async ({ data }) => {
     const { updateTrackAudioMetadataImpl } = await import("./socials.server");
     return updateTrackAudioMetadataImpl(data);
@@ -1008,13 +876,7 @@ export const extractPostCoverCandidatesServerFn = createServerFn({ method: "POST
   });
 
 export const setPostCoverFrameServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string().min(1),
-      offsetSec: z.number().min(0),
-      titleText: z.string().max(80).optional(),
-    }),
-  )
+  .validator(setPostCoverFrameInputSchema)
   .handler(async ({ data }) => {
     const { setPostCoverFrameImpl } = await import("./socials.server");
     return setPostCoverFrameImpl(data);

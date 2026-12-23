@@ -23,8 +23,11 @@ export function hasRemoteDatabaseUrl(): boolean {
 }
 
 function createDatabaseConnection(): DrizzleDb {
-  // Always isolate Vitest runs in memory so tests never touch remote/dev Postgres or lock .data/pglite
-  if (process.env.VITEST && process.env.TEST_USE_REMOTE_DB !== "true") {
+  // Always isolate Vitest and E2E in-memory runs so tests never touch remote/dev Postgres or lock .data/pglite
+  if (
+    (process.env.VITEST || process.env.PGLITE_IN_MEMORY === "true") &&
+    process.env.TEST_USE_REMOTE_DB !== "true"
+  ) {
     const pglite = new PGlite();
     return drizzlePglite(pglite, { schema }) as unknown as DrizzleDb;
   }

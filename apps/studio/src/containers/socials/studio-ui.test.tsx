@@ -9,12 +9,55 @@ import type {
 } from "@lilsbd/db/schema";
 import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import type { BatchUploadController, BatchUploadSnapshot } from "#/lib/batch-upload-pipeline";
+import {
+  approveReviewPostInputSchema,
+  createAutoEditPostInputSchema,
+  createAutopilotDraftInputSchema,
+  createContentPackInputSchema,
+  previewSyncRawClipsInputSchema,
+  rerenderPostInputSchema,
+  updateReviewPostInputSchema,
+} from "#/server/socials.schemas";
 
 const mockRunReadinessProbes = vi.fn();
 const mockGeneratePromoStory = vi.fn();
 const mockGenerateRollout = vi.fn();
 const mockListStoredMedia = vi.fn();
 const mockDeleteStoredMedia = vi.fn();
+const mockRunPipelinedBatchUpload = vi.fn();
+
+const mockCreateContentPack = vi.fn(async (input: { data: unknown }) => {
+  const parsed = createContentPackInputSchema.parse(input.data);
+  return { postIds: parsed.rawClips.map((_, i) => `pack-post-${i + 1}`), count: 3 };
+});
+const mockCreateAutoEditPost = vi.fn(async (input: { data: unknown }) => {
+  createAutoEditPostInputSchema.parse(input.data);
+  return { postId: "auto-post-1" };
+});
+const mockCreateAutopilotDraft = vi.fn(async (input: { data: unknown }) => {
+  createAutopilotDraftInputSchema.parse(input.data);
+  return { postId: "draft-post-1" };
+});
+const mockApproveReviewPost = vi.fn(async (input: { data: unknown }) => {
+  approveReviewPostInputSchema.parse(input.data);
+  return { scheduledFor: new Date().toISOString() };
+});
+const mockUpdateReviewPost = vi.fn(async (input: { data: unknown }) => {
+  updateReviewPostInputSchema.parse(input.data);
+  return { ok: true };
+});
+const mockPreviewSyncRawClips = vi.fn(async (input: { data: unknown }) => {
+  previewSyncRawClipsInputSchema.parse(input.data);
+  return { trackAnalysis: null, results: [] };
+});
+const mockRerenderPost = vi.fn(async (input: { data: unknown }) => {
+  rerenderPostInputSchema.parse(input.data);
+  return { ok: true };
+});
+
+vi.mock("#/lib/batch-upload-pipeline", () => ({
+  runPipelinedBatchUpload: (...args: unknown[]) => mockRunPipelinedBatchUpload(...args),
+}));
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({
@@ -36,10 +79,10 @@ vi.mock("#/server/socials", () => ({
   analyzeAllCatalogTracksServerFn: vi.fn(),
   analyzeCatalogTrackServerFn: vi.fn(),
   approveAllReviewPostsServerFn: vi.fn(),
-  approveReviewPostServerFn: vi.fn(),
-  createAutoEditPostServerFn: vi.fn(),
-  createAutopilotDraftServerFn: vi.fn(),
-  createContentPackServerFn: vi.fn(),
+  approveReviewPostServerFn: (input: { data: unknown }) => mockApproveReviewPost(input),
+  createAutoEditPostServerFn: (input: { data: unknown }) => mockCreateAutoEditPost(input),
+  createAutopilotDraftServerFn: (input: { data: unknown }) => mockCreateAutopilotDraft(input),
+  createContentPackServerFn: (input: { data: unknown }) => mockCreateContentPack(input),
   createHashtagPresetServerFn: vi.fn(),
   deleteCampaignServerFn: vi.fn(),
   deleteCatalogItemServerFn: vi.fn(),
@@ -50,11 +93,11 @@ vi.mock("#/server/socials", () => ({
   generatePromoStoryCardServerFn: (...args: unknown[]) => mockGeneratePromoStory(...args),
   generateReleaseCampaignServerFn: (...args: unknown[]) => mockGenerateRollout(...args),
   listStoredMediaServerFn: (...args: unknown[]) => mockListStoredMedia(...args),
-  previewSyncRawClipsServerFn: vi.fn(),
+  previewSyncRawClipsServerFn: (input: { data: unknown }) => mockPreviewSyncRawClips(input),
   publishPostNowServerFn: vi.fn(),
   publishPromoStoryToInstagramServerFn: vi.fn(),
   rebalanceAutopilotQueueServerFn: vi.fn(),
-  rerenderPostServerFn: vi.fn(),
+  rerenderPostServerFn: (input: { data: unknown }) => mockRerenderPost(input),
   rerollPostCopyServerFn: vi.fn(),
   rerollPostEditServerFn: vi.fn(),
   retryFailedPublishServerFn: vi.fn(),
@@ -70,7 +113,7 @@ vi.mock("#/server/socials", () => ({
   updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
   updateHashtagPresetServerFn: vi.fn(),
-  updateReviewPostServerFn: vi.fn(),
+  updateReviewPostServerFn: (input: { data: unknown }) => mockUpdateReviewPost(input),
   updateTrackAudioMetadataServerFn: vi.fn(),
   updateTrackReleaseMetaServerFn: vi.fn(),
   upsertCatalogItemServerFn: vi.fn(),
@@ -891,5 +934,292 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel angle-2-raw.mp4" }));
     expect(controller.cancelItem).toHaveBeenCalledWith("item-2");
+  });
+
+  it("submits 3 videos for a Content Pack when clip #3 has a negative detectedOffsetSec and passes real Zod schema validation", async () => {
+    const mockAnalysis = {
+      version: 3,
+      durationSec: 120,
+      sampleRate: 11025,
+      bpm: 200,
+      beatConfidence: 0.95,
+      firstBeatSec: 0,
+      beatsSec: [],
+      barsSec: [],
+      drops: [
+        {
+          id: "d1",
+          kind: "drop" as const,
+          label: "1st Drop",
+          startSec: 2,
+          endSec: 22,
+          dropImpactSec: 4.5,
+          peakEnergy: 1.0,
+        },
+      ],
+      energyEnvelope: [0.3, 0.8, 1.0, 0.7],
+      envelopeStepSec: 30,
+      analyzedAt: NOW.toISOString(),
+    };
+
+    mockRunPipelinedBatchUpload.mockResolvedValueOnce({
+      cancelled: false,
+      outcomes: [
+        {
+          index: 0,
+          ok: true,
+          originalName: "take-1.mp4",
+          result: {
+            storageKey: "raw/take-1.mp4",
+            fileName: "take-1.mp4",
+            sizeBytes: 1_200_000,
+            durationSec: 20,
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            sync: {
+              offsetSec: 1.5,
+              confidence: 0.92,
+              method: "acoustic_xcorr",
+              audioRmsDb: -18,
+              needsManualSync: false,
+            },
+            trackAnalysis: mockAnalysis,
+          },
+        },
+        {
+          index: 1,
+          ok: true,
+          originalName: "take-2.mp4",
+          result: {
+            storageKey: "raw/take-2.mp4",
+            fileName: "take-2.mp4",
+            sizeBytes: 1_300_000,
+            durationSec: 20,
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            sync: {
+              offsetSec: 0.0,
+              confidence: 0.9,
+              method: "acoustic_xcorr",
+              audioRmsDb: -19,
+              needsManualSync: false,
+            },
+            trackAnalysis: mockAnalysis,
+          },
+        },
+        {
+          index: 2,
+          ok: true,
+          originalName: "take-3-preroll.mp4",
+          result: {
+            storageKey: "raw/take-3-preroll.mp4",
+            fileName: "take-3-preroll.mp4",
+            sizeBytes: 1_500_000,
+            durationSec: 22,
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            sync: {
+              offsetSec: -2.15,
+              confidence: 0.94,
+              method: "acoustic_xcorr",
+              audioRmsDb: -17,
+              needsManualSync: false,
+            },
+            trackAnalysis: mockAnalysis,
+          },
+        },
+      ],
+    });
+
+    const onRefresh = vi.fn(async () => {});
+    const { container } = render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[]}
+        rawClips={[]}
+        brollClips={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={onRefresh}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    // Ensure Content Pack mode is active
+    fireEvent.click(screen.getByRole("button", { name: /Content Pack/i }));
+
+    // Upload 3 video files via hidden file input
+    const fileInput = container.querySelector('input[type="file"][multiple]') as HTMLInputElement;
+    expect(fileInput).toBeTruthy();
+
+    const files = [
+      new File([new Uint8Array(64)], "take-1.mp4", { type: "video/mp4" }),
+      new File([new Uint8Array(64)], "take-2.mp4", { type: "video/mp4" }),
+      new File([new Uint8Array(64)], "take-3-preroll.mp4", { type: "video/mp4" }),
+    ];
+    fireEvent.change(fileInput, { target: { files } });
+
+    await waitFor(() => {
+      expect(mockCreateContentPack).toHaveBeenCalledTimes(1);
+    });
+
+    const submitted = mockCreateContentPack.mock.calls[0]![0] as {
+      data: { rawClips: Array<{ detectedOffsetSec?: number | null }> };
+    };
+    expect(submitted.data.rawClips).toHaveLength(3);
+    expect(submitted.data.rawClips[2]?.detectedOffsetSec).toBe(-2.15);
+    expect(onRefresh).toHaveBeenCalled();
+  });
+
+  it("preserves negative per-angle sync offsets during Quick Tweak re-render and passes real rerenderPostInputSchema", async () => {
+    const multiTakePost: SocialPostRecord = {
+      id: "post-neg-rerender",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "PHONKYZAAG — 1st Drop",
+      status: "ready",
+      reviewStatus: "needs_review",
+      editMode: "multi_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: NOW,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/test-pack.mp4",
+      videoFileName: "test-pack.mp4",
+      videoSizeBytes: 3_000_000,
+      thumbnailUrl: null,
+      autoPublish: false,
+      platformDeliveries: {},
+      editRecipe: {
+        mode: "multi_take",
+        preset: "punchy",
+        colorGrade: "clean_natural",
+        masterStartSec: 2,
+        masterEndSec: 18,
+        audioHeadroomDb: -1.5,
+        burnHookOverlay: false,
+        segments: [],
+        fxEvents: [],
+      },
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Test caption",
+      captionFr: "Test caption",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempohardcore"],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: false,
+        audioSynced: true,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const postClips = [
+      {
+        id: "clip-1",
+        userId: "u-1",
+        workspaceId: "ws-u-1",
+        postId: multiTakePost.id,
+        storageKey: "raw/c1.mp4",
+        fileName: "c1.mp4",
+        sizeBytes: 1_000_000,
+        durationSec: 20,
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        detectedOffsetSec: 1.0,
+        syncConfidence: 0.9,
+        orderIndex: 0,
+        createdAt: NOW,
+      },
+      {
+        id: "clip-neg",
+        userId: "u-1",
+        workspaceId: "ws-u-1",
+        postId: multiTakePost.id,
+        storageKey: "raw/c2-neg.mp4",
+        fileName: "c2-neg.mp4",
+        sizeBytes: 1_000_000,
+        durationSec: 22,
+        width: 1080,
+        height: 1920,
+        fps: 30,
+        detectedOffsetSec: -1.5,
+        syncConfidence: 0.95,
+        orderIndex: 1,
+        createdAt: NOW,
+      },
+    ];
+
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[multiTakePost]}
+        rawClips={postClips}
+        brollClips={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    // Expand Quick Tweak section and trigger Re-Render
+    fireEvent.click(screen.getByRole("button", { name: /Tweak/i }));
+
+    // Nudge Angle 2 negative offset by -.1 -> -1.60 (must NOT clamp to 0!)
+    const angle2Input = screen.getByLabelText("Angle 2 sync offset seconds") as HTMLInputElement;
+    expect(angle2Input.value).toBe("-1.50");
+
+    const minusButtons = screen.getAllByRole("button", { name: "-.1" });
+    fireEvent.click(minusButtons[1]!);
+    expect(angle2Input.value).toBe("-1.60");
+
+    fireEvent.click(screen.getByRole("button", { name: /Apply & Re-Render/i }));
+
+    await waitFor(() => {
+      expect(mockRerenderPost).toHaveBeenCalledTimes(1);
+    });
+
+    const payload = mockRerenderPost.mock.calls[0]![0] as {
+      data: { overrideClipOffsets?: Record<string, number> };
+    };
+    expect(payload.data.overrideClipOffsets?.["clip-neg"]).toBe(-1.6);
   });
 });

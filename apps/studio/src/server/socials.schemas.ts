@@ -1,0 +1,188 @@
+import { z } from "zod";
+
+/**
+ * Shared client-safe Zod input schemas for Studio server functions (`socials.ts`).
+ *
+ * Keeping schemas in a dedicated module with zero server-only imports allows:
+ * 1. `socials.ts` to use them as the single source of truth for `.validator(...)`.
+ * 2. Unit, contract, and mocked UI tests to validate real client payloads against
+ *    the exact production schemas so validation mismatches never reach production.
+ */
+
+/**
+ * Sync offset bounds (`masterTimeSec = rawClipTimeSec + detectedOffsetSec`).
+ * Negative offsets are physically valid whenever a camera starts recording before
+ * `t = 0` of the master track (pre-roll). Downstream video-editor and AI director
+ * modules compute `sourceStartSec = Math.max(0, masterStartSec - detectedOffsetSec)`
+ * to trim pre-roll cleanly.
+ */
+export const MIN_SYNC_OFFSET_SEC = -3600;
+export const MAX_SYNC_OFFSET_SEC = 3600;
+
+export const syncOffsetSchema = z
+  .number()
+  .finite()
+  .min(MIN_SYNC_OFFSET_SEC)
+  .max(MAX_SYNC_OFFSET_SEC);
+
+export const publishablePlatformSchema = z.enum([
+  "instagram_reels",
+  "tiktok",
+  "youtube_shorts",
+]);
+
+export const editPresetSchema = z.enum(["subtle", "punchy", "hard"]);
+
+export const colorGradePresetSchema = z.enum([
+  "clean_natural",
+  "midnight_purple",
+  "club_tungsten",
+  "raw_hard",
+]);
+
+export const rawClipInputSchema = z.object({
+  storageKey: z.string().min(1),
+  fileName: z.string().min(1),
+  sizeBytes: z.number().int().min(0),
+  durationSec: z.number().nullable().optional(),
+  width: z.number().int().nullable().optional(),
+  height: z.number().int().nullable().optional(),
+  fps: z.number().nullable().optional(),
+  detectedOffsetSec: syncOffsetSchema.nullable().optional(),
+  syncConfidence: z.number().min(0).max(1).nullable().optional(),
+});
+
+export const createAutopilotDraftInputSchema = z.object({
+  catalogItemId: z.string().nullable().optional(),
+  contentMode: z.enum(["music", "creator_brand"]).optional(),
+  creatorNotes: z.string().max(600).optional(),
+  useAiCopy: z.boolean().optional(),
+  title: z.string().optional(),
+  videoUrl: z.string().min(1),
+  videoFileName: z.string().nullable().optional(),
+  videoSizeBytes: z.number().int().nullable().optional(),
+  caption: z.string().optional(),
+  hashtags: z.array(z.string()).optional(),
+  platforms: z.array(publishablePlatformSchema).optional(),
+  editMode: z.enum(["single_take", "multi_take", "manual"]).optional(),
+});
+
+export const approveReviewPostInputSchema = z.object({
+  postId: z.string(),
+  scheduledFor: z.string().nullable().optional(),
+});
+
+export const updateReviewPostInputSchema = z.object({
+  postId: z.string(),
+  title: z.string().optional(),
+  caption: z.string().optional(),
+  onScreenHook: z.string().optional(),
+  hashtags: z.array(z.string()).optional(),
+  platformCopy: z
+    .object({
+      youtube_shorts: z
+        .object({
+          title: z.string().max(100).optional(),
+          description: z.string().max(900).optional(),
+        })
+        .optional(),
+      instagram_reels: z
+        .object({
+          caption: z.string().max(600).optional(),
+          hashtags: z.array(z.string()).optional(),
+        })
+        .optional(),
+      tiktok: z
+        .object({
+          caption: z.string().max(400).optional(),
+          hashtags: z.array(z.string()).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+  autoFirstComment: z.boolean().optional(),
+  firstCommentText: z.string().max(400).optional(),
+  platforms: z.array(publishablePlatformSchema).optional(),
+  catalogItemId: z.string().nullable().optional(),
+  scheduledFor: z.string().nullable().optional(),
+  reviewStatus: z.enum(["needs_review", "approved"]).optional(),
+  autoPublish: z.boolean().optional(),
+});
+
+export const createAutoEditPostInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  existingPostId: z.string().min(1).optional(),
+  rawClip: rawClipInputSchema.optional(),
+  rawClips: z.array(rawClipInputSchema).min(1).max(6).optional(),
+  preset: editPresetSchema.optional(),
+  platforms: z.array(publishablePlatformSchema).optional(),
+  burnHookOverlay: z.boolean().optional(),
+  hookOverlayText: z.string().optional(),
+  fullAutopilot: z.boolean().optional(),
+  overrideMasterStartSec: z.number().finite().min(0).optional(),
+  overrideDurationSec: z.number().finite().min(3).max(45).optional(),
+});
+
+export const createContentPackInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  rawClips: z.array(rawClipInputSchema).min(1).max(6),
+  packCount: z.union([z.literal("auto"), z.number().int().min(2).max(8)]).default("auto"),
+  preset: editPresetSchema.optional(),
+  platforms: z.array(publishablePlatformSchema).optional(),
+  burnHookOverlay: z.boolean().optional(),
+  hookOverlayText: z.string().optional(),
+  fullAutopilot: z.boolean().optional(),
+});
+
+export const previewSyncRawClipsInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  clips: z
+    .array(
+      z.object({
+        storageKey: z.string().min(1),
+        durationSec: z.number().nullable().optional(),
+      }),
+    )
+    .min(1)
+    .max(6),
+});
+
+export const rerenderPostInputSchema = z.object({
+  postId: z.string().min(1),
+  preset: editPresetSchema.optional(),
+  colorGrade: colorGradePresetSchema.optional(),
+  overrideOffsetSec: syncOffsetSchema.optional(),
+  overrideClipOffsets: z.record(z.string(), syncOffsetSchema).optional(),
+  overrideMasterStartSec: z.number().finite().min(0).optional(),
+  overrideDurationSec: z.number().finite().min(3).max(45).optional(),
+  audioHeadroomDb: z.number().min(-6).max(0).optional(),
+  burnHookOverlay: z.boolean().optional(),
+  hookOverlayText: z.string().optional(),
+  forceResync: z.boolean().optional(),
+  variationSeed: z.number().int().optional(),
+});
+
+export const updateTrackAudioMetadataInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  bpm: z.number().int().min(60).max(350).optional(),
+  bpmLocked: z.boolean().optional(),
+  addMarker: z
+    .object({
+      kind: z.enum(["drop", "highlight", "kick_switch", "kickroll"]),
+      dropImpactSec: z.number().min(0).max(3600),
+      label: z.string().max(48).optional(),
+    })
+    .optional(),
+  removeMarkerIndex: z.number().int().min(0).optional(),
+  removeMarkerId: z.string().optional(),
+  promotePreDropId: z.string().optional(),
+  promotePreDropIndex: z.number().int().min(0).optional(),
+  removePreDropId: z.string().optional(),
+  removePreDropIndex: z.number().int().min(0).optional(),
+});
+
+export const setPostCoverFrameInputSchema = z.object({
+  postId: z.string().min(1),
+  offsetSec: z.number().min(0),
+  titleText: z.string().max(80).optional(),
+});

@@ -173,10 +173,12 @@ function formatSlot(dateLike?: Date | string | null, timeZone?: string | null): 
 
 function formatSec(sec?: number | null): string {
   if (sec === null || sec === undefined || Number.isNaN(sec)) return "0:00";
-  const s = Math.max(0, Math.round(sec));
+  const rounded = Math.round(sec);
+  const sign = rounded < 0 ? "-" : "";
+  const s = Math.abs(rounded);
   const m = Math.floor(s / 60);
   const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, "0")}`;
+  return `${sign}${m}:${String(rem).padStart(2, "0")}`;
 }
 
 function formatBytes(bytes?: number | null): string {
@@ -372,9 +374,19 @@ function ReviewInboxCard({
     catalogItemId !== (post.catalogItemId ?? "") ||
     scheduledForLocal !== formatStudioInputDateTime(post.scheduledFor, studioTz);
 
+  const hasClipOffsetTweaks = postRawClips.some((c) => {
+    const serverStr =
+      c.detectedOffsetSec !== null && c.detectedOffsetSec !== undefined
+        ? c.detectedOffsetSec.toFixed(2)
+        : "0.00";
+    const localStr = tweakClipOffsets[c.id];
+    return localStr !== undefined && localStr !== serverStr;
+  });
+
   const hasPendingRenderTweaks = Boolean(
     primaryClip &&
       (tweakOffsetSec !== serverOffsetStr ||
+        hasClipOffsetTweaks ||
         tweakStartSec !== serverStartStr ||
         tweakDurationSec !== serverDurStr ||
         burnHookOverlay !== serverBurnHook ||
@@ -548,7 +560,7 @@ function ReviewInboxCard({
           const rawVal = tweakClipOffsets[c.id];
           if (rawVal !== undefined && rawVal.trim() !== "") {
             const num = Number(rawVal);
-            if (Number.isFinite(num) && num >= 0) {
+            if (Number.isFinite(num) && num >= -3600 && num <= 3600) {
               overrideClipOffsets[c.id] = num;
             }
           }
@@ -2092,7 +2104,8 @@ function ReviewInboxCard({
                                   type="button"
                                   onClick={() => {
                                     const cur = Number(valStr) || 0;
-                                    setClipVal(Math.max(0, cur - 0.1).toFixed(2));
+                                    const minClipOffset = -Math.max(300, clip.durationSec ?? 300);
+                                    setClipVal(Math.max(minClipOffset, cur - 0.1).toFixed(2));
                                   }}
                                   className="h-6 cursor-pointer border border-border/75 bg-background/70 px-1.5 font-mono text-[0.65rem] hover:border-violet-400"
                                 >
@@ -2970,7 +2983,7 @@ export function CreateReviewTab({
 
       // Attaching recorded takes directly into an existing rollout draft
       if (recordingForPost) {
-        const minOffset = Math.min(...uploaded.map((u) => u.detectedOffsetSec));
+        const minOffset = Math.max(0, Math.min(...uploaded.map((u) => u.detectedOffsetSec)));
         const minDur = Math.min(...uploaded.map((u) => u.durationSec));
         const preserveExact =
           options.trimMode === "exact" &&
@@ -3027,7 +3040,7 @@ export function CreateReviewTab({
 
       const useMashup = uploaded.length >= 2 && options.behavior === "mashup";
       if (useMashup) {
-        const minOffset = Math.min(...uploaded.map((u) => u.detectedOffsetSec));
+        const minOffset = Math.max(0, Math.min(...uploaded.map((u) => u.detectedOffsetSec)));
         const minDur = Math.min(...uploaded.map((u) => u.durationSec));
         const preserveExact =
           options.trimMode === "exact" &&
@@ -3072,7 +3085,7 @@ export function CreateReviewTab({
               fullAutopilot,
               ...(preserveExact
                 ? {
-                    overrideMasterStartSec: u.detectedOffsetSec,
+                    overrideMasterStartSec: Math.max(0, u.detectedOffsetSec),
                     overrideDurationSec: Math.max(4, Math.min(24, Number(u.durationSec.toFixed(2)))),
                   }
                 : {}),

@@ -23,4 +23,7 @@
 - Keep the dark purple brand direction. Do not casually change identity tokens in `packages/ui/src/styles.css`, especially `--primary` and `--accent`.
 - Use existing `@lilsbd/ui` shadcn/base components before inventing new primitives.
 - Read current files before editing. The user actively changes the homepage structure.
-- Prefer `bun run build` and `bun run test` for validation after meaningful changes.
+- Validation & testing contract:
+  - Define and export Studio server-function Zod schemas in `apps/studio/src/server/socials.schemas.ts` (never leave critical mutation schemas inline-only in `socials.ts`).
+  - Mocked server functions in UI tests (`studio-ui.test.tsx`) MUST parse incoming `data` through the real exported Zod schemas so UI-to-server validation mismatches fail tests immediately.
+  - Run `bun run verify` (`typecheck`, `lint`, `test`, `build`) after meaningful changes, and run `bun run test:e2e` whenever modifying upload, sync, auth, routing, or server-function flows.

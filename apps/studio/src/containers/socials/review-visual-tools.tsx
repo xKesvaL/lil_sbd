@@ -249,7 +249,7 @@ export function WaveformTrimScrubber({
 
   const nudgeOffset = (deltaSec: number) => {
     const base = offsetSec !== null && Number.isFinite(offsetSec) ? offsetSec : clampedStart;
-    onChangeOffsetSec(Number(Math.max(0, base + deltaSec).toFixed(2)));
+    onChangeOffsetSec(Number(Math.max(-3600, Math.min(3600, base + deltaSec)).toFixed(2)));
   };
 
   return (

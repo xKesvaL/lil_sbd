@@ -16,3 +16,6 @@ todos.json
 .data
 .vitest/
 .cache/
+playwright-report/
+test-results/
+blob-report/

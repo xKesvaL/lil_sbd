@@ -35,10 +35,12 @@ export interface StagedSyncClip {
 }
 
 function formatSecPrecise(sec: number): string {
-  const clamped = Math.max(0, Number.isFinite(sec) ? sec : 0);
-  const m = Math.floor(clamped / 60);
-  const rem = clamped - m * 60;
-  return `${m}:${rem < 10 ? "0" : ""}${rem.toFixed(1)}`;
+  const safe = Number.isFinite(sec) ? sec : 0;
+  const sign = safe < -0.049 ? "-" : "";
+  const abs = Math.abs(safe);
+  const m = Math.floor(abs / 60);
+  const rem = abs - m * 60;
+  return `${sign}${m}:${rem < 10 ? "0" : ""}${rem.toFixed(1)}`;
 }
 
 function resolveClientMediaUrl(storageKey: string): string {
@@ -133,18 +135,20 @@ export function PreEditSyncStudio({
     return result.map((v) => Math.max(0.14, Math.min(1, v / maxVal)));
   }, [trackAnalysis.energyEnvelope]);
 
-  // Compute whether multi-angle clips overlap on the master timeline
+  // Compute whether multi-angle clips overlap on the master timeline ([0, totalTrackDur])
   const multiOverlapInfo = useMemo(() => {
     if (clips.length < 2) return null;
     const spans = clips.map((c) => {
       const dur = c.durationSec && c.durationSec > 0 ? c.durationSec : 18;
-      return { start: c.detectedOffsetSec, end: c.detectedOffsetSec + dur };
+      const start = Math.max(0, c.detectedOffsetSec);
+      const end = Math.min(totalTrackDur, c.detectedOffsetSec + dur);
+      return { start, end: Math.max(start, end) };
     });
     const maxStart = Math.max(...spans.map((s) => s.start));
     const minEnd = Math.min(...spans.map((s) => s.end));
     const overlapSec = Math.max(0, minEnd - maxStart);
     return { overlapSec, hasGoodOverlap: overlapSec >= 4 };
-  }, [clips]);
+  }, [clips, totalTrackDur]);
 
   // Stop playback when switching between angles
   useEffect(() => {
@@ -163,10 +167,23 @@ export function PreEditSyncStudio({
   }, [safeIdx]);
 
   // Keep master audio tightly locked to videoTime + activeClip.detectedOffsetSec
-  const syncAudioToVideo = (vidTime: number, offsetSec: number) => {
+  // (during pre-roll where vidTime + offsetSec < 0, keep master audio paused at 0:00 until track starts)
+  const syncAudioToVideo = (vidTime: number, offsetSec: number, shouldPlayAudio = false) => {
     const a = audioRef.current;
     if (!a) return;
-    const targetAudioTime = Math.max(0, Math.min(totalTrackDur - 0.1, vidTime + offsetSec));
+    const rawMasterTime = vidTime + offsetSec;
+    if (rawMasterTime < 0) {
+      if (!a.paused) a.pause();
+      if (Math.abs(a.currentTime) > 0.06) {
+        try {
+          a.currentTime = 0;
+        } catch {
+          // Ignore seek errors before metadata loads
+        }
+      }
+      return;
+    }
+    const targetAudioTime = Math.max(0, Math.min(totalTrackDur - 0.1, rawMasterTime));
     if (Math.abs(a.currentTime - targetAudioTime) > 0.06) {
       try {
         a.currentTime = targetAudioTime;
@@ -174,11 +191,14 @@ export function PreEditSyncStudio({
         // Ignore seek errors before metadata loads
       }
     }
+    if (shouldPlayAudio && a.paused) {
+      void a.play().catch(() => {});
+    }
   };
 
   useEffect(() => {
     if (!activeClip) return;
-    syncAudioToVideo(videoTimeSec, activeClip.detectedOffsetSec);
+    syncAudioToVideo(videoTimeSec, activeClip.detectedOffsetSec, isPlaying);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeClip?.detectedOffsetSec]);
 
@@ -188,9 +208,18 @@ export function PreEditSyncStudio({
     }
   }, [muteClipAudio, safeIdx]);
 
+  const activeDuration =
+    measuredDurationSec ??
+    (activeClip && activeClip.durationSec && activeClip.durationSec > 0
+      ? activeClip.durationSec
+      : 18);
+  const minOffsetSec = -Math.max(0, Number((activeDuration - 0.5).toFixed(2)));
+
   const updateActiveClipOffset = (nextOffset: number) => {
     if (!activeClip) return;
-    const clamped = Number(Math.max(0, Math.min(totalTrackDur - 1, nextOffset)).toFixed(3));
+    const clamped = Number(
+      Math.max(minOffsetSec, Math.min(totalTrackDur - 1, nextOffset)).toFixed(3),
+    );
     const next = clips.map((c, idx) =>
       idx === safeIdx
         ? {
@@ -204,7 +233,7 @@ export function PreEditSyncStudio({
     );
     onChangeClips(next);
     const v = videoRef.current;
-    syncAudioToVideo(v ? v.currentTime : videoTimeSec, clamped);
+    syncAudioToVideo(v ? v.currentTime : videoTimeSec, clamped, isPlaying);
   };
 
   const togglePlayTogether = async () => {
@@ -217,9 +246,13 @@ export function PreEditSyncStudio({
       setIsPlaying(false);
       return;
     }
+    const rawMasterTime = v.currentTime + activeClip.detectedOffsetSec;
     syncAudioToVideo(v.currentTime, activeClip.detectedOffsetSec);
     try {
-      await Promise.all([v.play(), a ? a.play() : Promise.resolve()]);
+      await Promise.all([
+        v.play(),
+        a && rawMasterTime >= 0 ? a.play() : Promise.resolve(),
+      ]);
       setIsPlaying(true);
     } catch {
       v.pause();
@@ -230,8 +263,6 @@ export function PreEditSyncStudio({
 
   if (!activeClip) return null;
 
-  const activeDuration =
-    measuredDurationSec ?? (activeClip.durationSec && activeClip.durationSec > 0 ? activeClip.durationSec : 18);
   const currentMasterTime = activeClip.detectedOffsetSec + videoTimeSec;
   const unresolvedCount = clips.filter((c) => c.needsManualSync).length;
 
@@ -365,7 +396,7 @@ export function PreEditSyncStudio({
                 const t = e.currentTarget.currentTime;
                 setVideoTimeSec(t);
                 if (isPlaying) {
-                  syncAudioToVideo(t, activeClip.detectedOffsetSec);
+                  syncAudioToVideo(t, activeClip.detectedOffsetSec, true);
                 }
               }}
               onEnded={() => {
@@ -557,8 +588,14 @@ export function PreEditSyncStudio({
               {/* Coverage bars for every angle so overlap is instantly visible */}
               {clips.map((c, idx) => {
                 const dur = c.durationSec && c.durationSec > 0 ? c.durationSec : 18;
-                const leftPct = Math.max(0, Math.min(100, (c.detectedOffsetSec / totalTrackDur) * 100));
-                const widthPct = Math.max(2, Math.min(100 - leftPct, (dur / totalTrackDur) * 100));
+                const visibleStart = Math.max(0, c.detectedOffsetSec);
+                const visibleEnd = Math.min(totalTrackDur, c.detectedOffsetSec + dur);
+                const visibleDur = Math.max(0, visibleEnd - visibleStart);
+                const leftPct = Math.max(0, Math.min(100, (visibleStart / totalTrackDur) * 100));
+                const widthPct = Math.max(
+                  2,
+                  Math.min(100 - leftPct, (visibleDur / totalTrackDur) * 100),
+                );
                 return (
                   <div
                     key={`span-${c.storageKey}`}
@@ -603,7 +640,7 @@ export function PreEditSyncStudio({
                 type="number"
                 aria-label={`Angle ${safeIdx + 1} sync offset seconds`}
                 step={0.05}
-                min={0}
+                min={Math.floor(minOffsetSec)}
                 max={totalTrackDur}
                 value={Number(activeClip.detectedOffsetSec.toFixed(2))}
                 onChange={(e) => {
