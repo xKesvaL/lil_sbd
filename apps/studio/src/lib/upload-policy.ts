@@ -11,17 +11,25 @@ export type VideoUploadPurpose = Exclude<UploadPurpose, "master">;
 export const UPLOAD_PURPOSES: readonly UploadPurpose[] = ["raw", "vault", "direct", "master"];
 
 /**
- * Initial client chunk size (2 MB). Small enough to complete quickly on slow uplinks
- * without hitting proxy/server timeouts; the client dynamically ramps up on fast links
- * or steps down to `MIN_UPLOAD_CHUNK_BYTES` on slow/unstable connections.
+ * Initial client chunk size (4 MB). Large enough to amortize HTTP/TLS overhead
+ * and saturate broadband/5G uplinks; dynamically ramps up to `MAX_ADAPTIVE_CHUNK_BYTES`
+ * on fast links or steps down to `MIN_UPLOAD_CHUNK_BYTES` on slow/unstable connections.
  */
-export const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
+export const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 /** Minimum adaptive chunk size (256 KB) for very slow or unstable connections. */
 export const MIN_UPLOAD_CHUNK_BYTES = 256 * 1024;
-/** Maximum adaptive chunk size (8 MB) used when the connection proves fast. */
-export const MAX_ADAPTIVE_CHUNK_BYTES = 8 * 1024 * 1024;
+/** Maximum adaptive chunk size (16 MB) used when the connection proves fast. */
+export const MAX_ADAPTIVE_CHUNK_BYTES = 16 * 1024 * 1024;
 /** Hard server-side ceiling per chunk request. */
 export const MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024;
+/** Single-request atomic upload ceiling (skips init + chunking + finalize RTTs). */
+export const ONESHOT_UPLOAD_MAX_BYTES = 12 * 1024 * 1024;
+/** Default parallel chunk workers for proxy chunked uploads. */
+export const DEFAULT_PROXY_CHUNK_CONCURRENCY = 4;
+/** Default parallel part workers for direct S3/R2 multipart uploads. */
+export const DEFAULT_S3_CHUNK_CONCURRENCY = 6;
+/** Streaming transcode-while-upload chunk flush size (4 MB). */
+export const STREAMING_ENCODE_CHUNK_BYTES = 4 * 1024 * 1024;
 
 export const MAX_VIDEO_DURATION_SEC = 300;
 export const VIDEO_DURATION_TOLERANCE_SEC = 5;

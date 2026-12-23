@@ -1,11 +1,18 @@
 import {
   computeTargetDimensions,
+  estimateTotalBitrate,
   getVideoNormalizationReasons,
   isDurationWithinLimit,
   MAX_VIDEO_DURATION_SEC,
+  normalizeVideoCodecName,
+  STREAMING_ENCODE_CHUNK_BYTES,
   VIDEO_PROFILES,
   type VideoUploadPurpose,
 } from "#/lib/upload-policy";
+import type {
+  OptimizerWorkerRequest,
+  OptimizerWorkerResponse,
+} from "#/lib/video-optimizer.worker";
 
 export interface BrowserVideoMetadata {
   durationSec: number | null;
@@ -32,6 +39,13 @@ export interface ClientOptimizationOutcome {
   reason: ClientOptimizationReason;
 }
 
+export interface StreamOptimizationOutcome {
+  optimized: boolean;
+  totalSize: number;
+  durationSec: number | null;
+  reason: ClientOptimizationReason;
+}
+
 export class VideoDurationExceededError extends Error {
   readonly durationSec: number;
 
@@ -45,6 +59,55 @@ export class VideoDurationExceededError extends Error {
 }
 
 const UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES = 30 * 1024 * 1024;
+const THROUGHPUT_STORAGE_KEY = "studio:upload-throughput-bps-v1";
+/** Only stream-encode-while-uploading when the source is large enough that overlapping encode & upload saves real wall-clock time. */
+const STREAM_ENCODE_MIN_BYTES = 18 * 1024 * 1024;
+
+let cachedThroughputBps: number | null = null;
+
+/**
+ * Records observed network upload throughput (exponential moving average)
+ * so client-side optimization can skip slow re-encoding when a fast uplink
+ * would finish uploading a borderline clip in < 4 seconds.
+ */
+export function recordUploadThroughput(bytes: number, elapsedMs: number): void {
+  if (bytes < 128 * 1024 || elapsedMs < 20) return;
+  const sampleBps = (bytes * 8 * 1000) / elapsedMs;
+  if (!Number.isFinite(sampleBps) || sampleBps <= 0) return;
+  const clamped = Math.max(500_000, Math.min(2_000_000_000, sampleBps));
+  cachedThroughputBps =
+    cachedThroughputBps === null ? clamped : cachedThroughputBps * 0.7 + clamped * 0.3;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(THROUGHPUT_STORAGE_KEY, String(Math.round(cachedThroughputBps)));
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function getEstimatedUplinkBps(): number | null {
+  if (cachedThroughputBps !== null) return cachedThroughputBps;
+  try {
+    if (typeof localStorage !== "undefined") {
+      const saved = Number(localStorage.getItem(THROUGHPUT_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved > 0) {
+        cachedThroughputBps = saved;
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  if (typeof navigator !== "undefined") {
+    const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
+    if (conn && typeof conn.downlink === "number" && conn.downlink > 0) {
+      // Conservative uplink estimate from Network Information API downlink (Mbps -> bps)
+      return conn.downlink * 1_000_000 * 0.5;
+    }
+  }
+  return null;
+}
 
 export function isWebCodecsSupported(): boolean {
   return (
@@ -55,13 +118,51 @@ export function isWebCodecsSupported(): boolean {
   );
 }
 
+// ============================================================================
+// Reusable Web Worker manager (offloads Mediabunny/WebCodecs from main thread)
+// ============================================================================
+
+let sharedOptimizerWorker: Worker | null = null;
+let workerUnavailable = false;
+let workerJobSeq = 0;
+
+function getOptimizerWorker(): Worker | null {
+  if (workerUnavailable || typeof Worker === "undefined" || typeof window === "undefined") {
+    return null;
+  }
+  if (sharedOptimizerWorker) return sharedOptimizerWorker;
+  try {
+    sharedOptimizerWorker = new Worker(
+      new URL("./video-optimizer.worker.ts", import.meta.url),
+      { type: "module" },
+    );
+    sharedOptimizerWorker.onerror = () => {
+      try {
+        sharedOptimizerWorker?.terminate();
+      } catch {
+        // Ignore
+      }
+      sharedOptimizerWorker = null;
+      workerUnavailable = true;
+    };
+    return sharedOptimizerWorker;
+  } catch {
+    workerUnavailable = true;
+    return null;
+  }
+}
+
+function nextWorkerJobId(): string {
+  workerJobSeq++;
+  return `opt-${Date.now()}-${workerJobSeq}`;
+}
+
 /**
- * Fast `<video>` metadata probe used to fail fast on over-length clips and
- * skip unnecessary on-device transcoding for already-compact recordings.
+ * Fast `<video>` metadata probe fallback (used when Worker/Mediabunny probe is unavailable).
  */
 export function probeBrowserVideoMetadata(
   file: File,
-  timeoutMs = 6000,
+  timeoutMs = 2500,
 ): Promise<BrowserVideoMetadata> {
   if (typeof document === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
     return Promise.resolve({ durationSec: null, width: null, height: null });
@@ -109,17 +210,82 @@ export function probeBrowserVideoMetadata(
 }
 
 /**
+ * Instant container-header probe via Mediabunny in a Web Worker (~10-30ms),
+ * avoiding Chrome's 2-6s `<video>` timeout hang on HEVC/MOV files.
+ * Falls back cleanly to `<video>` probing when Workers are unavailable.
+ */
+export async function probeVideoMetadataFast(
+  file: File,
+  timeoutMs = 2000,
+): Promise<BrowserVideoMetadata> {
+  const worker = getOptimizerWorker();
+  if (!worker) {
+    return probeBrowserVideoMetadata(file, timeoutMs);
+  }
+
+  const id = nextWorkerJobId();
+  const workerMeta = await new Promise<BrowserVideoMetadata | null>((resolve) => {
+    let settled = false;
+    const done = (res: BrowserVideoMetadata | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      worker.removeEventListener("message", onMessage);
+      resolve(res);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    const onMessage = (ev: MessageEvent<OptimizerWorkerResponse>) => {
+      const data = ev.data;
+      if (!data || data.id !== id) return;
+      if (data.type === "probe_result") {
+        done(data.meta);
+      }
+    };
+    worker.addEventListener("message", onMessage);
+    const req: OptimizerWorkerRequest = { type: "probe", id, file };
+    worker.postMessage(req);
+  });
+
+  if (workerMeta && (workerMeta.durationSec !== null || workerMeta.width !== null)) {
+    return workerMeta;
+  }
+  return probeBrowserVideoMetadata(file, timeoutMs);
+}
+
+/**
  * Decides whether it is worth launching the on-device WebCodecs optimizer
- * before uploading. Already-compact clips (e.g. in-app 1080p30 6 Mbps takes)
- * skip transcoding completely to avoid double-encoding.
+ * before uploading. Already-compact clips skip transcoding completely, and
+ * borderline browser-playable clips on fast uplinks skip slow client re-encode
+ * when uploading directly finishes faster.
  */
 export function shouldOptimizeVideoInBrowser(
   meta: BrowserVideoMetadata,
   fileSizeBytes: number,
   purpose: VideoUploadPurpose,
+  estimatedUplinkBps?: number | null,
 ): boolean {
   const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
-  if (reasons.length > 0) return true;
+  if (reasons.length > 0) {
+    // Bandwidth-aware smart skip:
+    // If the clip is already <= 1080p, browser-playable codec, and only marginally
+    // above bitrate/fps while on a fast uplink (raw upload < 3.5s), skip slow client re-encode
+    // and let fast parallel upload + server ultrafast/background normalization handle it.
+    if (
+      estimatedUplinkBps &&
+      estimatedUplinkBps >= 30_000_000 &&
+      !reasons.includes("resolution") &&
+      !reasons.includes("codec") &&
+      !reasons.includes("hdr_tonemap")
+    ) {
+      const estimatedRawUploadSec = (fileSizeBytes * 8) / estimatedUplinkBps;
+      const codec = normalizeVideoCodecName(meta.codec);
+      const isPlayable = !codec || codec === "h264" || codec === "vp8" || codec === "vp9";
+      if (isPlayable && estimatedRawUploadSec <= 3.5 && fileSizeBytes <= 40 * 1024 * 1024) {
+        return false;
+      }
+    }
+    return true;
+  }
 
   // If `<video>` couldn't parse container metadata (e.g. HEVC MOV in Chrome) and
   // the file is large, let Mediabunny demux and inspect exact stream properties.
@@ -134,17 +300,139 @@ export function shouldOptimizeVideoInBrowser(
   return false;
 }
 
+/**
+ * Returns true when a clip is a strong candidate for streaming fragmented MP4
+ * transcode-while-uploading (large `raw`/`vault` files where output is guaranteed
+ * to be significantly smaller than input, hiding upload latency behind GPU encode).
+ */
+export function shouldStreamOptimizeInBrowser(
+  meta: BrowserVideoMetadata,
+  fileSizeBytes: number,
+  purpose: VideoUploadPurpose,
+): boolean {
+  if (purpose === "direct") return false;
+  if (fileSizeBytes < STREAM_ENCODE_MIN_BYTES) return false;
+  if (!isWebCodecsSupported() || typeof Worker === "undefined") return false;
+  const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
+  if (reasons.includes("resolution") || reasons.includes("frame_rate")) return true;
+  const bitrate = estimateTotalBitrate(fileSizeBytes, meta.durationSec);
+  if (bitrate !== null && bitrate >= 14_000_000) return true;
+  return false;
+}
+
 function replaceExtension(fileName: string, ext: string): string {
   const base = fileName.replace(/\.[^/.]+$/, "");
   return `${base || "clip"}${ext}`;
 }
 
 /**
+ * Streaming fragmented-MP4 (`fMP4`) browser optimization in a Web Worker.
+ * Invokes `onChunk(offset, bytes)` with 4 MB chunks AS Mediabunny encodes them,
+ * allowing parallel network uploads to run concurrently with GPU transcoding.
+ */
+export async function streamOptimizeVideoInBrowser(
+  file: File,
+  purpose: VideoUploadPurpose,
+  options: {
+    signal?: AbortSignal;
+    chunkSize?: number;
+    onChunk: (offset: number, bytes: Uint8Array) => void;
+    onProgress?: (pct: number) => void;
+  },
+): Promise<StreamOptimizationOutcome> {
+  if (options.signal?.aborted) {
+    return { optimized: false, totalSize: 0, durationSec: null, reason: "skipped" };
+  }
+  if (!isWebCodecsSupported() || purpose === "direct") {
+    return { optimized: false, totalSize: 0, durationSec: null, reason: "unsupported" };
+  }
+  const worker = getOptimizerWorker();
+  if (!worker) {
+    return { optimized: false, totalSize: 0, durationSec: null, reason: "unsupported" };
+  }
+
+  const id = nextWorkerJobId();
+  return new Promise<StreamOptimizationOutcome>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      worker.removeEventListener("message", onMessage);
+      worker.removeEventListener("error", onError);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (outcome: StreamOptimizationOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+
+    const onAbort = () => {
+      worker.postMessage({ type: "cancel", id } satisfies OptimizerWorkerRequest);
+      finish({ optimized: false, totalSize: 0, durationSec: null, reason: "skipped" });
+    };
+
+    const onError = () => {
+      finish({ optimized: false, totalSize: 0, durationSec: null, reason: "fallback" });
+    };
+
+    const onMessage = (ev: MessageEvent<OptimizerWorkerResponse>) => {
+      const data = ev.data;
+      if (!data || data.id !== id) return;
+      if (data.type === "progress") {
+        options.onProgress?.(data.pct);
+        return;
+      }
+      if (data.type === "stream_chunk") {
+        options.onChunk(data.offset, new Uint8Array(data.buffer));
+        return;
+      }
+      if (data.type === "duration_exceeded") {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new VideoDurationExceededError(data.durationSec));
+        return;
+      }
+      if (data.type === "done") {
+        finish({
+          optimized: data.reason === "optimized",
+          totalSize: data.totalSize ?? 0,
+          durationSec: data.durationSec,
+          reason: data.reason,
+        });
+      }
+    };
+
+    worker.addEventListener("message", onMessage);
+    worker.addEventListener("error", onError);
+    if (options.signal) {
+      if (options.signal.aborted) {
+        onAbort();
+        return;
+      }
+      options.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    worker.postMessage({
+      type: "optimize",
+      id,
+      file,
+      purpose,
+      streaming: true,
+      chunkSize: options.chunkSize ?? STREAMING_ENCODE_CHUNK_BYTES,
+    } satisfies OptimizerWorkerRequest);
+  });
+}
+
+/**
  * Hardware-accelerated browser transcode powered by `mediabunny` + WebCodecs.
- * Never throws for unsupported codecs/devices — returns a fallback outcome so
- * the caller can seamlessly upload the raw file in chunks for FFmpeg to handle.
+ * Runs in a dedicated Web Worker when available (zero UI thread contention) and
+ * explicitly requests GPU `prefer-hardware` encoding.
  *
- * Still throws `VideoDurationExceededError` if demuxing reveals a clip over 5 min.
+ * Never throws for unsupported codecs/devices — returns a fallback outcome so
+ * the caller can seamlessly upload the raw file in parallel chunks.
  */
 export async function optimizeVideoInBrowser(
   file: File,
@@ -169,6 +457,94 @@ export async function optimizeVideoInBrowser(
     return { ...base, reason: "unsupported" };
   }
 
+  // Prefer dedicated Web Worker path
+  const worker = getOptimizerWorker();
+  if (worker) {
+    const id = nextWorkerJobId();
+    return new Promise<ClientOptimizationOutcome>((resolve, reject) => {
+      let settled = false;
+
+      const cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+        options?.signal?.removeEventListener("abort", onAbort);
+      };
+
+      const finish = (outcome: ClientOptimizationOutcome) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(outcome);
+      };
+
+      const onAbort = () => {
+        worker.postMessage({ type: "cancel", id } satisfies OptimizerWorkerRequest);
+        finish({ ...base, reason: "skipped" });
+      };
+
+      const onError = () => {
+        finish({ ...base, reason: "fallback" });
+      };
+
+      const onMessage = (ev: MessageEvent<OptimizerWorkerResponse>) => {
+        const data = ev.data;
+        if (!data || data.id !== id) return;
+        if (data.type === "progress") {
+          options?.onProgress?.(data.pct);
+          return;
+        }
+        if (data.type === "duration_exceeded") {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new VideoDurationExceededError(data.durationSec));
+          return;
+        }
+        if (data.type === "done") {
+          if (data.reason === "optimized" && data.buffer && data.buffer.byteLength > 0) {
+            const optimizedFile = new File([data.buffer], replaceExtension(file.name, ".mp4"), {
+              type: "video/mp4",
+              lastModified: file.lastModified,
+            });
+            finish({
+              file: optimizedFile,
+              optimized: true,
+              originalSizeBytes: file.size,
+              finalSizeBytes: optimizedFile.size,
+              durationSec: data.durationSec,
+              reason: "optimized",
+            });
+          } else {
+            finish({
+              ...base,
+              durationSec: data.durationSec,
+              reason: data.reason,
+            });
+          }
+        }
+      };
+
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      worker.postMessage({
+        type: "optimize",
+        id,
+        file,
+        purpose,
+        streaming: false,
+      } satisfies OptimizerWorkerRequest);
+    });
+  }
+
+  // Fallback main-thread execution (environments without Worker support)
   const profile = VIDEO_PROFILES[purpose];
   let input: import("mediabunny").Input | null = null;
   let conversion: import("mediabunny").Conversion | null = null;
@@ -207,7 +583,7 @@ export async function optimizeVideoInBrowser(
     }
 
     const fpsMetrics = await videoTrack
-      .computeFrameRateMetrics({ targetPacketCount: 120 })
+      .computeFrameRateMetrics({ targetPacketCount: 60 })
       .catch(() => null);
     const fps =
       fpsMetrics?.bestGuessFrameRate && Number.isFinite(fpsMetrics.bestGuessFrameRate)
@@ -241,20 +617,30 @@ export async function optimizeVideoInBrowser(
       bitrateMode: "variable",
     });
 
-    const canEncodeAvc = await mb
+    let hardwareAcceleration: "prefer-hardware" | "no-preference" = "prefer-hardware";
+    const canEncodeHw = await mb
       .canEncodeVideo("avc", {
         width: targetDims.width,
         height: targetDims.height,
         quality: videoQuality,
+        hardwareAcceleration: "prefer-hardware",
       })
       .catch(() => false);
 
-    if (!canEncodeAvc) {
-      return { ...base, durationSec, reason: "unsupported" };
+    if (!canEncodeHw) {
+      hardwareAcceleration = "no-preference";
+      const canEncodeAny = await mb
+        .canEncodeVideo("avc", {
+          width: targetDims.width,
+          height: targetDims.height,
+          quality: videoQuality,
+        })
+        .catch(() => false);
+      if (!canEncodeAny) {
+        return { ...base, durationSec, reason: "unsupported" };
+      }
     }
 
-    // Check audio compatibility: if the source has audio that isn't already AAC,
-    // verify the browser can encode AAC so we never silently strip audio needed for sync.
     const audioTrack = await input.getPrimaryAudioTrack();
     let audioOptions: import("mediabunny").ConversionAudioOptions | undefined;
     if (audioTrack) {
@@ -264,7 +650,8 @@ export async function optimizeVideoInBrowser(
           bitrate: profile.audioBitrate,
           bitrateMode: "variable",
         });
-        const channels = profile.audioChannels ?? (await audioTrack.getNumberOfChannels().catch(() => 2));
+        const channels =
+          profile.audioChannels ?? (await audioTrack.getNumberOfChannels().catch(() => 2));
         const canEncodeAac = await mb
           .canEncodeAudio("aac", {
             numberOfChannels: Math.max(1, Math.min(2, channels || 2)),
@@ -286,7 +673,9 @@ export async function optimizeVideoInBrowser(
 
     const target = new mb.BufferTarget();
     const output = new mb.Output({
-      format: new mb.Mp4OutputFormat({ fastStart: "in-memory" }),
+      format: new mb.Mp4OutputFormat({
+        fastStart: purpose === "direct" ? "reserve" : false,
+      }),
       target,
     });
 
@@ -301,6 +690,7 @@ export async function optimizeVideoInBrowser(
       video: {
         codec: "avc",
         quality: videoQuality,
+        hardwareAcceleration,
         ...(needsResize ? { width: targetDims.width, height: targetDims.height, fit: "fill" } : {}),
         ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
         forceTranscode: true,

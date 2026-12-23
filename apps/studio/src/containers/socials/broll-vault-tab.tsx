@@ -46,17 +46,9 @@ import type {
   SocialRawClipRecord,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
-import {
-  isUploadAbortError,
-  type UploadController,
-  uploadMediaWithOptimization,
-} from "#/lib/chunked-uploader";
-import { type StagedUploadFile, stageFilesForBatchUpload } from "#/lib/file-staging";
-import {
-  formatUploadBytes,
-  MAX_VIDEO_DURATION_SEC,
-  MAX_VIDEO_INGEST_BYTES,
-} from "#/lib/upload-policy";
+import { type UploadController } from "#/lib/chunked-uploader";
+import { runPipelinedBatchUpload } from "#/lib/batch-upload-pipeline";
+import { MAX_VIDEO_DURATION_SEC } from "#/lib/upload-policy";
 import {
   bulkUpdateBrollClipsServerFn,
   deleteBrollClipServerFn,
@@ -727,81 +719,44 @@ export function BrollVaultTab({
     let failed = 0;
     let cancelled = false;
     const perFileResults: Array<{ name: string; ok: boolean; error?: string }> = [];
-    let stagedFiles: StagedUploadFile[] = [];
 
     try {
-      if (videoFiles.length > 1) {
-        setUploadProgressText(`Preparing ${videoFiles.length} clips for batch upload...`);
-        setUploadSubtext("Locking queued files so mobile browsers keep access between clips...");
-      }
-      stagedFiles = await stageFilesForBatchUpload(videoFiles);
+      setUploadProgressText(
+        videoFiles.length > 1
+          ? `Uploading ${videoFiles.length} clips in parallel...`
+          : `${videoFiles[0]!.name} — Checking video...`,
+      );
 
-      for (let i = 0; i < stagedFiles.length; i++) {
-        if (abortController.signal.aborted) {
-          cancelled = true;
-          break;
-        }
-        const staged = stagedFiles[i]!;
-        const file = staged.file;
-        const prefix =
-          stagedFiles.length > 1
-            ? `${i + 1}/${stagedFiles.length} ${staged.originalName}`
-            : staged.originalName;
-        setUploadProgressPct(0);
-        setUploadProgressText(`${prefix} — Checking video...`);
-
-        try {
-          if (file.size > MAX_VIDEO_INGEST_BYTES) {
-            throw new Error(
-              `Exceeds ${formatUploadBytes(MAX_VIDEO_INGEST_BYTES)} limit (${formatUploadBytes(file.size)})`,
-            );
-          }
-          await uploadMediaWithOptimization({
-            file,
-            purpose: "vault",
-            vault: {
-              tags: uploadTags,
-              energyLevel: uploadEnergy,
-            },
-            signal: abortController.signal,
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: (ev) => {
-              setUploadProgressPct(ev.stagePct);
-              setUploadProgressText(`${prefix} — ${ev.label}`);
-              setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
-              if (ev.stage === "optimizing_device") {
-                setUploadSubtext("Optimizing video on your device for faster upload...");
-              } else if (ev.stage === "optimizing_server") {
-                setUploadSubtext("Optimizing on server & generating preview thumbnail...");
-              } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
-                setUploadSubtext(
-                  `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
-                );
-              } else {
-                setUploadSubtext("Probing resolution & generating preview thumbnail...");
-              }
-            },
-          });
+      const batch = await runPipelinedBatchUpload({
+        files: videoFiles,
+        purpose: "vault",
+        vault: {
+          tags: uploadTags,
+          energyLevel: uploadEnergy,
+        },
+        signal: abortController.signal,
+        onController: (ctrl) => {
+          uploadControllerRef.current = ctrl;
+        },
+        onProgress: (prog) => {
+          setUploadProgressPct(prog.overallPct);
+          setUploadProgressText(prog.label);
+          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
+          setUploadSubtext(prog.subtext || "Probing resolution & generating preview thumbnail...");
+        },
+        onItemComplete: (_idx, name) => {
           uploaded++;
-          perFileResults.push({ name: staged.originalName, ok: true });
-        } catch (err) {
-          if (isUploadAbortError(err)) {
-            cancelled = true;
-            break;
-          }
+          perFileResults.push({ name, ok: true });
+          setUploadResults([...perFileResults]);
+        },
+        onItemError: (_idx, name, error) => {
           failed++;
-          perFileResults.push({
-            name: staged.originalName,
-            ok: false,
-            error: err instanceof Error ? err.message : "Upload failed",
-          });
-        } finally {
-          await staged.cleanup();
-        }
-        setUploadResults([...perFileResults]);
-      }
+          perFileResults.push({ name, ok: false, error });
+          setUploadResults([...perFileResults]);
+        },
+      });
+
+      cancelled = batch.cancelled;
 
       if (cancelled) {
         toast.info(
@@ -819,7 +774,6 @@ export function BrollVaultTab({
         toast.error(perFileResults[0]?.error || "Vault upload failed");
       }
     } finally {
-      await Promise.all(stagedFiles.map((s) => s.cleanup()));
       uploadAbortRef.current = null;
       uploadControllerRef.current = null;
       if (uploaded > 0) {

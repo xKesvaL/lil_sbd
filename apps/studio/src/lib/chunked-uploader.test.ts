@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { computeNextChunkSize, uploadMediaWithOptimization } from "./chunked-uploader";
+import {
+  computeNextChunkSize,
+  resetUploadStrategyCacheForTests,
+  uploadMediaWithOptimization,
+} from "./chunked-uploader";
+import { runPipelinedBatchUpload } from "./batch-upload-pipeline";
 
 interface MockXhrInstance {
   method: string;
@@ -30,6 +35,7 @@ describe("chunked uploader resilience", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
+    resetUploadStrategyCacheForTests();
     vi.useFakeTimers();
   });
 
@@ -490,5 +496,204 @@ describe("chunked uploader resilience", () => {
 
     expect(putCalls).toBe(0);
     expect(labels.some((l) => l.includes("Connection unstable") || l.includes("retrying"))).toBe(false);
+  });
+
+  it("uses single-shot fast path for <= 12 MB files and caches proxy strategy to skip repeat presign-init", async () => {
+    let presignInitCalls = 0;
+    let oneShotCalls = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/socials/uploads/presign-init" && method === "POST") {
+        presignInitCalls++;
+        return new Response(JSON.stringify({ strategy: "proxy_chunked" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url === "/api/socials/upload-oneshot" && method === "POST") {
+        oneShotCalls++;
+        return new Response(
+          JSON.stringify({
+            oneShot: true,
+            status: "ready",
+            result: { masterAudioPath: `masters/fast-${oneShotCalls}.wav` },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const file1 = new File([new Uint8Array(512 * 1024)], "track-1.wav", { type: "audio/wav" });
+    const file2 = new File([new Uint8Array(512 * 1024)], "track-2.wav", { type: "audio/wav" });
+
+    const r1 = await uploadMediaWithOptimization<{ masterAudioPath: string }>({
+      file: file1,
+      purpose: "master",
+    });
+    const r2 = await uploadMediaWithOptimization<{ masterAudioPath: string }>({
+      file: file2,
+      purpose: "master",
+    });
+
+    expect(r1.masterAudioPath).toBe("masters/fast-1.wav");
+    expect(r2.masterAudioPath).toBe("masters/fast-2.wav");
+    expect(oneShotCalls).toBe(2);
+    // presign-init called ONCE and cached for subsequent files!
+    expect(presignInitCalls).toBe(1);
+  });
+
+  it("uploads multi-chunk proxy sessions in parallel (concurrency=4) when uploadToken is issued", async () => {
+    let maxInFlight = 0;
+    let currentInFlight = 0;
+    const seenModes: string[] = [];
+    const seenTokens: string[] = [];
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/socials/uploads/presign-init") {
+        return new Response(JSON.stringify({ strategy: "proxy_chunked" }), { status: 200 });
+      }
+      if (url === "/api/socials/upload-oneshot") {
+        return new Response("Too large", { status: 413 });
+      }
+      if (url === "/api/socials/uploads/init" && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            uploadId: "44c48e2e-f6f0-44bb-85e5-cc20e13d821b",
+            uploadToken: "signed-hmac-token",
+            chunkSize: 512 * 1024,
+            minChunkSize: 256 * 1024,
+            maxChunkSize: 8 * 1024 * 1024,
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.startsWith("/api/socials/uploads/") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            status: "ready",
+            result: { masterAudioPath: "masters/parallel.wav" },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    class ParallelMockXHR implements MockXhrInstance {
+      method = "";
+      url = "";
+      headers: Record<string, string> = {};
+      timeout = 0;
+      status = 0;
+      responseText = "";
+      aborted = false;
+      body: Blob | null = null;
+      upload: MockXhrInstance["upload"] = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      ontimeout: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open(method: string, url: string) {
+        this.method = method;
+        this.url = url;
+      }
+      setRequestHeader(name: string, value: string) {
+        this.headers[name.toLowerCase()] = value;
+      }
+      abort() {
+        this.aborted = true;
+      }
+      send(body: Blob) {
+        this.body = body;
+        seenModes.push(this.headers["x-chunk-mode"] || "");
+        seenTokens.push(this.headers["x-upload-token"] || "");
+        currentInFlight++;
+        maxInFlight = Math.max(maxInFlight, currentInFlight);
+        setTimeout(() => {
+          currentInFlight--;
+          this.status = 200;
+          this.responseText = JSON.stringify({ receivedBytes: body.size, complete: false });
+          this.upload.onprogress?.({ lengthComputable: true, loaded: body.size, total: body.size });
+          this.onload?.();
+        }, 40);
+      }
+    }
+
+    globalThis.XMLHttpRequest = ParallelMockXHR as unknown as typeof XMLHttpRequest;
+
+    // 2 MB file / 512 KB chunks = 4 parallel chunks
+    const file = new File([new Uint8Array(2 * 1024 * 1024)], "parallel-master.wav", {
+      type: "audio/wav",
+    });
+
+    const uploadPromise = uploadMediaWithOptimization<{ masterAudioPath: string }>({
+      file,
+      purpose: "master",
+    });
+    await vi.runAllTimersAsync();
+    const res = await uploadPromise;
+
+    expect(res.masterAudioPath).toBe("masters/parallel.wav");
+    expect(maxInFlight).toBe(4);
+    expect(seenModes.every((m) => m === "parallel")).toBe(true);
+    expect(seenTokens.every((t) => t === "signed-hmac-token")).toBe(true);
+  });
+
+  it("pipelines multi-file batches concurrently via runPipelinedBatchUpload", async () => {
+    let activeUploads = 0;
+    let maxConcurrentUploads = 0;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/socials/uploads/presign-init") {
+        return new Response(JSON.stringify({ strategy: "proxy_chunked" }), { status: 200 });
+      }
+      if (url === "/api/socials/upload-oneshot") {
+        activeUploads++;
+        maxConcurrentUploads = Math.max(maxConcurrentUploads, activeUploads);
+        await new Promise((r) => setTimeout(r, 50));
+        activeUploads--;
+        return new Response(
+          JSON.stringify({
+            oneShot: true,
+            status: "ready",
+            result: { ok: true },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    const files = [1, 2, 3].map(
+      (n) => new File([new Uint8Array(64 * 1024)], `batch-${n}.wav`, { type: "audio/wav" }),
+    );
+    const completedNames: string[] = [];
+
+    const batchPromise = runPipelinedBatchUpload<{ ok: boolean }>({
+      files,
+      purpose: "master",
+      uploadConcurrency: 3,
+      onItemComplete: (_idx, name) => completedNames.push(name),
+    });
+
+    await vi.runAllTimersAsync();
+    const batch = await batchPromise;
+
+    expect(batch.cancelled).toBe(false);
+    expect(batch.outcomes).toHaveLength(3);
+    expect(batch.outcomes.every((o) => o.ok)).toBe(true);
+    expect(completedNames).toHaveLength(3);
+    expect(maxConcurrentUploads).toBeGreaterThanOrEqual(2);
   });
 });

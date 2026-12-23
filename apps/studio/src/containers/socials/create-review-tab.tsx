@@ -94,10 +94,9 @@ import {
 import {
   isUploadAbortError,
   type UploadController,
-  type UploadProgressEvent,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
-import { type StagedUploadFile, stageFilesForBatchUpload } from "#/lib/file-staging";
+import { runPipelinedBatchUpload } from "#/lib/batch-upload-pipeline";
 import {
   formatUploadBytes,
   MAX_VIDEO_DURATION_SEC,
@@ -2876,51 +2875,41 @@ export function CreateReviewTab({
         exactWindow: boolean;
       }> = [];
 
-      const handleProgressUpdate = (prefix: string) => (ev: UploadProgressEvent) => {
-        setUploadProgressPct(ev.stagePct);
-        setUploadCountText(prefix ? `${prefix}: ${ev.label}` : ev.label);
-        setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
-        if (ev.stage === "optimizing_device") {
-          setUploadStageSubtext("Optimizing video on your device for faster upload...");
-        } else if (ev.stage === "optimizing_server") {
-          setUploadStageSubtext("Optimizing video on server before queuing render...");
-        } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
-          setUploadStageSubtext(
-            `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
-          );
-        } else {
-          setUploadStageSubtext("");
-        }
-      };
-
+      const batch = await runPipelinedBatchUpload<RawUploadApiResult>({
+        files: pendingTakes.map((take) => ({
+          file: new File([take.blob], take.fileName, {
+            type: take.blob.type || "video/webm",
+          }),
+          clientDurationSec: take.durationSec,
+        })),
+        purpose: "raw",
+        formatLabel: (idx, total, _name, ev) => {
+          const prefix = total > 1 ? `Recorded take ${idx + 1}/${total}` : "Recorded take";
+          return `${prefix}: ${ev.label}`;
+        },
+        onController: (ctrl) => {
+          uploadControllerRef.current = ctrl;
+        },
+        onProgress: (prog) => {
+          setUploadProgressPct(prog.overallPct);
+          setUploadCountText(prog.label);
+          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
+          setUploadStageSubtext(prog.subtext);
+        },
+      });
+      if (batch.cancelled) return;
       for (let i = 0; i < pendingTakes.length; i++) {
         const take = pendingTakes[i]!;
-        const prefix =
-          pendingTakes.length > 1
-            ? `Recorded take ${i + 1}/${pendingTakes.length}`
-            : "Recorded take";
-        setUploadProgressPct(0);
-        setUploadCountText(`${prefix}: preparing...`);
-        const file = new File([take.blob], take.fileName, {
-          type: take.blob.type || "video/webm",
-        });
-        const json = await uploadMediaWithOptimization<RawUploadApiResult>({
-          file,
-          purpose: "raw",
-          clientDurationSec: take.durationSec,
-          onController: (ctrl) => {
-            uploadControllerRef.current = ctrl;
-          },
-          onProgress: handleProgressUpdate(prefix),
-        });
-        if (!json?.storageKey) {
-          throw new Error(`Failed to upload take ${i + 1}`);
+        const outcome = batch.outcomes.find((o) => o.index === i);
+        if (!outcome?.ok || !outcome.result?.storageKey) {
+          throw new Error(outcome?.error || `Failed to upload take ${i + 1}`);
         }
+        const json = outcome.result;
         uploaded.push({
           takeId: take.id,
           storageKey: json.storageKey,
           fileName: json.fileName || take.fileName,
-          sizeBytes: json.sizeBytes ?? file.size,
+          sizeBytes: json.sizeBytes ?? take.blob.size,
           durationSec:
             json.durationSec && json.durationSec > 0 ? json.durationSec : take.durationSec,
           width: json.width ?? take.width ?? null,
@@ -3327,34 +3316,53 @@ export function CreateReviewTab({
       videoFiles.length <= 6 &&
       multiFileBehavior === "mashup";
 
-    const bindProgress = (prefix: string) => (ev: UploadProgressEvent) => {
-      setUploadProgressPct(ev.stagePct);
-      setUploadCountText(prefix ? `${prefix} — ${ev.label}` : ev.label);
-      setCanSkipDeviceOpt(ev.canSkipDeviceOptimization);
-      if (ev.stage === "optimizing_device") {
-        setUploadStageSubtext("Optimizing video on your device for faster upload...");
-      } else if (ev.stage === "optimizing_server") {
-        setUploadStageSubtext("Optimizing video on server before queuing render...");
-      } else if (ev.stage === "uploading" && ev.uploadSizeBytes < ev.originalSizeBytes) {
-        setUploadStageSubtext(
-          `Optimized ${formatUploadBytes(ev.originalSizeBytes)} → ${formatUploadBytes(ev.uploadSizeBytes)} • Uploading in chunks...`,
-        );
-      } else {
-        setUploadStageSubtext("");
-      }
-    };
-
-    let stagedFiles: StagedUploadFile[] = [];
-
     try {
-      if (videoFiles.length > 1) {
-        setUploadCountText(`Preparing ${videoFiles.length} clips for batch upload...`);
-        setUploadStageSubtext("Locking queued files so mobile browsers keep access between clips...");
-      }
-      stagedFiles = await stageFilesForBatchUpload(videoFiles);
-
       if (useAutoEdit && selectedTrack) {
+        // Kick off per-clip acoustic sync eagerly the moment each clip finishes uploading
+        // so sync runs in parallel with remaining clip uploads!
+        type EagerSyncResult = Awaited<ReturnType<typeof previewSyncRawClipsServerFn>>;
+        const eagerSyncPromises = new Map<number, Promise<EagerSyncResult | null>>();
+
+        const batch = await runPipelinedBatchUpload<RawUploadApiResult>({
+          files: videoFiles,
+          purpose: "raw",
+          signal: abortController.signal,
+          formatLabel: (idx, total, name, ev) => {
+            const prefix =
+              total > 1
+                ? `Take ${idx + 1}/${total}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${name}`
+                : name;
+            return `${prefix} — ${ev.label}`;
+          },
+          onController: (ctrl) => {
+            uploadControllerRef.current = ctrl;
+          },
+          onProgress: (prog) => {
+            setUploadProgressPct(prog.overallPct);
+            setUploadCountText(prog.label);
+            setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
+            setUploadStageSubtext(prog.subtext);
+          },
+          onItemComplete: (idx, _name, json) => {
+            if (!json?.storageKey) return;
+            eagerSyncPromises.set(
+              idx,
+              previewSyncRawClipsServerFn({
+                data: {
+                  catalogItemId: selectedTrack.id,
+                  clips: [{ storageKey: json.storageKey, durationSec: json.durationSec ?? null }],
+                },
+              }).catch(() => null),
+            );
+          },
+        });
+
+        if (batch.cancelled) {
+          throw new DOMException("Upload cancelled", "AbortError");
+        }
+
         const uploadedTakes: Array<{
+          index: number;
           storageKey: string;
           fileName: string;
           sizeBytes: number;
@@ -3364,36 +3372,17 @@ export function CreateReviewTab({
           fps?: number | null;
         }> = [];
 
-        for (let i = 0; i < stagedFiles.length; i++) {
-          const staged = stagedFiles[i]!;
-          const file = staged.file;
-          const prefix =
-            stagedFiles.length > 1
-              ? `Take ${i + 1}/${stagedFiles.length}${isContentPack ? " (Content Pack)" : isMultiTakeMashup ? " (Mashup)" : ""}: ${staged.originalName}`
-              : staged.originalName;
-          setUploadProgressPct(0);
-          setUploadCountText(`${prefix} — Checking video...`);
-          let json: RawUploadApiResult;
-          try {
-            json = await uploadMediaWithOptimization<RawUploadApiResult>({
-              file,
-              purpose: "raw",
-              signal: abortController.signal,
-              onController: (ctrl) => {
-                uploadControllerRef.current = ctrl;
-              },
-              onProgress: bindProgress(prefix),
-            });
-          } finally {
-            await staged.cleanup();
+        for (let i = 0; i < videoFiles.length; i++) {
+          const outcome = batch.outcomes.find((o) => o.index === i);
+          if (!outcome?.ok || !outcome.result?.storageKey) {
+            throw new Error(outcome?.error || `Failed to upload clip ${videoFiles[i]!.name}`);
           }
-          if (!json?.storageKey) {
-            throw new Error(`Failed to upload clip ${staged.originalName}`);
-          }
+          const json = outcome.result;
           uploadedTakes.push({
+            index: i,
             storageKey: json.storageKey,
-            fileName: json.fileName || staged.originalName,
-            sizeBytes: json.sizeBytes ?? file.size,
+            fileName: json.fileName || outcome.originalName,
+            sizeBytes: json.sizeBytes ?? videoFiles[i]!.size,
             durationSec: json.durationSec ?? null,
             width: json.width ?? null,
             height: json.height ?? null,
@@ -3401,29 +3390,51 @@ export function CreateReviewTab({
           });
         }
 
-        // Pre-edit acoustic sync check across uploaded takes BEFORE starting renders
+        // Collect eagerly-started per-clip sync checks (falls back to batch sync if any missed)
         setUploadProgressPct(100);
         setUploadCountText(
           uploadedTakes.length > 1
-            ? `Checking acoustic sync across ${uploadedTakes.length} angles...`
+            ? `Finalizing acoustic sync across ${uploadedTakes.length} angles...`
             : `Checking acoustic sync to ${selectedTrack.title}...`,
         );
         setUploadStageSubtext("Detecting beat alignment so low-volume angles can be synced first...");
 
-        const syncCheck = await previewSyncRawClipsServerFn({
-          data: {
-            catalogItemId: selectedTrack.id,
-            clips: uploadedTakes.map((t) => ({
-              storageKey: t.storageKey,
-              durationSec: t.durationSec,
-            })),
-          },
-        });
+        const eagerResults = await Promise.all(
+          uploadedTakes.map((t) => eagerSyncPromises.get(t.index) ?? Promise.resolve(null)),
+        );
+        const allEagerSucceeded =
+          eagerResults.length === uploadedTakes.length &&
+          eagerResults.every((r) => Boolean(r && r.results[0]));
+
+        let trackAnalysis: EagerSyncResult["trackAnalysis"];
+        let syncRows: EagerSyncResult["results"];
+        if (allEagerSucceeded) {
+          trackAnalysis = eagerResults[0]!.trackAnalysis;
+          syncRows = eagerResults.map((r) => r!.results[0]!);
+        } else {
+          const syncCheck = await previewSyncRawClipsServerFn({
+            data: {
+              catalogItemId: selectedTrack.id,
+              clips: uploadedTakes.map((t) => ({
+                storageKey: t.storageKey,
+                durationSec: t.durationSec,
+              })),
+            },
+          });
+          trackAnalysis = syncCheck.trackAnalysis;
+          syncRows = syncCheck.results;
+        }
 
         const stagedClips: StagedSyncClip[] = uploadedTakes.map((t, idx) => {
-          const s = syncCheck.results[idx];
+          const s = syncRows[idx];
           return {
-            ...t,
+            storageKey: t.storageKey,
+            fileName: t.fileName,
+            sizeBytes: t.sizeBytes,
+            durationSec: t.durationSec,
+            width: t.width,
+            height: t.height,
+            fps: t.fps,
             detectedOffsetSec: s?.offsetSec ?? 0,
             syncConfidence: s?.confidence ?? 0.15,
             method: s?.method ?? "drop_snap_fallback",
@@ -3439,7 +3450,7 @@ export function CreateReviewTab({
         if (verifySyncBeforeEdit || lowAudioAngles.length > 0) {
           setStagedSyncSession({
             track: selectedTrack,
-            trackAnalysis: syncCheck.trackAnalysis,
+            trackAnalysis,
             behavior: multiFileBehavior,
             clips: stagedClips,
           });
@@ -3459,34 +3470,31 @@ export function CreateReviewTab({
         return;
       }
 
-      for (let i = 0; i < stagedFiles.length; i++) {
-        const staged = stagedFiles[i]!;
-        const file = staged.file;
-        const prefix =
-          stagedFiles.length > 1
-            ? `${i + 1}/${stagedFiles.length} ${staged.originalName}`
-            : staged.originalName;
-        setUploadProgressPct(0);
-        setUploadCountText(`${prefix} — Checking video...`);
+      const directBatch = await runPipelinedBatchUpload<DirectUploadApiResult>({
+        files: videoFiles,
+        purpose: "direct",
+        signal: abortController.signal,
+        onController: (ctrl) => {
+          uploadControllerRef.current = ctrl;
+        },
+        onProgress: (prog) => {
+          setUploadProgressPct(prog.overallPct);
+          setUploadCountText(prog.label);
+          setCanSkipDeviceOpt(prog.canSkipDeviceOptimization);
+          setUploadStageSubtext(prog.subtext);
+        },
+      });
 
-        let json: DirectUploadApiResult;
-        try {
-          json = await uploadMediaWithOptimization<DirectUploadApiResult>({
-            file,
-            purpose: "direct",
-            signal: abortController.signal,
-            onController: (ctrl) => {
-              uploadControllerRef.current = ctrl;
-            },
-            onProgress: bindProgress(prefix),
-          });
-        } finally {
-          await staged.cleanup();
-        }
-        if (!json?.videoUrl) {
-          throw new Error(`Failed to upload ${staged.originalName}`);
-        }
+      if (directBatch.cancelled) {
+        throw new DOMException("Upload cancelled", "AbortError");
+      }
 
+      for (let i = 0; i < videoFiles.length; i++) {
+        const outcome = directBatch.outcomes.find((o) => o.index === i);
+        if (!outcome?.ok || !outcome.result?.videoUrl) {
+          throw new Error(outcome?.error || `Failed to upload ${videoFiles[i]!.name}`);
+        }
+        const json = outcome.result;
         await createAutopilotDraftServerFn({
           data: {
             catalogItemId: isCreatorBrandMode ? null : selectedTrackId || null,
@@ -3494,8 +3502,8 @@ export function CreateReviewTab({
             creatorNotes: creatorTopicNote.trim() || undefined,
             useAiCopy: useCreatorAiCopy,
             videoUrl: json.videoUrl,
-            videoFileName: json.videoFileName || staged.originalName,
-            videoSizeBytes: json.videoSizeBytes ?? file.size,
+            videoFileName: json.videoFileName || outcome.originalName,
+            videoSizeBytes: json.videoSizeBytes ?? videoFiles[i]!.size,
             platforms: selectedPlatforms,
             editMode: "manual",
           },
@@ -3518,7 +3526,6 @@ export function CreateReviewTab({
         toast.error(err instanceof Error ? err.message : "Upload failed");
       }
     } finally {
-      await Promise.all(stagedFiles.map((s) => s.cleanup()));
       uploadAbortRef.current = null;
       uploadControllerRef.current = null;
       if (createdCount > 0) {

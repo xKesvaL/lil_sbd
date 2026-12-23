@@ -6,6 +6,9 @@ export type StudioRealtimeEventType =
   | "job.progress"
   | "job.completed"
   | "job.failed"
+  | "upload.progress"
+  | "upload.completed"
+  | "upload.failed"
   | "post.updated"
   | "notification.new";
 

@@ -19,12 +19,20 @@ const COPY_CHUNK_BYTES = 4 * 1024 * 1024;
 export interface StagedUploadFile {
   /** Stable File to upload (OPFS-backed when staged, otherwise original File). */
   file: File;
+  /** Resolves the stable File (awaits background OPFS staging on mobile if still copying). */
+  resolveFile: () => Promise<File>;
   /** Original display filename (preserved even if OPFS uses an internal UUID name). */
   originalName: string;
   /** True if backed by an OPFS temp file that should be cleaned up after upload. */
   isStaged: boolean;
   /** Deletes the temporary OPFS copy (safe to call multiple times). */
   cleanup: () => Promise<void>;
+}
+
+function isMobileBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
 }
 
 async function getOpfsStagingDir(): Promise<FileSystemDirectoryHandle | null> {
@@ -95,6 +103,7 @@ async function stageSingleFileInOpfs(
 
     return {
       file: stableFile,
+      resolveFile: () => Promise.resolve(stableFile),
       originalName: file.name,
       isStaged: true,
       cleanup,
@@ -106,6 +115,7 @@ async function stageSingleFileInOpfs(
     }
     return {
       file,
+      resolveFile: () => Promise.resolve(file),
       originalName: file.name,
       isStaged: false,
       cleanup: async () => {},
@@ -117,41 +127,60 @@ async function stageSingleFileInOpfs(
  * Stages files for a multi-file upload batch so queued files (#2..N) don't lose
  * their mobile OS photo-picker handles while File #1 is uploading.
  *
- * File #1 starts immediately without waiting (unless `stageFirst` is true);
- * Files #2..N are staged into OPFS right away before File #1 finishes.
+ * - On desktop browsers, OS file handles stay valid across multi-file batches, so OPFS
+ *   duplication is bypassed completely (zero upfront disk I/O).
+ * - On mobile browsers, File #1 starts immediately while Files #2..N stage concurrently
+ *   in the background so the batch never stalls before File #1 begins.
  */
 export async function stageFilesForBatchUpload(
   files: File[],
-  options?: { stageFirst?: boolean },
+  options?: { stageFirst?: boolean; forceDesktopStaging?: boolean },
 ): Promise<StagedUploadFile[]> {
   if (files.length === 0) return [];
 
-  const shouldStage = options?.stageFirst ? true : files.length > 1;
+  const needsMobileStaging = options?.forceDesktopStaging || isMobileBrowser();
+  const shouldStage = needsMobileStaging && (options?.stageFirst ? true : files.length > 1);
   const dir = shouldStage ? await getOpfsStagingDir() : null;
   if (!dir) {
     return files.map((file) => ({
       file,
+      resolveFile: () => Promise.resolve(file),
       originalName: file.name,
       isStaged: false,
       cleanup: async () => {},
     }));
   }
 
-  const results: StagedUploadFile[] = [];
-  for (let i = 0; i < files.length; i++) {
-    const file = files[i]!;
+  return files.map((file, i) => {
     if (i === 0 && !options?.stageFirst) {
-      results.push({
+      return {
         file,
+        resolveFile: () => Promise.resolve(file),
         originalName: file.name,
         isStaged: false,
         cleanup: async () => {},
-      });
-    } else {
-      results.push(await stageSingleFileInOpfs(dir, file));
+      };
     }
-  }
-  return results;
+
+    // Kick off OPFS copy immediately in the background without blocking File #1!
+    const stagingPromise = stageSingleFileInOpfs(dir, file);
+    const entry: StagedUploadFile = {
+      file,
+      resolveFile: async () => {
+        const done = await stagingPromise;
+        entry.file = done.file;
+        entry.isStaged = done.isStaged;
+        return done.file;
+      },
+      originalName: file.name,
+      isStaged: false,
+      cleanup: async () => {
+        const done = await stagingPromise.catch(() => null);
+        if (done) await done.cleanup();
+      },
+    };
+    return entry;
+  });
 }
 
 /** Removes any orphaned OPFS staging files left behind by a previous crashed tab. */

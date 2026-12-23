@@ -29,6 +29,7 @@ import { Route as ApiSocialsEventsRouteImport } from './routes/api/socials/event
 import { Route as ApiSocialsMasterUploadRouteImport } from './routes/api/socials/master-upload'
 import { Route as ApiSocialsRawUploadRouteImport } from './routes/api/socials/raw-upload'
 import { Route as ApiSocialsUploadRouteImport } from './routes/api/socials/upload'
+import { Route as ApiSocialsUploadOneshotRouteImport } from './routes/api/socials/upload-oneshot'
 import { Route as ApiSocialsVaultUploadRouteImport } from './routes/api/socials/vault-upload'
 import { Route as ApiV1AnalyticsRouteImport } from './routes/api/v1/analytics'
 import { Route as ApiV1OpenapiRouteImport } from './routes/api/v1/openapi'
@@ -143,6 +144,11 @@ const ApiSocialsUploadRoute = ApiSocialsUploadRouteImport.update({
   path: '/api/socials/upload',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSocialsUploadOneshotRoute = ApiSocialsUploadOneshotRouteImport.update({
+  id: '/api/socials/upload-oneshot',
+  path: '/api/socials/upload-oneshot',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSocialsVaultUploadRoute = ApiSocialsVaultUploadRouteImport.update({
   id: '/api/socials/vault-upload',
   path: '/api/socials/vault-upload',
@@ -236,6 +242,7 @@ export interface FileRoutesByFullPath {
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/upload-oneshot': typeof ApiSocialsUploadOneshotRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/api/v1/analytics': typeof ApiV1AnalyticsRoute
   '/api/v1/openapi': typeof ApiV1OpenapiRoute
@@ -270,6 +277,7 @@ export interface FileRoutesByTo {
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/upload-oneshot': typeof ApiSocialsUploadOneshotRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/api/v1/analytics': typeof ApiV1AnalyticsRoute
   '/api/v1/openapi': typeof ApiV1OpenapiRoute
@@ -306,6 +314,7 @@ export interface FileRoutesById {
   '/api/socials/master-upload': typeof ApiSocialsMasterUploadRoute
   '/api/socials/raw-upload': typeof ApiSocialsRawUploadRoute
   '/api/socials/upload': typeof ApiSocialsUploadRoute
+  '/api/socials/upload-oneshot': typeof ApiSocialsUploadOneshotRoute
   '/api/socials/vault-upload': typeof ApiSocialsVaultUploadRoute
   '/api/v1/analytics': typeof ApiV1AnalyticsRoute
   '/api/v1/openapi': typeof ApiV1OpenapiRoute
@@ -343,6 +352,7 @@ export interface FileRouteTypes {
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/upload-oneshot'
     | '/api/socials/vault-upload'
     | '/api/v1/analytics'
     | '/api/v1/openapi'
@@ -377,6 +387,7 @@ export interface FileRouteTypes {
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/upload-oneshot'
     | '/api/socials/vault-upload'
     | '/api/v1/analytics'
     | '/api/v1/openapi'
@@ -412,6 +423,7 @@ export interface FileRouteTypes {
     | '/api/socials/master-upload'
     | '/api/socials/raw-upload'
     | '/api/socials/upload'
+    | '/api/socials/upload-oneshot'
     | '/api/socials/vault-upload'
     | '/api/v1/analytics'
     | '/api/v1/openapi'
@@ -442,6 +454,7 @@ export interface RootRouteChildren {
   ApiSocialsMasterUploadRoute: typeof ApiSocialsMasterUploadRoute
   ApiSocialsRawUploadRoute: typeof ApiSocialsRawUploadRoute
   ApiSocialsUploadRoute: typeof ApiSocialsUploadRoute
+  ApiSocialsUploadOneshotRoute: typeof ApiSocialsUploadOneshotRoute
   ApiSocialsVaultUploadRoute: typeof ApiSocialsVaultUploadRoute
   ApiV1AnalyticsRoute: typeof ApiV1AnalyticsRoute
   ApiV1OpenapiRoute: typeof ApiV1OpenapiRoute
@@ -599,6 +612,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiSocialsUploadRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/socials/upload-oneshot': {
+      id: '/api/socials/upload-oneshot'
+      path: '/api/socials/upload-oneshot'
+      fullPath: '/api/socials/upload-oneshot'
+      preLoaderRoute: typeof ApiSocialsUploadOneshotRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/socials/vault-upload': {
       id: '/api/socials/vault-upload'
       path: '/api/socials/vault-upload'
@@ -729,6 +749,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSocialsMasterUploadRoute: ApiSocialsMasterUploadRoute,
   ApiSocialsRawUploadRoute: ApiSocialsRawUploadRoute,
   ApiSocialsUploadRoute: ApiSocialsUploadRoute,
+  ApiSocialsUploadOneshotRoute: ApiSocialsUploadOneshotRoute,
   ApiSocialsVaultUploadRoute: ApiSocialsVaultUploadRoute,
   ApiV1AnalyticsRoute: ApiV1AnalyticsRoute,
   ApiV1OpenapiRoute: ApiV1OpenapiRoute,

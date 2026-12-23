@@ -18,8 +18,10 @@ import {
   abortS3MultipartUpload,
   buildStorageKey,
   completeS3MultipartUpload,
+  createPresignedS3Url,
   createS3MultipartUpload,
   getPublicMediaUrl,
+  getS3Config,
   guessContentType,
   headMediaObject,
   isDirectS3MultipartSupported,
@@ -37,6 +39,8 @@ import {
 /** S3/R2 minimum multipart chunk size is 5 MiB (except the last part). */
 export const S3_MULTIPART_MIN_PART_BYTES = 5 * 1024 * 1024;
 export const S3_MULTIPART_DEFAULT_PART_BYTES = 8 * 1024 * 1024;
+export const S3_MULTIPART_LARGE_PART_BYTES = 16 * 1024 * 1024;
+export const S3_SINGLE_PUT_MAX_BYTES = S3_MULTIPART_MIN_PART_BYTES;
 export const S3_MULTIPART_MAX_PARTS = 1000;
 
 export function purposeToNamespace(purpose: UploadPurpose): StorageNamespace {
@@ -50,7 +54,10 @@ export function computeMultipartPartSize(totalSize: number): {
   partSize: number;
   partCount: number;
 } {
-  let partSize = S3_MULTIPART_DEFAULT_PART_BYTES;
+  let partSize =
+    totalSize >= 100 * 1024 * 1024
+      ? S3_MULTIPART_LARGE_PART_BYTES
+      : S3_MULTIPART_DEFAULT_PART_BYTES;
   let partCount = Math.max(1, Math.ceil(totalSize / partSize));
   if (partCount > S3_MULTIPART_MAX_PARTS) {
     partSize = Math.ceil(totalSize / S3_MULTIPART_MAX_PARTS);
@@ -62,6 +69,13 @@ export function computeMultipartPartSize(totalSize: number): {
 
 export type DirectPresignInitResponse =
   | { strategy: "proxy_chunked" }
+  | {
+      strategy: "direct_s3_single";
+      objectId: string;
+      storageKey: string;
+      putUrl: string;
+      contentType: string;
+    }
   | {
       strategy: "direct_s3";
       objectId: string;
@@ -134,6 +148,41 @@ export async function initDirectMultipartUpload(params: {
       ? params.mimeType.trim().slice(0, 120)
       : guessContentType(fileName);
 
+  const objectId = `mobj-${randomUUID()}`;
+  const now = new Date();
+
+  // Fast path: single-part presigned PUT for files <= 16 MB (skips CreateMultipartUpload & CompleteMultipartUpload!)
+  const s3Config = getS3Config();
+  if (s3Config && totalSize <= S3_SINGLE_PUT_MAX_BYTES) {
+    const putUrl = createPresignedS3Url(s3Config, {
+      method: "PUT",
+      key: storageKey,
+      expiresInSec: 3600,
+    });
+    await db.insert(mediaObjects).values({
+      id: objectId,
+      workspaceId: params.workspaceId,
+      userId: params.userId,
+      storageKey,
+      namespace,
+      fileName,
+      mimeType,
+      sizeBytes: totalSize,
+      s3UploadId: null,
+      lifecycleTier: "hot",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    });
+    return {
+      strategy: "direct_s3_single",
+      objectId,
+      storageKey,
+      putUrl,
+      contentType: mimeType,
+    };
+  }
+
   const { uploadId } = await createS3MultipartUpload(storageKey, mimeType);
   const { partSize, partCount } = computeMultipartPartSize(totalSize);
   const parts = Array.from({ length: partCount }, (_, idx) => {
@@ -144,8 +193,6 @@ export async function initDirectMultipartUpload(params: {
     };
   });
 
-  const objectId = `mobj-${randomUUID()}`;
-  const now = new Date();
   await db.insert(mediaObjects).values({
     id: objectId,
     workspaceId: params.workspaceId,
@@ -201,12 +248,20 @@ export async function completeDirectMultipartUpload(params: {
   if (!obj) {
     throw new UploadError(404, "Upload object not found");
   }
-  if (!obj.s3UploadId) {
-    throw new UploadError(409, "Upload session is not a multipart upload");
-  }
 
-  const completed = await completeS3MultipartUpload(obj.storageKey, obj.s3UploadId, params.parts);
+  let completedKey = obj.storageKey;
+  if (obj.s3UploadId) {
+    if (params.parts.length === 0) {
+      throw new UploadError(400, "At least one uploaded part is required");
+    }
+    const completed = await completeS3MultipartUpload(obj.storageKey, obj.s3UploadId, params.parts);
+    completedKey = completed.key;
+  }
   const head = await headMediaObject(obj.storageKey);
+  if (!obj.s3UploadId && !head.exists) {
+    throw new UploadError(400, "Uploaded object not found in storage");
+  }
+  const completed = { key: completedKey };
   const verifiedSize = head.exists && head.sizeBytes > 0 ? head.sizeBytes : obj.sizeBytes;
   const now = new Date();
 

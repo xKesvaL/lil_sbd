@@ -1,5 +1,38 @@
 import { useEffect, useRef, useState } from "react";
 
+export interface LiveUploadEvent {
+  type: "upload.progress" | "upload.completed" | "upload.failed";
+  uploadId: string;
+  progressPct?: number;
+  result?: unknown;
+  error?: string;
+}
+
+type UploadEventListener = (event: LiveUploadEvent) => void;
+const uploadEventListeners = new Set<UploadEventListener>();
+
+/**
+ * Allows `chunked-uploader.ts` to receive real-time server FFmpeg completion
+ * notifications pushed over the existing `/api/socials/events` SSE connection
+ * without opening a duplicate EventSource.
+ */
+export function subscribeLiveUploadEvents(listener: UploadEventListener): () => void {
+  uploadEventListeners.add(listener);
+  return () => {
+    uploadEventListeners.delete(listener);
+  };
+}
+
+function dispatchLiveUploadEvent(event: LiveUploadEvent): void {
+  for (const listener of uploadEventListeners) {
+    try {
+      listener(event);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
 export interface LiveJobProgress {
   jobId: string;
   jobType: string;
@@ -115,6 +148,37 @@ export function useStudioEvents(options: {
     source.addEventListener("post.updated", () => {
       scheduleRefresh();
     });
+
+    const handleUploadSse =
+      (type: LiveUploadEvent["type"]) =>
+      (evt: Event) => {
+        try {
+          const parsed = JSON.parse((evt as MessageEvent).data) as {
+            payload?: {
+              uploadId?: string;
+              progressPct?: number;
+              result?: unknown;
+              error?: string;
+            };
+          };
+          const p = parsed.payload;
+          if (p?.uploadId) {
+            dispatchLiveUploadEvent({
+              type,
+              uploadId: p.uploadId,
+              progressPct: p.progressPct,
+              result: p.result,
+              error: p.error,
+            });
+          }
+        } catch {
+          // Ignore malformed SSE frame
+        }
+      };
+
+    source.addEventListener("upload.progress", handleUploadSse("upload.progress"));
+    source.addEventListener("upload.completed", handleUploadSse("upload.completed"));
+    source.addEventListener("upload.failed", handleUploadSse("upload.failed"));
 
     source.addEventListener("notification.new", (evt) => {
       try {

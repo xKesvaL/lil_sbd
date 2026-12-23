@@ -2,7 +2,9 @@ import type { UploadPurpose } from "#/lib/upload-policy";
 
 export const STUDIO_SW_URL = "/sw.js";
 export const BG_UPLOAD_DB_NAME = "studio-bg-uploads-v1";
+export const BG_UPLOAD_DB_VERSION = 2;
 export const BG_UPLOAD_STORE_NAME = "jobs";
+export const BG_UPLOAD_BLOB_STORE_NAME = "blobs";
 export const BG_UPLOAD_CHANNEL_NAME = "studio-bg-uploads";
 
 export type BackgroundUploadTransport =
@@ -40,6 +42,7 @@ export interface BackgroundUploadJobRecord {
   label: string;
   fileBlob?: Blob;
   uploadId?: string | null;
+  uploadToken?: string | null;
   chunkSize?: number;
   minChunkSize?: number;
   maxChunkSize?: number;
@@ -132,10 +135,19 @@ interface WakeLockSentinelLike {
   release(): Promise<void>;
 }
 
-const BG_FETCH_PROXY_CHUNK_BYTES = 4 * 1024 * 1024;
+const BG_FETCH_PROXY_CHUNK_BYTES = 8 * 1024 * 1024;
 const MAX_FALLBACK_BLOB_BYTES_FOR_BGFETCH = 200 * 1024 * 1024;
+/** Desktop foreground uploads <= 16 MB finish in ~0.5-1.5s directly without copying into IndexedDB. */
+const SKIP_SW_BLOB_COPY_DESKTOP_MAX_BYTES = 16 * 1024 * 1024;
 
 let swRegistrationPromise: Promise<ExtendedServiceWorkerRegistration | null> | null = null;
+let bgDbPromise: Promise<IDBDatabase | null> | null = null;
+
+export function isMobileUploadDevice(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+}
 
 export function getBackgroundUploadCapabilities(): BackgroundUploadCapabilities {
   if (typeof window === "undefined" || typeof navigator === "undefined") {
@@ -211,21 +223,44 @@ export async function getReadyStudioServiceWorker(
 
 function openBgUploadDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (bgDbPromise) return bgDbPromise;
+  bgDbPromise = new Promise((resolve) => {
     try {
-      const req = indexedDB.open(BG_UPLOAD_DB_NAME, 1);
+      const req = indexedDB.open(BG_UPLOAD_DB_NAME, BG_UPLOAD_DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains(BG_UPLOAD_STORE_NAME)) {
           db.createObjectStore(BG_UPLOAD_STORE_NAME, { keyPath: "id" });
         }
+        if (!db.objectStoreNames.contains(BG_UPLOAD_BLOB_STORE_NAME)) {
+          db.createObjectStore(BG_UPLOAD_BLOB_STORE_NAME, { keyPath: "id" });
+        }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          bgDbPromise = null;
+        };
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore
+          }
+          bgDbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        bgDbPromise = null;
+        resolve(null);
+      };
     } catch {
+      bgDbPromise = null;
       resolve(null);
     }
   });
+  return bgDbPromise;
 }
 
 function toSnapshot(job: BackgroundUploadJobRecord): BackgroundUploadJobSnapshot {
@@ -252,24 +287,21 @@ function toSnapshot(job: BackgroundUploadJobRecord): BackgroundUploadJobSnapshot
 export async function saveBackgroundUploadJob(job: BackgroundUploadJobRecord): Promise<boolean> {
   const db = await openBgUploadDb();
   if (!db) return false;
+  const { fileBlob, ...metaOnly } = job;
   return new Promise((resolve) => {
     try {
-      const tx = db.transaction(BG_UPLOAD_STORE_NAME, "readwrite");
-      tx.objectStore(BG_UPLOAD_STORE_NAME).put({ ...job, updatedAt: Date.now() });
-      tx.oncomplete = () => {
-        db.close();
-        resolve(true);
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve(false);
-      };
-      tx.onabort = () => {
-        db.close();
-        resolve(false);
-      };
+      const stores = fileBlob
+        ? [BG_UPLOAD_STORE_NAME, BG_UPLOAD_BLOB_STORE_NAME]
+        : [BG_UPLOAD_STORE_NAME];
+      const tx = db.transaction(stores, "readwrite");
+      tx.objectStore(BG_UPLOAD_STORE_NAME).put({ ...metaOnly, updatedAt: Date.now() });
+      if (fileBlob) {
+        tx.objectStore(BG_UPLOAD_BLOB_STORE_NAME).put({ id: job.id, blob: fileBlob });
+      }
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
     } catch {
-      db.close();
       resolve(false);
     }
   });
@@ -285,16 +317,11 @@ export async function getBackgroundUploadJobSnapshot(
       const tx = db.transaction(BG_UPLOAD_STORE_NAME, "readonly");
       const req = tx.objectStore(BG_UPLOAD_STORE_NAME).get(id);
       req.onsuccess = () => {
-        db.close();
         const row = req.result as BackgroundUploadJobRecord | undefined;
         resolve(row ? toSnapshot(row) : null);
       };
-      req.onerror = () => {
-        db.close();
-        resolve(null);
-      };
+      req.onerror = () => resolve(null);
     } catch {
-      db.close();
       resolve(null);
     }
   });
@@ -308,7 +335,6 @@ export async function listBackgroundUploadJobs(): Promise<BackgroundUploadJobSna
       const tx = db.transaction(BG_UPLOAD_STORE_NAME, "readonly");
       const req = tx.objectStore(BG_UPLOAD_STORE_NAME).getAll();
       req.onsuccess = () => {
-        db.close();
         const rows = Array.isArray(req.result) ? (req.result as BackgroundUploadJobRecord[]) : [];
         resolve(
           rows
@@ -317,12 +343,8 @@ export async function listBackgroundUploadJobs(): Promise<BackgroundUploadJobSna
             .sort((a, b) => b.updatedAt - a.updatedAt),
         );
       };
-      req.onerror = () => {
-        db.close();
-        resolve([]);
-      };
+      req.onerror = () => resolve([]);
     } catch {
-      db.close();
       resolve([]);
     }
   });
@@ -333,18 +355,17 @@ export async function deleteBackgroundUploadJob(id: string): Promise<void> {
   if (!db) return;
   await new Promise<void>((resolve) => {
     try {
-      const tx = db.transaction(BG_UPLOAD_STORE_NAME, "readwrite");
+      const stores = db.objectStoreNames.contains(BG_UPLOAD_BLOB_STORE_NAME)
+        ? [BG_UPLOAD_STORE_NAME, BG_UPLOAD_BLOB_STORE_NAME]
+        : [BG_UPLOAD_STORE_NAME];
+      const tx = db.transaction(stores, "readwrite");
       tx.objectStore(BG_UPLOAD_STORE_NAME).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      if (db.objectStoreNames.contains(BG_UPLOAD_BLOB_STORE_NAME)) {
+        tx.objectStore(BG_UPLOAD_BLOB_STORE_NAME).delete(id);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     } catch {
-      db.close();
       resolve();
     }
   });
@@ -615,18 +636,23 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
   originalSizeBytes: number;
   purpose: UploadPurpose;
   uploadId: string;
+  uploadToken?: string | null;
   clientDurationSec?: number | null;
   optimizedOnDevice?: boolean;
   vault?: { tags?: string[]; energyLevel?: string; label?: string };
   signal: AbortSignal;
   onSnapshot: SwBridgeProgressCallback;
 }): Promise<{ handled: true; result: TResult } | { handled: false }> {
+  // Desktop foreground files <= 16 MB upload far faster directly in memory than copying to OS Background Fetch + IDB
+  if (!isMobileUploadDevice() && params.file.size <= SKIP_SW_BLOB_COPY_DESKTOP_MAX_BYTES) {
+    return { handled: false };
+  }
   const reg = await getReadyStudioServiceWorker(1500);
   if (!reg?.active || !reg.backgroundFetch) {
     return { handled: false };
   }
 
-  const { file, uploadId, purpose, signal, onSnapshot } = params;
+  const { file, uploadId, uploadToken, purpose, signal, onSnapshot } = params;
   const jobId = makeJobId();
   const bgFetchId = `studio-upload-${jobId}`;
 
@@ -641,22 +667,24 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
     return { handled: false };
   }
 
-  // Build 4 MB parallel-safe chunk requests so we stay well below Cloudflare's 100 MB request cap
-  // and server MAX_UPLOAD_CHUNK_BYTES (16 MB), while letting the OS manage background transfer.
+  // Build 8 MB parallel-safe chunk requests well below server MAX_UPLOAD_CHUNK_BYTES (16 MB)
+  // and Cloudflare's 100 MB request cap while cutting request overhead in half.
   const requests: Request[] = [];
   const sessionUrl = `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
   for (let offset = 0; offset < file.size; offset += BG_FETCH_PROXY_CHUNK_BYTES) {
     const end = Math.min(file.size, offset + BG_FETCH_PROXY_CHUNK_BYTES);
     const slice = file.slice(offset, end);
+    const headers: Record<string, string> = {
+      "x-chunk-offset": String(offset),
+      "x-chunk-mode": "parallel",
+      "Content-Type": "application/octet-stream",
+    };
+    if (uploadToken) headers["x-upload-token"] = uploadToken;
     requests.push(
       new Request(sessionUrl, {
         method: "PUT",
         credentials: "include",
-        headers: {
-          "x-chunk-offset": String(offset),
-          "x-chunk-mode": "parallel",
-          "Content-Type": "application/octet-stream",
-        },
+        headers,
         body: slice,
       }),
     );
@@ -677,6 +705,7 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
     label: "Uploading in background (0%)...",
     ...(file.size <= MAX_FALLBACK_BLOB_BYTES_FOR_BGFETCH ? { fileBlob: file } : {}),
     uploadId,
+    uploadToken: uploadToken ?? null,
     clientDurationSec: params.clientDurationSec ?? null,
     optimizedOnDevice: params.optimizedOnDevice ?? false,
     vault: params.vault ?? null,
@@ -853,6 +882,7 @@ export async function tryRunServiceWorkerProxyUpload<TResult>(params: {
   originalSizeBytes: number;
   purpose: UploadPurpose;
   uploadId: string;
+  uploadToken?: string | null;
   chunkSize: number;
   minChunkSize: number;
   maxChunkSize: number;
@@ -862,6 +892,10 @@ export async function tryRunServiceWorkerProxyUpload<TResult>(params: {
   signal: AbortSignal;
   onSnapshot: SwBridgeProgressCallback;
 }): Promise<{ handled: true; result: TResult } | { handled: false }> {
+  // Desktop foreground files <= 16 MB complete faster directly in parallel Tier 3 without IDB blob duplication
+  if (!isMobileUploadDevice() && params.file.size <= SKIP_SW_BLOB_COPY_DESKTOP_MAX_BYTES) {
+    return { handled: false };
+  }
   const reg = await getReadyStudioServiceWorker(1500);
   if (!reg?.active) return { handled: false };
 
@@ -881,6 +915,7 @@ export async function tryRunServiceWorkerProxyUpload<TResult>(params: {
     label: "Uploading via Service Worker (0%)...",
     fileBlob: params.file,
     uploadId: params.uploadId,
+    uploadToken: params.uploadToken ?? null,
     chunkSize: params.chunkSize,
     minChunkSize: params.minChunkSize,
     maxChunkSize: params.maxChunkSize,

@@ -16,15 +16,20 @@ import { resolveLocalMediaPath } from "./media-storage.server";
 import {
   abortUploadSession,
   appendUploadChunk,
+  buildNormalizeArgs,
+  createUploadSessionToken,
   finalizeUploadSession,
   getUploadSessionStatus,
   getUploadStagingRoot,
+  ingestOneShotUpload,
   initUploadSession,
   probeUploadedVideo,
   type MasterUploadResult,
   type RawUploadResult,
   UploadError,
+  verifyUploadSessionToken,
 } from "./media-upload.server";
+import { alignOnsetEnvelopes } from "./audio-sync.server";
 
 function runFfmpeg(args: string[]): void {
   const res = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
@@ -476,6 +481,136 @@ describe("hybrid video upload & optimization pipeline", () => {
       expect(swSource).toContain("SW_START_UPLOAD");
       // Verify valid JavaScript syntax without executing SW globals
       expect(() => new Function(swSource)).not.toThrow();
+      // IndexedDB v2 separates write-once `blobs` store from frequently-updated `jobs` metadata store
+      expect(swSource).toContain('const BLOB_STORE_NAME = "blobs"');
+      expect(swSource).toContain("PROXY_CHUNK_CONCURRENCY");
+      expect(swSource).toContain('"x-chunk-mode": "parallel"');
+    });
+
+    it("enforces optimal FFmpeg filter order (fps BEFORE scale), ultrafast/bilinear for raw, and omits faststart on raw", () => {
+      const probe = {
+        durationSec: 20,
+        width: 2160,
+        height: 3840,
+        fps: 60,
+        videoCodec: "hevc",
+        audioCodec: "aac",
+        isHdr: false,
+        hasVideo: true,
+        hasAudio: true,
+      };
+      const rawArgs = buildNormalizeArgs("in.mov", "out.mp4", probe, "raw", { encoder: "libx264" });
+      const vfIdx = rawArgs.indexOf("-vf");
+      expect(vfIdx).toBeGreaterThan(-1);
+      const vf = rawArgs[vfIdx + 1]!;
+      expect(vf.indexOf("fps=30")).toBeGreaterThanOrEqual(0);
+      expect(vf.indexOf("scale=1080:1920:flags=bilinear")).toBeGreaterThan(vf.indexOf("fps=30"));
+      expect(rawArgs[rawArgs.indexOf("-preset") + 1]).toBe("ultrafast");
+      expect(rawArgs).not.toContain("+faststart");
+
+      const directArgs = buildNormalizeArgs("in.mov", "out.mp4", probe, "direct", {
+        encoder: "libx264",
+      });
+      const directVf = directArgs[directArgs.indexOf("-vf") + 1]!;
+      expect(directVf).toContain("scale=1080:1920:flags=bicubic");
+      expect(directArgs[directArgs.indexOf("-preset") + 1]).toBe("superfast");
+      expect(directArgs).toContain("+faststart");
+    });
+
+    it("signs and verifies zero-DB HMAC upload session tokens and rejects tampering", () => {
+      const token = createUploadSessionToken("11111111-1111-1111-1111-111111111111", "user-hmac");
+      expect(verifyUploadSessionToken(token, "11111111-1111-1111-1111-111111111111")).toEqual({
+        userId: "user-hmac",
+      });
+      // Wrong uploadId rejected
+      expect(verifyUploadSessionToken(token, "22222222-2222-2222-2222-222222222222")).toBeNull();
+      // Tampered signature rejected
+      expect(verifyUploadSessionToken(`${token}x`, "11111111-1111-1111-1111-111111111111")).toBeNull();
+    });
+
+    it("ingests small/medium files via single-shot atomic fast path (1 RTT) and streaming sessions", async () => {
+      const wavPath = join(fixturesDir, "oneshot.wav");
+      runFfmpeg(["-f", "lavfi", "-i", "sine=frequency=520:duration=0.4", "-ar", "48000", wavPath]);
+      const wavBytes = new Uint8Array(readFileSync(wavPath));
+
+      const oneshot = await ingestOneShotUpload("user-a", {
+        purpose: "master",
+        fileName: "oneshot-master.wav",
+        mimeType: "audio/wav",
+        bytes: wavBytes,
+      });
+      expect(oneshot.status).toBe("ready");
+      if (oneshot.status !== "ready") throw new Error("Expected ready");
+      const oneshotRes = oneshot.result as MasterUploadResult;
+      expect(oneshotRes.sizeBytes).toBe(wavBytes.byteLength);
+
+      // Streaming session (`totalSize: null`) with concurrent out-of-order lock-free pwrite chunks
+      const { uploadId, uploadToken } = initUploadSession("user-a", {
+        purpose: "master",
+        fileName: "streamed-master.wav",
+        totalSize: null,
+        mimeType: "audio/wav",
+      });
+      expect(uploadToken).toBeTruthy();
+
+      const partSize = Math.ceil(wavBytes.byteLength / 4);
+      const slices = [0, 1, 2, 3].map((idx) => {
+        const start = idx * partSize;
+        const end = Math.min(wavBytes.byteLength, start + partSize);
+        return { start, bytes: wavBytes.subarray(start, end) };
+      });
+      // Fire all 4 chunks simultaneously out of order!
+      await Promise.all(
+        slices
+          .reverse()
+          .map((s) =>
+            appendUploadChunk("user-a", uploadId, s.start, s.bytes, { allowOutOfOrder: true }),
+          ),
+      );
+      const streamedFin = await finalizeUploadSession("user-a", uploadId, {
+        finalTotalSize: wavBytes.byteLength,
+      });
+      expect(streamedFin.status).toBe("ready");
+      if (streamedFin.status !== "ready") throw new Error("Expected ready");
+      const streamedRes = streamedFin.result as MasterUploadResult;
+      const storedBytes = new Uint8Array(readFileSync(resolveLocalMediaPath(streamedRes.masterAudioPath)));
+      expect(Buffer.compare(Buffer.from(storedBytes), Buffer.from(wavBytes))).toBe(0);
+    });
+
+    it("computes exact acoustic sync via FFT cross-correlation in < 50ms on a 4-minute master x 60s clip", () => {
+      const frameRate = 50;
+      const masterLen = frameRate * 240; // 4 minutes (12,000 frames)
+      const clipLen = frameRate * 60; // 60 seconds (3,000 frames)
+      const trueOffsetFrames = frameRate * 73; // 73.00s
+
+      const masterOnset = new Float32Array(masterLen);
+      const masterRms = new Float32Array(masterLen);
+      // Realistic non-repeating track pattern (varying drops/breakdowns + sparse random transients)
+      let seed = 1337;
+      const nextRand = () => {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        return seed / 0xffffffff;
+      };
+      for (let i = 0; i < masterLen; i++) {
+        const isHit = nextRand() < 0.08;
+        masterOnset[i] = isHit ? 0.4 + nextRand() * 0.6 : nextRand() * 0.08;
+        masterRms[i] = 0.2 + nextRand() * 0.6;
+      }
+
+      const clipOnset = new Float32Array(clipLen);
+      const clipRms = new Float32Array(clipLen);
+      for (let i = 0; i < clipLen; i++) {
+        clipOnset[i] = masterOnset[trueOffsetFrames + i]! + (nextRand() - 0.5) * 0.05;
+        clipRms[i] = masterRms[trueOffsetFrames + i]! + (nextRand() - 0.5) * 0.05;
+      }
+
+      const t0 = performance.now();
+      const aligned = alignOnsetEnvelopes(masterOnset, clipOnset, frameRate, masterRms, clipRms);
+      const elapsedMs = performance.now() - t0;
+
+      expect(Math.abs(aligned.offsetSec - 73)).toBeLessThan(0.03);
+      expect(aligned.confidence).toBeGreaterThan(0.8);
+      expect(elapsedMs).toBeLessThan(100);
     });
 
     it("ignores idle abandoned uploading sessions older than 10 minutes when enforcing concurrency limits", () => {

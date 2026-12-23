@@ -1,40 +1,46 @@
 /* eslint-disable no-restricted-globals */
 /**
- * LIL SBD Studio — Background Upload Service Worker
+ * LIL SBD Studio — Background Upload Service Worker (v2)
  *
  * Keeps media uploads alive across route switches, backgrounded mobile apps,
  * and transient drops via:
  *   1. OS-level Background Fetch API (Chrome/Edge Android & Desktop)
- *   2. Service Worker chunked streaming backed by IndexedDB job + blob persistence
+ *   2. Service Worker parallel chunked streaming backed by IndexedDB v2
+ *      (`jobs` metadata store separated from write-once `blobs` store)
  *   3. Background Sync (`studio-upload-sync`) auto-resume when connectivity returns
  *
  * Intentionally registers NO general `fetch` interception handler so SSR,
  * API auth cookies, media streams, and dev HMR remain untouched.
  */
 
-const SW_VERSION = "studio-sw-v1";
+const SW_VERSION = "studio-sw-v2";
 const DB_NAME = "studio-bg-uploads-v1";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = "jobs";
+const BLOB_STORE_NAME = "blobs";
 const BROADCAST_CHANNEL_NAME = "studio-bg-uploads";
 const SYNC_TAG = "studio-upload-sync";
 
 const MIN_CHUNK_BYTES = 256 * 1024;
-const MAX_ADAPTIVE_CHUNK_BYTES = 8 * 1024 * 1024;
-const DEFAULT_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_ADAPTIVE_CHUNK_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CHUNK_BYTES = 4 * 1024 * 1024;
 const FAST_CHUNK_THRESHOLD_MS = 2000;
 const SLOW_CHUNK_THRESHOLD_MS = 12000;
 const MAX_CHUNK_RETRIES = 6;
 const MAX_FINALIZE_RETRIES = 5;
 const MAX_POLL_ERRORS = 12;
-const POLL_INTERVAL_MS = 1200;
+const INITIAL_POLL_INTERVAL_MS = 350;
+const MAX_POLL_INTERVAL_MS = 850;
 const CHUNK_TIMEOUT_MS = 90000;
 const FINALIZE_TIMEOUT_MS = 180000;
-const DIRECT_S3_CONCURRENCY = 3;
+const PROXY_CHUNK_CONCURRENCY = 4;
+const DIRECT_S3_CONCURRENCY = 6;
 const TERMINAL_JOB_TTL_MS = 30 * 60 * 1000;
 
 /** @type {Map<string, { abortController: AbortController; promise: Promise<void> }>} */
 const activeRuns = new Map();
+/** @type {Promise<IDBDatabase> | null} */
+let cachedDbPromise = null;
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -50,21 +56,43 @@ self.addEventListener("activate", (event) => {
 });
 
 // ============================================================================
-// IndexedDB persistence
+// IndexedDB v2 persistence (singleton DB handle; blobs stored ONCE separately)
 // ============================================================================
 
 function openJobsDb() {
-  return new Promise((resolve, reject) => {
+  if (cachedDbPromise) return cachedDbPromise;
+  cachedDbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: "id" });
       }
+      if (!db.objectStoreNames.contains(BLOB_STORE_NAME)) {
+        db.createObjectStore(BLOB_STORE_NAME, { keyPath: "id" });
+      }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error("Could not open upload DB"));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        cachedDbPromise = null;
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch {
+          // Ignore
+        }
+        cachedDbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      cachedDbPromise = null;
+      reject(req.error || new Error("Could not open upload DB"));
+    };
   });
+  return cachedDbPromise;
 }
 
 async function getJob(id) {
@@ -72,14 +100,8 @@ async function getJob(id) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
     const req = tx.objectStore(STORE_NAME).get(id);
-    req.onsuccess = () => {
-      db.close();
-      resolve(req.result || null);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error || new Error("Could not read upload job"));
-    };
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => reject(req.error || new Error("Could not read upload job"));
   });
 }
 
@@ -88,49 +110,65 @@ async function getAllJobs() {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readonly");
     const req = tx.objectStore(STORE_NAME).getAll();
-    req.onsuccess = () => {
-      db.close();
-      resolve(Array.isArray(req.result) ? req.result : []);
-    };
-    req.onerror = () => {
-      db.close();
-      reject(req.error || new Error("Could not list upload jobs"));
-    };
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = () => reject(req.error || new Error("Could not list upload jobs"));
   });
 }
 
 async function putJob(job) {
   const db = await openJobsDb();
+  // Never store binary fileBlob inside the frequently-updated metadata store!
+  const { fileBlob: _ignoredBlob, ...metaOnly } = job;
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
-    tx.objectStore(STORE_NAME).put({ ...job, updatedAt: Date.now() });
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error || new Error("Could not save upload job"));
-    };
+    tx.objectStore(STORE_NAME).put({ ...metaOnly, updatedAt: Date.now() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("Could not save upload job"));
   });
 }
 
+async function getJobBlob(id) {
+  const db = await openJobsDb();
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(BLOB_STORE_NAME, "readonly");
+      const req = tx.objectStore(BLOB_STORE_NAME).get(id);
+      req.onsuccess = () => resolve(req.result?.blob || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function deleteJobBlob(id) {
+  try {
+    const db = await openJobsDb();
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(BLOB_STORE_NAME, "readwrite");
+        tx.objectStore(BLOB_STORE_NAME).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
 async function deleteJob(id) {
+  await deleteJobBlob(id);
   const db = await openJobsDb();
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, "readwrite");
       tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        resolve();
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
     } catch {
-      db.close();
       resolve();
     }
   });
@@ -250,14 +288,6 @@ function computeBackoffMs(attempt) {
   return Math.round(base * jitter);
 }
 
-function computeNextChunkSize(currentSize, ok, elapsedMs, wasFullChunk, minSize, maxSize) {
-  const clamp = (n) => Math.max(minSize, Math.min(maxSize, n));
-  if (!ok) return clamp(Math.floor(currentSize / 2));
-  if (elapsedMs > SLOW_CHUNK_THRESHOLD_MS) return clamp(Math.floor(currentSize / 2));
-  if (wasFullChunk && elapsedMs < FAST_CHUNK_THRESHOLD_MS) return clamp(currentSize * 2);
-  return clamp(currentSize);
-}
-
 function sleep(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal && signal.aborted) {
@@ -319,6 +349,19 @@ async function fetchJsonWithRetry(url, init, opts) {
   }
 }
 
+function buildAuthHeaders(job, extra) {
+  const headers = { ...(extra || {}) };
+  if (job.uploadToken) {
+    headers["x-upload-token"] = job.uploadToken;
+  }
+  return headers;
+}
+
+function isRangeCovered(ranges, start, end) {
+  if (!Array.isArray(ranges)) return false;
+  return ranges.some((r) => Array.isArray(r) && r[0] <= start && r[1] >= end);
+}
+
 // ============================================================================
 // Server finalization & FFmpeg polling (shared by SW runner & Background Fetch)
 // ============================================================================
@@ -327,7 +370,7 @@ async function finalizeProxyJob(job, signal) {
   const sessionUrl = `/api/socials/uploads/${encodeURIComponent(job.uploadId)}`;
 
   // Free blob bytes immediately once upload is complete
-  delete job.fileBlob;
+  await deleteJobBlob(job.id);
   job.stage = "finalizing";
   job.stagePct = 100;
   job.uploadedBytes = job.totalSize;
@@ -337,7 +380,11 @@ async function finalizeProxyJob(job, signal) {
 
   const fin = await fetchJsonWithRetry(
     sessionUrl,
-    { method: "POST", credentials: "include" },
+    {
+      method: "POST",
+      credentials: "include",
+      headers: buildAuthHeaders(job),
+    },
     {
       signal,
       maxRetries: MAX_FINALIZE_RETRIES,
@@ -365,7 +412,7 @@ async function finalizeProxyJob(job, signal) {
     return job;
   }
 
-  // Server-side FFmpeg normalization fallback
+  // Server-side FFmpeg normalization fallback (fast initial polling ramping smoothly)
   let lastPct = typeof fin.body?.progressPct === "number" ? fin.body.progressPct : 0;
   job.stage = "optimizing_server";
   job.stagePct = lastPct;
@@ -374,18 +421,26 @@ async function finalizeProxyJob(job, signal) {
   await broadcastEvent("UPLOAD_PROGRESS", job);
 
   let consecutiveErrors = 0;
+  let pollAttempt = 0;
   while (true) {
+    pollAttempt++;
+    const basePollMs =
+      pollAttempt <= 8 ? INITIAL_POLL_INTERVAL_MS : MAX_POLL_INTERVAL_MS;
     const waitMs =
       consecutiveErrors > 0
-        ? Math.max(POLL_INTERVAL_MS, computeBackoffMs(consecutiveErrors))
-        : POLL_INTERVAL_MS;
+        ? Math.max(basePollMs, computeBackoffMs(consecutiveErrors))
+        : basePollMs;
     await sleep(waitMs, signal);
 
     let statusRes;
     try {
       statusRes = await fetchWithTimeout(
         sessionUrl,
-        { method: "GET", credentials: "include" },
+        {
+          method: "GET",
+          credentials: "include",
+          headers: buildAuthHeaders(job),
+        },
         signal,
         30000,
       );
@@ -426,17 +481,19 @@ async function finalizeProxyJob(job, signal) {
     }
 
     const pct = typeof statusJson.progressPct === "number" ? statusJson.progressPct : lastPct;
-    lastPct = pct;
-    job.stage = "optimizing_server";
-    job.stagePct = pct;
-    job.label = `Optimizing on server (${pct}%)...`;
-    await putJob(job);
-    await broadcastEvent("UPLOAD_PROGRESS", job);
+    if (pct !== lastPct) {
+      lastPct = pct;
+      job.stage = "optimizing_server";
+      job.stagePct = pct;
+      job.label = `Optimizing on server (${pct}%)...`;
+      await putJob(job);
+      await broadcastEvent("UPLOAD_PROGRESS", job);
+    }
   }
 }
 
 async function finalizeDirectS3Job(job, orderedParts, signal) {
-  delete job.fileBlob;
+  await deleteJobBlob(job.id);
   job.stage = "finalizing";
   job.stagePct = 100;
   job.uploadedBytes = job.totalSize;
@@ -480,11 +537,10 @@ async function finalizeDirectS3Job(job, orderedParts, signal) {
 }
 
 // ============================================================================
-// Service Worker Chunked Runners (Proxy & Direct S3/R2)
+// Service Worker Parallel Chunked Runners (Proxy & Direct S3/R2)
 // ============================================================================
 
 async function runProxyUploadInSw(job, signal) {
-  // If already finalizing or optimizing on server, resume directly there
   if (job.stage === "finalizing" || job.stage === "optimizing_server") {
     if (job.uploadId) {
       await finalizeProxyJob(job, signal);
@@ -492,24 +548,30 @@ async function runProxyUploadInSw(job, signal) {
     }
   }
 
-  const blob = job.fileBlob;
+  const blob = (await getJobBlob(job.id)) || job.fileBlob;
   if (!blob || typeof blob.slice !== "function") {
     throw new Error("Upload file data is no longer available. Please re-select the file.");
   }
 
-  // Ensure server session exists and reconcile offset
+  let serverRanges = [];
+
+  // Reconcile server session state & already-persisted byte ranges
   if (job.uploadId) {
     try {
       const checkRes = await fetchWithTimeout(
         `/api/socials/uploads/${encodeURIComponent(job.uploadId)}`,
-        { method: "GET", credentials: "include" },
+        {
+          method: "GET",
+          credentials: "include",
+          headers: buildAuthHeaders(job),
+        },
         signal,
         15000,
       );
       if (checkRes.ok) {
         const statusBody = await checkRes.json().catch(() => null);
         if (statusBody?.status === "ready") {
-          delete job.fileBlob;
+          await deleteJobBlob(job.id);
           job.stage = "ready";
           job.stagePct = 100;
           job.uploadedBytes = job.totalSize;
@@ -523,19 +585,22 @@ async function runProxyUploadInSw(job, signal) {
           await finalizeProxyJob(job, signal);
           return;
         }
+        if (Array.isArray(statusBody?.receivedRanges)) {
+          serverRanges = statusBody.receivedRanges;
+        } else if (typeof statusBody?.receivedBytes === "number" && statusBody.receivedBytes > 0) {
+          serverRanges = [[0, statusBody.receivedBytes]];
+        }
         if (typeof statusBody?.receivedBytes === "number" && Number.isFinite(statusBody.receivedBytes)) {
-          job.offset = Math.max(0, Math.min(job.totalSize, statusBody.receivedBytes));
-          job.uploadedBytes = job.offset;
+          job.uploadedBytes = Math.max(0, Math.min(job.totalSize, statusBody.receivedBytes));
         }
       } else if (checkRes.status === 404) {
-        // Stale server session (>2h old) — transparently create a new session from persisted blob
         job.uploadId = null;
+        job.uploadToken = null;
         job.offset = 0;
         job.uploadedBytes = 0;
       }
     } catch (err) {
       if (isAbortError(err) || signal.aborted) throw makeAbortError();
-      // Keep saved offset and proceed to retry loop
     }
   }
 
@@ -563,6 +628,7 @@ async function runProxyUploadInSw(job, signal) {
       throw new Error(initRes.body?.error || `Could not start upload (${initRes.status})`);
     }
     job.uploadId = initRes.body.uploadId;
+    job.uploadToken = initRes.body.uploadToken || null;
     job.minChunkSize =
       typeof initRes.body.minChunkSize === "number" && initRes.body.minChunkSize > 0
         ? initRes.body.minChunkSize
@@ -588,174 +654,151 @@ async function runProxyUploadInSw(job, signal) {
   }
 
   const sessionUrl = `/api/socials/uploads/${encodeURIComponent(job.uploadId)}`;
-  const minChunkSize = job.minChunkSize || MIN_CHUNK_BYTES;
   const maxChunkSize = job.maxChunkSize || MAX_ADAPTIVE_CHUNK_BYTES;
-  let currentChunkSize = job.chunkSize || DEFAULT_CHUNK_BYTES;
-  let offset = job.offset || 0;
+  // Choose chunk size based on file size so large files saturate uplink with fewer HTTP requests
+  const partChunkSize = Math.max(
+    job.minChunkSize || MIN_CHUNK_BYTES,
+    Math.min(
+      maxChunkSize,
+      job.totalSize >= 64 * 1024 * 1024 ? 8 * 1024 * 1024 : job.chunkSize || DEFAULT_CHUNK_BYTES,
+    ),
+  );
 
-  while (offset < job.totalSize) {
-    if (signal.aborted) throw makeAbortError();
+  /** @type {Array<{ start: number; end: number }>} */
+  const pendingChunks = [];
+  let alreadyUploaded = 0;
+  for (let start = 0; start < job.totalSize; start += partChunkSize) {
+    const end = Math.min(job.totalSize, start + partChunkSize);
+    if (isRangeCovered(serverRanges, start, end)) {
+      alreadyUploaded += end - start;
+    } else {
+      pendingChunks.push({ start, end });
+    }
+  }
 
-    let attempt = 0;
-    let chunkSent = false;
+  let uploadedBytes = Math.max(job.uploadedBytes || 0, alreadyUploaded);
+  let cursor = 0;
+  let pausedForNetwork = false;
+  let fatalError = null;
+  let lastMetaSaveMs = 0;
 
-    while (!chunkSent) {
+  const persistProgress = async (force) => {
+    const now = Date.now();
+    if (!force && now - lastMetaSaveMs < 400) return;
+    lastMetaSaveMs = now;
+    const pct =
+      uploadedBytes >= job.totalSize
+        ? 100
+        : Math.min(99, Math.round((uploadedBytes / job.totalSize) * 100));
+    job.uploadedBytes = Math.min(job.totalSize, uploadedBytes);
+    job.stage = "uploading";
+    job.stagePct = pct;
+    job.label = `Uploading in background (${pct}%)...`;
+    await putJob(job);
+    await broadcastEvent("UPLOAD_PROGRESS", job);
+  };
+
+  const worker = async () => {
+    while (true) {
       if (signal.aborted) throw makeAbortError();
+      if (pausedForNetwork || fatalError) return;
+      const idx = cursor++;
+      if (idx >= pendingChunks.length) break;
+      const chunkSpec = pendingChunks[idx];
 
-      const end = Math.min(offset + currentChunkSize, job.totalSize);
-      const rawChunk = blob.slice(offset, end);
       let chunkBytes;
       try {
+        const rawChunk = blob.slice(chunkSpec.start, chunkSpec.end);
         chunkBytes = new Uint8Array(await rawChunk.arrayBuffer());
         if (rawChunk.size > 0 && chunkBytes.byteLength === 0) {
           throw new Error("Empty chunk read");
         }
       } catch {
-        throw new Error(
+        fatalError = new Error(
           "Your device closed access to this video before it could be uploaded. Please re-select the clip.",
         );
-      }
-      const wasFullChunk = chunkBytes.byteLength === currentChunkSize;
-      const attemptStart = Date.now();
-      let lastErr = null;
-      let fatalErr = null;
-
-      try {
-        const putRes = await fetchWithTimeout(
-          sessionUrl,
-          {
-            method: "PUT",
-            credentials: "include",
-            headers: {
-              "x-chunk-offset": String(offset),
-              "Content-Type": "application/octet-stream",
-            },
-            body: chunkBytes,
-          },
-          signal,
-          CHUNK_TIMEOUT_MS,
-        );
-
-        const body = await putRes.json().catch(() => null);
-
-        if (putRes.ok) {
-          const elapsedMs = Date.now() - attemptStart;
-          currentChunkSize = computeNextChunkSize(
-            currentChunkSize,
-            true,
-            elapsedMs,
-            wasFullChunk,
-            minChunkSize,
-            maxChunkSize,
-          );
-          offset = typeof body?.receivedBytes === "number" ? body.receivedBytes : end;
-          const pct =
-            offset >= job.totalSize ? 100 : Math.min(99, Math.round((offset / job.totalSize) * 100));
-          job.offset = offset;
-          job.chunkSize = currentChunkSize;
-          job.uploadedBytes = offset;
-          job.stage = "uploading";
-          job.stagePct = pct;
-          job.label = `Uploading in background (${pct}%)...`;
-          await putJob(job);
-          await broadcastEvent("UPLOAD_PROGRESS", job);
-          chunkSent = true;
-          continue;
-        }
-
-        if (putRes.status === 409 && typeof body?.receivedBytes === "number") {
-          offset = body.receivedBytes;
-          job.offset = offset;
-          job.uploadedBytes = offset;
-          await putJob(job);
-          chunkSent = true;
-          continue;
-        }
-
-        const msg = typeof body?.error === "string" ? body.error : `Upload failed (${putRes.status})`;
-        if (!isRetryableStatus(putRes.status)) {
-          fatalErr = new Error(msg);
-        } else {
-          lastErr = new Error(msg);
-        }
-      } catch (err) {
-        if (isAbortError(err) || signal.aborted) throw makeAbortError();
-        lastErr = err instanceof Error ? err : new Error("Network interrupted during chunk upload");
-      }
-
-      if (fatalErr) throw fatalErr;
-
-      currentChunkSize = computeNextChunkSize(
-        currentChunkSize,
-        false,
-        0,
-        false,
-        minChunkSize,
-        maxChunkSize,
-      );
-
-      // Reconcile server offset in case the response was lost while switching apps
-      try {
-        const statusRes = await fetchWithTimeout(
-          sessionUrl,
-          { method: "GET", credentials: "include" },
-          signal,
-          15000,
-        );
-        if (statusRes.ok) {
-          const statusBody = await statusRes.json().catch(() => null);
-          if (typeof statusBody?.receivedBytes === "number" && statusBody.receivedBytes > offset) {
-            offset = statusBody.receivedBytes;
-            const pct =
-              offset >= job.totalSize
-                ? 100
-                : Math.min(99, Math.round((offset / job.totalSize) * 100));
-            job.offset = offset;
-            job.uploadedBytes = offset;
-            job.stage = "uploading";
-            job.stagePct = pct;
-            job.label = `Uploading in background (${pct}%)...`;
-            await putJob(job);
-            await broadcastEvent("UPLOAD_PROGRESS", job);
-            chunkSent = true;
-            continue;
-          }
-        }
-      } catch (err) {
-        if (isAbortError(err) || signal.aborted) throw makeAbortError();
-      }
-
-      if (attempt >= MAX_CHUNK_RETRIES) {
-        // Instead of permanently losing progress when a phone pauses network in background,
-        // keep the blob + offset saved in IndexedDB and schedule Background Sync resume!
-        const pct = Math.min(99, Math.round((offset / job.totalSize) * 100));
-        job.stage = "paused_background";
-        job.stagePct = pct;
-        job.label = `Paused at ${pct}% — will resume automatically`;
-        job.error = null;
-        await putJob(job);
-        await broadcastEvent("UPLOAD_PAUSED", job);
-        await registerBackgroundSync();
         return;
       }
 
-      attempt++;
-      const retryPct = Math.min(99, Math.round((offset / job.totalSize) * 100));
-      job.stage = "uploading";
-      job.stagePct = retryPct;
-      job.label = `Reconnecting — resuming from ${retryPct}% (${attempt}/${MAX_CHUNK_RETRIES})...`;
-      await putJob(job);
-      await broadcastEvent("UPLOAD_PROGRESS", job);
+      let attempt = 0;
+      let sent = false;
+      while (!sent) {
+        if (signal.aborted) throw makeAbortError();
+        if (pausedForNetwork || fatalError) return;
 
-      await sleep(computeBackoffMs(attempt), signal);
+        try {
+          const putRes = await fetchWithTimeout(
+            sessionUrl,
+            {
+              method: "PUT",
+              credentials: "include",
+              headers: buildAuthHeaders(job, {
+                "x-chunk-offset": String(chunkSpec.start),
+                "x-chunk-mode": "parallel",
+                "Content-Type": "application/octet-stream",
+              }),
+              body: chunkBytes,
+            },
+            signal,
+            CHUNK_TIMEOUT_MS,
+          );
+
+          const body = await putRes.json().catch(() => null);
+          if (putRes.ok) {
+            if (typeof body?.receivedBytes === "number") {
+              uploadedBytes = Math.max(uploadedBytes, body.receivedBytes);
+            } else {
+              uploadedBytes = Math.min(job.totalSize, uploadedBytes + chunkBytes.byteLength);
+            }
+            sent = true;
+            await persistProgress(false);
+            break;
+          }
+
+          const msg =
+            typeof body?.error === "string" ? body.error : `Upload failed (${putRes.status})`;
+          if (!isRetryableStatus(putRes.status)) {
+            fatalError = new Error(msg);
+            return;
+          }
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) throw makeAbortError();
+        }
+
+        if (attempt >= MAX_CHUNK_RETRIES) {
+          pausedForNetwork = true;
+          return;
+        }
+        attempt++;
+        await sleep(computeBackoffMs(attempt), signal);
+      }
     }
+  };
+
+  const workerCount = Math.min(PROXY_CHUNK_CONCURRENCY, Math.max(1, pendingChunks.length));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  if (fatalError) throw fatalError;
+
+  if (pausedForNetwork) {
+    const pct = Math.min(99, Math.round((uploadedBytes / job.totalSize) * 100));
+    job.uploadedBytes = Math.min(job.totalSize, uploadedBytes);
+    job.stage = "paused_background";
+    job.stagePct = pct;
+    job.label = `Paused at ${pct}% — will resume automatically`;
+    job.error = null;
+    await putJob(job);
+    await broadcastEvent("UPLOAD_PAUSED", job);
+    await registerBackgroundSync();
+    return;
   }
 
+  await persistProgress(true);
   await finalizeProxyJob(job, signal);
 }
 
 async function runDirectS3UploadInSw(job, signal) {
-  const blob = job.fileBlob;
+  const blob = (await getJobBlob(job.id)) || job.fileBlob;
   if (!blob || typeof blob.slice !== "function") {
     throw new Error("Upload file data is no longer available. Please re-select the file.");
   }
@@ -776,6 +819,7 @@ async function runDirectS3UploadInSw(job, signal) {
   const remaining = parts.filter((p) => !completedParts[p.partNumber]);
   let cursor = 0;
   let pausedForNetwork = false;
+  let lastMetaSaveMs = 0;
 
   const worker = async () => {
     while (true) {
@@ -836,7 +880,11 @@ async function runDirectS3UploadInSw(job, signal) {
       job.stage = "uploading";
       job.stagePct = pct;
       job.label = `Uploading directly to edge (${pct}%)...`;
-      await putJob(job);
+      const now = Date.now();
+      if (now - lastMetaSaveMs >= 350 || uploadedBytes >= job.totalSize) {
+        lastMetaSaveMs = now;
+        await putJob(job);
+      }
       await broadcastEvent("UPLOAD_PROGRESS", job);
     }
   };
@@ -875,7 +923,6 @@ function startOrAttachJobRun(jobId) {
       (job.strategy === "background_fetch_proxy" || job.strategy === "background_fetch_s3") &&
       job.stage === "uploading"
     ) {
-      // OS Background Fetch owns this transfer until backgroundfetchsuccess/fail fires
       return;
     }
 
@@ -890,7 +937,7 @@ function startOrAttachJobRun(jobId) {
         return;
       }
       const latest = (await getJob(jobId)) || job;
-      delete latest.fileBlob;
+      await deleteJobBlob(jobId);
       latest.stage = "failed";
       latest.error = err instanceof Error ? err.message : "Upload failed";
       latest.label = latest.error;
@@ -941,6 +988,7 @@ async function cancelJobInSw(jobId) {
     fetch(`/api/socials/uploads/${encodeURIComponent(job.uploadId)}`, {
       method: "DELETE",
       credentials: "include",
+      headers: buildAuthHeaders(job),
     }).catch(() => {});
   } else if (job.objectId) {
     fetch("/api/socials/uploads/presign-abort", {
@@ -952,7 +1000,6 @@ async function cancelJobInSw(jobId) {
   }
 
   job.stage = "cancelled";
-  delete job.fileBlob;
   await deleteJob(jobId);
   await broadcastEvent("UPLOAD_CANCELLED", job);
 }
@@ -1028,7 +1075,6 @@ self.addEventListener("backgroundfetchsuccess", (event) => {
           }));
           await finalizeDirectS3Job(job, orderedParts, controller.signal);
         } else {
-          // Verify all chunk responses were accepted before finalizing
           const records = await bgFetch.matchAll();
           for (const record of records) {
             const res = await record.responseReady;
@@ -1048,7 +1094,7 @@ self.addEventListener("backgroundfetchsuccess", (event) => {
         }
       } catch (err) {
         if (isAbortError(err)) return;
-        delete job.fileBlob;
+        await deleteJobBlob(job.id);
         job.stage = "failed";
         job.error = err instanceof Error ? err.message : "Background upload finalization failed";
         job.label = job.error;
@@ -1073,8 +1119,8 @@ self.addEventListener("backgroundfetchfail", (event) => {
       const job = await getJobByBgFetchId(bgFetch.id);
       if (!job) return;
 
-      // If we still have the blob in IndexedDB, mark paused_background so SW can resume cleanly!
-      if (job.fileBlob && job.strategy === "background_fetch_proxy") {
+      const blob = await getJobBlob(job.id);
+      if (blob && job.strategy === "background_fetch_proxy") {
         job.strategy = "proxy_chunked";
         job.transport = "service_worker";
         job.stage = "paused_background";
@@ -1086,7 +1132,7 @@ self.addEventListener("backgroundfetchfail", (event) => {
         return;
       }
 
-      delete job.fileBlob;
+      await deleteJobBlob(job.id);
       job.stage = "failed";
       job.error =
         bgFetch.failureReason && bgFetch.failureReason !== ""

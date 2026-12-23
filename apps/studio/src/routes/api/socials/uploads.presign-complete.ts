@@ -32,7 +32,8 @@ export const Route = createFileRoute("/api/socials/uploads/presign-complete")({
             )
             .map((p) => ({ partNumber: p.partNumber, etag: p.etag }));
 
-          if (parts.length === 0) {
+          const isSinglePut = body.singlePut === true;
+          if (!isSinglePut && parts.length === 0) {
             return Response.json({ error: "At least one uploaded part is required" }, { status: 400 });
           }
 

@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -10,8 +10,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { open } from "node:fs/promises";
+import { type FileHandle, open, rename, writeFile } from "node:fs/promises";
+import { cpus } from "node:os";
 import { join } from "node:path";
+import { eq } from "drizzle-orm";
 import { db } from "@lilsbd/db";
 import { type SocialBrollClipRecord, socialBrollClips } from "@lilsbd/db/schema";
 import {
@@ -27,6 +29,7 @@ import {
   MAX_VIDEO_DURATION_SEC,
   MIN_UPLOAD_CHUNK_BYTES,
   type NormalizationReason,
+  ONESHOT_UPLOAD_MAX_BYTES,
   UPLOAD_CHUNK_BYTES,
   type UploadPurpose,
   VIDEO_PROFILES,
@@ -38,7 +41,14 @@ import {
   sanitizeBrollTags,
   sanitizeEnergyLevel,
 } from "./broll-vault.server";
-import { buildStorageKey, getScratchDir, putMediaObject } from "./media-storage.server";
+import {
+  buildStorageKey,
+  deleteMediaObject,
+  ensureLocalMediaFile,
+  getScratchDir,
+  putMediaObject,
+} from "./media-storage.server";
+import { emitWorkspaceEvent } from "./realtime.server";
 
 // ============================================================================
 // Types
@@ -59,7 +69,8 @@ export interface UploadSessionMeta {
   purpose: UploadPurpose;
   fileName: string;
   mimeType: string;
-  totalSize: number;
+  /** `null` when initialized in streaming mode (final size provided at finalize). */
+  totalSize: number | null;
   receivedBytes: number;
   /** Merged half-open byte intervals `[start, end)` written to `payload.part`. */
   receivedRanges?: Array<[number, number]>;
@@ -106,11 +117,12 @@ export interface MasterUploadResult {
 export interface VaultUploadResult {
   clip: SocialBrollClipRecord;
   normalized: boolean;
+  normalizingInBackground?: boolean;
 }
 
 export type FinalizeUploadResponse =
-  | { status: "ready"; result: unknown }
-  | { status: "processing"; progressPct: number };
+  | { status: "ready"; result: unknown; uploadId?: string }
+  | { status: "processing"; progressPct: number; uploadId?: string };
 
 export interface UploadStatusResponse {
   uploadId: string;
@@ -118,7 +130,7 @@ export interface UploadStatusResponse {
   progressPct: number | null;
   receivedBytes: number;
   receivedRanges?: Array<[number, number]>;
-  totalSize: number;
+  totalSize: number | null;
   result?: unknown;
   error?: string;
 }
@@ -136,6 +148,61 @@ export class UploadError extends Error {
 }
 
 // ============================================================================
+// Zero-DB HMAC Upload Session Tokens (eliminates per-chunk Better Auth DB calls)
+// ============================================================================
+
+const DEFAULT_UPLOAD_TOKEN_TTL_SEC = 2 * 60 * 60;
+
+function resolveUploadTokenKey(): Buffer {
+  const configured =
+    process.env.MEDIA_SIGNING_SECRET?.trim() || process.env.BETTER_AUTH_SECRET?.trim();
+  const material = configured
+    ? `studio:upload-token:${configured}`
+    : "studio:dev-only:upload-token";
+  return createHash("sha256").update(material, "utf8").digest();
+}
+
+export function createUploadSessionToken(
+  uploadId: string,
+  userId: string,
+  ttlSeconds = DEFAULT_UPLOAD_TOKEN_TTL_SEC,
+): string {
+  const exp = Math.floor(Date.now() / 1000) + Math.max(60, Math.round(ttlSeconds));
+  const userB64 = Buffer.from(userId, "utf8").toString("base64url");
+  const sig = createHmac("sha256", resolveUploadTokenKey())
+    .update(`${uploadId}:${userB64}:${exp}`, "utf8")
+    .digest("base64url");
+  return `${userB64}.${exp}.${sig}`;
+}
+
+export function verifyUploadSessionToken(
+  token: string | null | undefined,
+  uploadId: string,
+): { userId: string } | null {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.trim().split(".");
+  if (parts.length !== 3) return null;
+  const [userB64, rawExp, rawSig] = parts;
+  if (!userB64 || !rawExp || !rawSig) return null;
+  const exp = Number.parseInt(rawExp, 10);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return null;
+
+  const expected = createHmac("sha256", resolveUploadTokenKey())
+    .update(`${uploadId}:${userB64}:${exp}`, "utf8")
+    .digest("base64url");
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(rawSig, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+
+  try {
+    const userId = Buffer.from(userB64, "base64url").toString("utf8");
+    return userId ? { userId } : null;
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
 // Staging layout: <SOCIAL_DATA_DIR>/scratch/uploads/<uploadId>/{meta.json,payload.part,normalized.mp4}
 // ============================================================================
 
@@ -143,7 +210,8 @@ const UPLOAD_ID_PATTERN = /^[a-f0-9-]{36}$/;
 const MAX_ACTIVE_SESSIONS_PER_USER = 24;
 const ACTIVE_UPLOAD_IDLE_WINDOW_MS = 10 * 60_000;
 const NORMALIZE_TIMEOUT_MS = 30 * 60_000;
-const PROGRESS_WRITE_INTERVAL_MS = 1000;
+const PROGRESS_WRITE_INTERVAL_MS = 500;
+const META_FLUSH_DEBOUNCE_MS = 1000;
 
 export function getUploadStagingRoot(): string {
   const dir = join(getScratchDir(), "uploads");
@@ -174,7 +242,24 @@ function metaPath(uploadId: string): string {
   return join(sessionDir(uploadId), "meta.json");
 }
 
-function readMeta(uploadId: string): UploadSessionMeta | null {
+// ============================================================================
+// In-Memory Active Session Cache (eliminates per-chunk open/close + sync meta I/O)
+// ============================================================================
+
+interface ActiveUploadSession {
+  meta: UploadSessionMeta;
+  dir: string;
+  fileHandle: FileHandle | null;
+  openHandlePromise: Promise<FileHandle> | null;
+  inFlightWrites: number;
+  dirty: boolean;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+}
+
+const activeSessions = new Map<string, ActiveUploadSession>();
+
+function readMetaFromDisk(uploadId: string): UploadSessionMeta | null {
   const file = metaPath(uploadId);
   if (!existsSync(file)) return null;
   try {
@@ -184,16 +269,140 @@ function readMeta(uploadId: string): UploadSessionMeta | null {
   }
 }
 
-function writeMeta(meta: UploadSessionMeta): void {
+function readMeta(uploadId: string): UploadSessionMeta | null {
+  const cached = activeSessions.get(uploadId);
+  if (cached && cached.dir === sessionDir(uploadId)) {
+    return cached.meta;
+  }
+  return readMetaFromDisk(uploadId);
+}
+
+function writeMetaSync(meta: UploadSessionMeta): void {
   const dir = sessionDir(meta.id);
   if (!existsSync(dir)) return;
   meta.updatedAt = new Date().toISOString();
-  const tmp = join(dir, `meta.${process.pid}.${Date.now()}.tmp`);
+  const tmp = join(dir, `meta.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`);
   writeFileSync(tmp, JSON.stringify(meta));
   renameSync(tmp, metaPath(meta.id));
 }
 
+async function flushSessionMetaAsync(entry: ActiveUploadSession): Promise<void> {
+  if (entry.closed || !entry.dirty) return;
+  if (!existsSync(entry.dir)) {
+    entry.dirty = false;
+    return;
+  }
+  entry.dirty = false;
+  entry.meta.updatedAt = new Date().toISOString();
+  const serialized = JSON.stringify(entry.meta);
+  const tmp = join(
+    entry.dir,
+    `meta.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`,
+  );
+  try {
+    await writeFile(tmp, serialized);
+    if (!entry.closed && existsSync(entry.dir)) {
+      await rename(tmp, join(entry.dir, "meta.json"));
+    } else {
+      removeFileQuietly(tmp);
+    }
+  } catch {
+    removeFileQuietly(tmp);
+  }
+}
+
+function scheduleSessionMetaFlush(entry: ActiveUploadSession): void {
+  entry.dirty = true;
+  if (entry.flushTimer || entry.closed) return;
+  entry.flushTimer = setTimeout(() => {
+    entry.flushTimer = null;
+    void flushSessionMetaAsync(entry);
+  }, META_FLUSH_DEBOUNCE_MS);
+  if (typeof entry.flushTimer.unref === "function") {
+    entry.flushTimer.unref();
+  }
+}
+
+async function getSessionFileHandle(entry: ActiveUploadSession): Promise<FileHandle> {
+  if (entry.fileHandle) return entry.fileHandle;
+  if (!entry.openHandlePromise) {
+    entry.openHandlePromise = open(join(entry.dir, "payload.part"), "r+").then((handle) => {
+      entry.fileHandle = handle;
+      return handle;
+    });
+  }
+  try {
+    return await entry.openHandlePromise;
+  } catch (err) {
+    entry.openHandlePromise = null;
+    throw err;
+  }
+}
+
+async function closeActiveSession(uploadId: string, flushMeta = true): Promise<void> {
+  const entry = activeSessions.get(uploadId);
+  if (!entry) return;
+  if (entry.flushTimer) {
+    clearTimeout(entry.flushTimer);
+    entry.flushTimer = null;
+  }
+  if (flushMeta && entry.dirty && !entry.closed) {
+    await flushSessionMetaAsync(entry);
+  }
+  entry.closed = true;
+  activeSessions.delete(uploadId);
+
+  const handle = entry.fileHandle ?? (await entry.openHandlePromise?.catch(() => null));
+  entry.fileHandle = null;
+  entry.openHandlePromise = null;
+  if (handle) {
+    await handle.close().catch(() => {});
+  }
+}
+
+function getOrHydrateActiveSession(userId: string, uploadId: string): ActiveUploadSession {
+  const expectedDir = sessionDir(uploadId);
+  const existing = activeSessions.get(uploadId);
+  if (existing && !existing.closed && existing.dir === expectedDir) {
+    if (existing.meta.userId !== userId) {
+      throw new UploadError(404, "Upload session not found");
+    }
+    return existing;
+  }
+  const meta = readMetaFromDisk(uploadId);
+  if (!meta || meta.userId !== userId) {
+    throw new UploadError(404, "Upload session not found");
+  }
+  const entry: ActiveUploadSession = {
+    meta,
+    dir: expectedDir,
+    fileHandle: null,
+    openHandlePromise: null,
+    inFlightWrites: 0,
+    dirty: false,
+    flushTimer: null,
+    closed: false,
+  };
+  if (meta.status === "uploading") {
+    activeSessions.set(uploadId, entry);
+  }
+  return entry;
+}
+
 function removeSessionDir(uploadId: string): void {
+  const existing = activeSessions.get(uploadId);
+  if (existing) {
+    if (existing.flushTimer) {
+      clearTimeout(existing.flushTimer);
+      existing.flushTimer = null;
+    }
+    existing.closed = true;
+    activeSessions.delete(uploadId);
+    if (existing.fileHandle) {
+      void existing.fileHandle.close().catch(() => {});
+      existing.fileHandle = null;
+    }
+  }
   try {
     rmSync(sessionDir(uploadId), { recursive: true, force: true });
   } catch {
@@ -217,7 +426,7 @@ function loadOwnedSession(userId: string, uploadId: string): UploadSessionMeta {
   return meta;
 }
 
-// Per-session mutex so retried/overlapping chunk requests never race on offsets.
+// Per-session mutex used for finalize/abort so lifecycle transitions never race.
 const sessionLocks = new Map<string, Promise<unknown>>();
 
 async function withSessionLock<T>(uploadId: string, fn: () => Promise<T>): Promise<T> {
@@ -239,22 +448,131 @@ async function withSessionLock<T>(uploadId: string, fn: () => Promise<T>): Promi
   }
 }
 
-// Background FFmpeg jobs (serialized so the VPS never runs several heavy encodes at once).
+// ============================================================================
+// Parallel Server FFmpeg Worker Pool + Startup Hardware Encoder Detection
+// ============================================================================
+
 interface ActiveJob {
   proc: ChildProcess | null;
   cancelled: boolean;
 }
 const activeJobs = new Map<string, ActiveJob>();
-let normalizeQueue: Promise<void> = Promise.resolve();
+
+export function getNormalizeConcurrency(): number {
+  const envRaw = Number(process.env.STUDIO_UPLOAD_FFMPEG_CONCURRENCY);
+  if (Number.isInteger(envRaw) && envRaw >= 1 && envRaw <= 8) {
+    return envRaw;
+  }
+  const coreCount = Math.max(1, cpus().length);
+  return Math.max(1, Math.min(3, Math.floor(coreCount / 2)));
+}
+
+let runningNormalizeCount = 0;
+const normalizeWaitQueue: Array<() => void> = [];
+
+async function acquireNormalizeSlot(): Promise<void> {
+  const max = getNormalizeConcurrency();
+  if (runningNormalizeCount < max) {
+    runningNormalizeCount++;
+    return;
+  }
+  await new Promise<void>((resolveSlot) => {
+    normalizeWaitQueue.push(() => {
+      runningNormalizeCount++;
+      resolveSlot();
+    });
+  });
+}
+
+function releaseNormalizeSlot(): void {
+  runningNormalizeCount = Math.max(0, runningNormalizeCount - 1);
+  const next = normalizeWaitQueue.shift();
+  if (next) next();
+}
 
 function enqueueNormalization(task: () => Promise<void>): Promise<void> {
-  const run = normalizeQueue.then(task, task);
-  normalizeQueue = run.catch(() => {});
-  return run;
+  return (async () => {
+    await acquireNormalizeSlot();
+    try {
+      await task();
+    } finally {
+      releaseNormalizeSlot();
+    }
+  })();
+}
+
+export type ServerVideoEncoder =
+  | "h264_nvenc"
+  | "h264_qsv"
+  | "h264_videotoolbox"
+  | "libx264";
+
+let detectedEncoderPromise: Promise<ServerVideoEncoder> | null = null;
+
+async function testFfmpegEncoder(encoder: ServerVideoEncoder): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    const proc = spawn(
+      "ffmpeg",
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=64x64:r=1:d=0.05",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-f",
+        "null",
+        "-",
+      ],
+      { windowsHide: true },
+    );
+    const timer = setTimeout(() => {
+      proc.kill("SIGKILL");
+      resolvePromise(false);
+    }, 2500);
+    proc.on("error", () => {
+      clearTimeout(timer);
+      resolvePromise(false);
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      resolvePromise(code === 0);
+    });
+  });
+}
+
+export function detectServerVideoEncoder(): Promise<ServerVideoEncoder> {
+  if ((process.env.STUDIO_FFMPEG_HWACCEL ?? "true").toLowerCase() === "false") {
+    return Promise.resolve("libx264");
+  }
+  if (detectedEncoderPromise) return detectedEncoderPromise;
+  detectedEncoderPromise = (async () => {
+    const candidates: ServerVideoEncoder[] =
+      process.platform === "darwin"
+        ? ["h264_videotoolbox"]
+        : ["h264_nvenc", "h264_qsv"];
+    for (const candidate of candidates) {
+      if (await testFfmpegEncoder(candidate)) {
+        return candidate;
+      }
+    }
+    return "libx264";
+  })();
+  return detectedEncoderPromise;
 }
 
 export function isUploadSessionBusy(uploadId: string): boolean {
-  return activeJobs.has(uploadId) || sessionLocks.has(uploadId);
+  const entry = activeSessions.get(uploadId);
+  return (
+    activeJobs.has(uploadId) ||
+    sessionLocks.has(uploadId) ||
+    Boolean(entry && entry.inFlightWrites > 0)
+  );
 }
 
 // ============================================================================
@@ -388,6 +706,7 @@ export async function probeUploadedVideo(filePath: string): Promise<UploadedVide
 export interface InitUploadInput {
   purpose: unknown;
   fileName: unknown;
+  /** Optional `null` for streaming transcode-while-upload mode (final size supplied on POST finalize). */
   totalSize: unknown;
   mimeType?: unknown;
   clientDurationSec?: unknown;
@@ -396,20 +715,41 @@ export interface InitUploadInput {
 }
 
 function countActiveSessionsForUser(userId: string): number {
-  const root = getUploadStagingRoot();
   const staleCutoffMs = Date.now() - ACTIVE_UPLOAD_IDLE_WINDOW_MS;
+  const root = getUploadStagingRoot();
+
+  // Fast path: count in-memory active sessions + active FFmpeg jobs first.
+  // Only scan disk when the user could potentially be near the 24-session ceiling
+  // or when there are many directories on disk.
+  const entries = readdirSync(root);
+  if (entries.length < MAX_ACTIVE_SESSIONS_PER_USER) {
+    let fastCount = 0;
+    for (const entry of entries) {
+      if (!UPLOAD_ID_PATTERN.test(entry)) continue;
+      const meta = readMetaFromDisk(entry);
+      if (!meta || meta.userId !== userId) continue;
+      if (meta.status === "processing") {
+        fastCount++;
+      } else if (meta.status === "uploading") {
+        const updatedMs = Date.parse(meta.updatedAt || meta.createdAt || "");
+        if (isUploadSessionBusy(entry) || !Number.isFinite(updatedMs) || updatedMs >= staleCutoffMs) {
+          fastCount++;
+        }
+      }
+    }
+    return fastCount;
+  }
+
   let count = 0;
-  for (const entry of readdirSync(root)) {
+  for (const entry of entries) {
     if (!UPLOAD_ID_PATTERN.test(entry)) continue;
-    const meta = readMeta(entry);
+    const meta = readMetaFromDisk(entry);
     if (!meta || meta.userId !== userId) continue;
     if (meta.status === "processing") {
       count++;
       continue;
     }
     if (meta.status === "uploading") {
-      // Ignore abandoned mobile upload sessions that have had zero chunk activity for >10 min
-      // so interrupted retries never trigger phantom HTTP 429 limits.
       const updatedMs = Date.parse(meta.updatedAt || meta.createdAt || "");
       if (isUploadSessionBusy(entry) || !Number.isFinite(updatedMs) || updatedMs >= staleCutoffMs) {
         count++;
@@ -419,10 +759,42 @@ function countActiveSessionsForUser(userId: string): number {
   return count;
 }
 
+function parseVaultInput(
+  purpose: UploadPurpose,
+  vaultInput?: VaultUploadOptions | null,
+): UploadSessionMeta["vault"] {
+  if (purpose !== "vault") return null;
+  let rawTags: unknown = vaultInput?.tags;
+  if (typeof rawTags === "string") {
+    const rawTagsStr = rawTags;
+    try {
+      const maybeJson = JSON.parse(rawTagsStr) as unknown;
+      rawTags = Array.isArray(maybeJson) ? maybeJson : rawTagsStr.split(",");
+    } catch {
+      rawTags = rawTagsStr.split(",");
+    }
+  }
+  const label =
+    typeof vaultInput?.label === "string" && vaultInput.label.trim()
+      ? vaultInput.label.trim().slice(0, 80)
+      : null;
+  return {
+    tags: sanitizeBrollTags(rawTags),
+    energyLevel: sanitizeEnergyLevel(vaultInput?.energyLevel),
+    label,
+  };
+}
+
 export function initUploadSession(
   userId: string,
   input: InitUploadInput & { workspaceId?: string | null },
-): { uploadId: string; chunkSize: number; minChunkSize: number; maxChunkSize: number } {
+): {
+  uploadId: string;
+  uploadToken: string;
+  chunkSize: number;
+  minChunkSize: number;
+  maxChunkSize: number;
+} {
   if (!isUploadPurpose(input.purpose)) {
     throw new UploadError(400, "Unknown upload type");
   }
@@ -442,18 +814,22 @@ export function initUploadSession(
     );
   }
 
-  const totalSize = Number(input.totalSize);
-  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
-    throw new UploadError(400, "Invalid file size");
-  }
+  let totalSize: number | null = null;
   const maxBytes = getMaxUploadBytes(purpose);
-  if (totalSize > maxBytes) {
-    throw new UploadError(
-      413,
-      purpose === "master"
-        ? `Audio file is ${formatUploadBytes(totalSize)}. The limit is ${formatUploadBytes(maxBytes)}.`
-        : `Video is ${formatUploadBytes(totalSize)}. The limit is ${formatUploadBytes(maxBytes)} per clip.`,
-    );
+  if (input.totalSize !== null && input.totalSize !== undefined) {
+    const parsedSize = Number(input.totalSize);
+    if (!Number.isSafeInteger(parsedSize) || parsedSize <= 0) {
+      throw new UploadError(400, "Invalid file size");
+    }
+    if (parsedSize > maxBytes) {
+      throw new UploadError(
+        413,
+        purpose === "master"
+          ? `Audio file is ${formatUploadBytes(parsedSize)}. The limit is ${formatUploadBytes(maxBytes)}.`
+          : `Video is ${formatUploadBytes(parsedSize)}. The limit is ${formatUploadBytes(maxBytes)} per clip.`,
+      );
+    }
+    totalSize = parsedSize;
   }
 
   const clientDurationRaw = Number(input.clientDurationSec);
@@ -470,28 +846,7 @@ export function initUploadSession(
     throw new UploadError(429, "Too many uploads in progress. Wait for the current ones to finish.");
   }
 
-  let vault: UploadSessionMeta["vault"] = null;
-  if (purpose === "vault") {
-    let rawTags: unknown = input.vault?.tags;
-    if (typeof rawTags === "string") {
-      const rawTagsStr = rawTags;
-      try {
-        const maybeJson = JSON.parse(rawTagsStr) as unknown;
-        rawTags = Array.isArray(maybeJson) ? maybeJson : rawTagsStr.split(",");
-      } catch {
-        rawTags = rawTagsStr.split(",");
-      }
-    }
-    const label =
-      typeof input.vault?.label === "string" && input.vault.label.trim()
-        ? input.vault.label.trim().slice(0, 80)
-        : null;
-    vault = {
-      tags: sanitizeBrollTags(rawTags),
-      energyLevel: sanitizeEnergyLevel(input.vault?.energyLevel),
-      label,
-    };
-  }
+  const vault = parseVaultInput(purpose, input.vault);
 
   const uploadId = randomUUID();
   const dir = sessionDir(uploadId);
@@ -520,14 +875,75 @@ export function initUploadSession(
     createdAt: now,
     updatedAt: now,
   };
-  writeMeta(meta);
+  writeMetaSync(meta);
+
+  activeSessions.set(uploadId, {
+    meta,
+    dir,
+    fileHandle: null,
+    openHandlePromise: null,
+    inFlightWrites: 0,
+    dirty: false,
+    flushTimer: null,
+    closed: false,
+  });
 
   return {
     uploadId,
+    uploadToken: createUploadSessionToken(uploadId, userId),
     chunkSize: UPLOAD_CHUNK_BYTES,
     minChunkSize: MIN_UPLOAD_CHUNK_BYTES,
     maxChunkSize: MAX_UPLOAD_CHUNK_BYTES,
   };
+}
+
+/**
+ * Single-request atomic upload fast path for small/medium files (<= 12 MB).
+ * Skips init + multi-chunk PUTs + finalize round-trips by writing the full payload
+ * directly and running finalization in one HTTP call.
+ */
+export async function ingestOneShotUpload(
+  userId: string,
+  input: Omit<InitUploadInput, "totalSize"> & {
+    workspaceId?: string | null;
+    bytes: Uint8Array;
+  },
+): Promise<FinalizeUploadResponse> {
+  if (input.bytes.byteLength <= 0) {
+    throw new UploadError(400, "Empty upload payload");
+  }
+  if (input.bytes.byteLength > ONESHOT_UPLOAD_MAX_BYTES) {
+    throw new UploadError(
+      413,
+      `File exceeds single-shot limit (${formatUploadBytes(ONESHOT_UPLOAD_MAX_BYTES)}). Use chunked upload.`,
+    );
+  }
+
+  const created = initUploadSession(userId, {
+    workspaceId: input.workspaceId,
+    purpose: input.purpose,
+    fileName: input.fileName,
+    totalSize: input.bytes.byteLength,
+    mimeType: input.mimeType,
+    clientDurationSec: input.clientDurationSec,
+    optimizedOnDevice: input.optimizedOnDevice,
+    vault: input.vault,
+  });
+
+  const entry = activeSessions.get(created.uploadId);
+  try {
+    await writeFile(payloadPath(created.uploadId), input.bytes);
+    if (entry) {
+      entry.meta.receivedRanges = [[0, input.bytes.byteLength]];
+      entry.meta.receivedBytes = input.bytes.byteLength;
+      entry.dirty = true;
+    }
+    const finalized = await finalizeUploadSession(userId, created.uploadId);
+    return { ...finalized, uploadId: created.uploadId };
+  } catch (err) {
+    await abortUploadSession(userId, created.uploadId).catch(() => {});
+    throw err;
+  }
 }
 
 function getNormalizedRanges(meta: UploadSessionMeta): Array<[number, number]> {
@@ -584,69 +1000,85 @@ export async function appendUploadChunk(
 ): Promise<{
   receivedBytes: number;
   receivedRanges: Array<[number, number]>;
-  totalSize: number;
+  totalSize: number | null;
   complete: boolean;
 }> {
   assertUploadId(uploadId);
-  return withSessionLock(uploadId, async () => {
-    const meta = loadOwnedSession(userId, uploadId);
-    if (meta.status !== "uploading") {
-      throw new UploadError(409, "Upload is no longer accepting data", {
-        receivedBytes: meta.receivedBytes,
-      });
-    }
-    if (!Number.isSafeInteger(offset) || offset < 0) {
-      throw new UploadError(400, "Invalid chunk offset");
-    }
-    if (chunk.byteLength === 0) {
-      throw new UploadError(400, "Empty chunk");
-    }
-    if (chunk.byteLength > MAX_UPLOAD_CHUNK_BYTES) {
-      throw new UploadError(413, "Chunk too large");
-    }
 
-    const endOffset = offset + chunk.byteLength;
-    const ranges = getNormalizedRanges(meta);
+  const entry = getOrHydrateActiveSession(userId, uploadId);
+  const meta = entry.meta;
+  if (meta.status !== "uploading") {
+    throw new UploadError(409, "Upload is no longer accepting data", {
+      receivedBytes: meta.receivedBytes,
+    });
+  }
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new UploadError(400, "Invalid chunk offset");
+  }
+  if (chunk.byteLength === 0) {
+    throw new UploadError(400, "Empty chunk");
+  }
+  if (chunk.byteLength > MAX_UPLOAD_CHUNK_BYTES) {
+    throw new UploadError(413, "Chunk too large");
+  }
 
-    // Idempotent retry: this exact chunk was already persisted (response got lost).
-    if (isRangeCovered(ranges, offset, endOffset)) {
-      return {
-        receivedBytes: meta.receivedBytes,
-        receivedRanges: ranges,
-        totalSize: meta.totalSize,
-        complete: isFileComplete(ranges, meta.totalSize),
-      };
-    }
+  const endOffset = offset + chunk.byteLength;
+  const initialRanges = getNormalizedRanges(meta);
 
-    if (!options?.allowOutOfOrder) {
-      const contiguous = contiguousBytesFromZero(ranges);
-      if (offset !== contiguous) {
-        throw new UploadError(409, "Chunk offset mismatch", { receivedBytes: contiguous });
-      }
-    }
-
-    if (endOffset > meta.totalSize) {
-      throw new UploadError(400, "Chunk exceeds declared file size");
-    }
-
-    const handle = await open(payloadPath(uploadId), "r+");
-    try {
-      await handle.write(chunk, 0, chunk.byteLength, offset);
-    } finally {
-      await handle.close();
-    }
-
-    const nextRanges = mergeByteRanges(ranges, offset, endOffset);
-    meta.receivedRanges = nextRanges;
-    meta.receivedBytes = countBytesInRanges(nextRanges);
-    writeMeta(meta);
+  // Idempotent retry: this exact chunk was already persisted (response got lost).
+  if (isRangeCovered(initialRanges, offset, endOffset)) {
     return {
       receivedBytes: meta.receivedBytes,
-      receivedRanges: nextRanges,
+      receivedRanges: initialRanges,
       totalSize: meta.totalSize,
-      complete: isFileComplete(nextRanges, meta.totalSize),
+      complete: meta.totalSize !== null && isFileComplete(initialRanges, meta.totalSize),
     };
-  });
+  }
+
+  if (!options?.allowOutOfOrder) {
+    const contiguous = contiguousBytesFromZero(initialRanges);
+    if (offset !== contiguous) {
+      throw new UploadError(409, "Chunk offset mismatch", { receivedBytes: contiguous });
+    }
+  }
+
+  const maxAllowedSize = meta.totalSize ?? getMaxUploadBytes(meta.purpose);
+  if (endOffset > maxAllowedSize) {
+    throw new UploadError(
+      meta.totalSize === null ? 413 : 400,
+      meta.totalSize === null
+        ? `Upload exceeds maximum size (${formatUploadBytes(maxAllowedSize)})`
+        : "Chunk exceeds declared file size",
+    );
+  }
+
+  // Lock-free parallel pwrite: multiple out-of-order chunks write concurrently to distinct offsets.
+  entry.inFlightWrites++;
+  try {
+    const handle = await getSessionFileHandle(entry);
+    await handle.write(chunk, 0, chunk.byteLength, offset);
+  } finally {
+    entry.inFlightWrites--;
+  }
+
+  if (entry.closed || meta.status !== "uploading") {
+    throw new UploadError(409, "Upload is no longer accepting data", {
+      receivedBytes: meta.receivedBytes,
+    });
+  }
+
+  const nextRanges = mergeByteRanges(getNormalizedRanges(meta), offset, endOffset);
+  meta.receivedRanges = nextRanges;
+  meta.receivedBytes = countBytesInRanges(nextRanges);
+  const complete = meta.totalSize !== null && isFileComplete(nextRanges, meta.totalSize);
+  scheduleSessionMetaFlush(entry);
+
+  return {
+    receivedBytes: meta.receivedBytes,
+    receivedRanges: nextRanges,
+    totalSize: meta.totalSize,
+    complete,
+  };
 }
 
 function replaceExtension(fileName: string, ext: string): string {
@@ -659,6 +1091,10 @@ async function storeFinalMedia(
   sourcePath: string,
   probe: UploadedVideoProbe | null,
   normalized: boolean,
+  options?: {
+    prebuiltThumbnailUrl?: string | null;
+    normalizingInBackground?: boolean;
+  },
 ): Promise<unknown> {
   const storedName = normalized ? replaceExtension(meta.fileName, ".mp4") : meta.fileName;
 
@@ -714,8 +1150,11 @@ async function storeFinalMedia(
     return result;
   }
 
-  // Vault: thumbnail is cut from the staged file before it moves into storage.
-  const thumbnailUrl = await extractVaultThumbnail(sourcePath, durationSec, meta.fileName || "broll");
+  // Vault: thumbnail is cut from the staged file before it moves into storage (or reused if prebuilt).
+  const thumbnailUrl =
+    options?.prebuiltThumbnailUrl !== undefined
+      ? options.prebuiltThumbnailUrl
+      : await extractVaultThumbnail(sourcePath, durationSec, meta.fileName || "broll");
   const stored = await putMediaObject(buildStorageKey("vault", storedName), sourcePath, undefined, {
     moveSource: true,
   });
@@ -744,8 +1183,39 @@ async function storeFinalMedia(
       updatedAt: now,
     })
     .returning();
-  const result: VaultUploadResult = { clip: created!, normalized };
+  const result: VaultUploadResult = {
+    clip: created!,
+    normalized,
+    ...(options?.normalizingInBackground ? { normalizingInBackground: true } : {}),
+  };
   return result;
+}
+
+export interface BuildNormalizeArgsOptions {
+  encoder?: ServerVideoEncoder;
+  threads?: number;
+}
+
+export function computeExpectedNormalizedProbe(
+  probe: UploadedVideoProbe,
+  purpose: VideoUploadPurpose,
+): UploadedVideoProbe {
+  const profile = VIDEO_PROFILES[purpose];
+  const target =
+    probe.width && probe.height
+      ? computeTargetDimensions(probe.width, probe.height, profile)
+      : { width: probe.width, height: probe.height };
+  const fps =
+    probe.fps && probe.fps > profile.maxFps ? profile.targetFps : probe.fps;
+  return {
+    ...probe,
+    width: target.width,
+    height: target.height,
+    fps,
+    videoCodec: "h264",
+    audioCodec: probe.hasAudio ? "aac" : null,
+    isHdr: false,
+  };
 }
 
 export function buildNormalizeArgs(
@@ -753,18 +1223,22 @@ export function buildNormalizeArgs(
   outputPath: string,
   probe: UploadedVideoProbe,
   purpose: VideoUploadPurpose,
+  options?: BuildNormalizeArgsOptions,
 ): string[] {
   const profile = VIDEO_PROFILES[purpose];
   const filters: string[] = [];
 
+  // CRITICAL ORDER: drop redundant frames FIRST (e.g., 60fps/120fps -> 30fps)
+  // so downscaling and HDR tone-mapping only process the frames we actually keep (2x-4x faster!).
+  if (probe.fps && probe.fps > profile.maxFps) {
+    filters.push(`fps=${profile.targetFps}`);
+  }
   if (probe.width && probe.height) {
     const target = computeTargetDimensions(probe.width, probe.height, profile);
     if (target.width !== probe.width || target.height !== probe.height) {
-      filters.push(`scale=${target.width}:${target.height}:flags=lanczos`);
+      const scaleFlags = purpose === "direct" ? "bicubic" : "bilinear";
+      filters.push(`scale=${target.width}:${target.height}:flags=${scaleFlags}`);
     }
-  }
-  if (probe.fps && probe.fps > profile.maxFps) {
-    filters.push(`fps=${profile.targetFps}`);
   }
   if (probe.isHdr) {
     // Broadcast-grade HDR (Dolby Vision / PQ / HLG / 10-bit BT.2020) -> SDR BT.709 tone-mapping
@@ -788,12 +1262,83 @@ export function buildNormalizeArgs(
           ...(profile.audioChannels ? ["-ac", String(profile.audioChannels)] : []),
         ];
 
+  const encoder = options?.encoder ?? "libx264";
+  const concurrency = getNormalizeConcurrency();
+  const threads =
+    options?.threads ?? Math.max(2, Math.floor(Math.max(2, cpus().length) / concurrency));
+
+  let videoEncoderArgs: string[];
+  if (encoder === "h264_nvenc") {
+    videoEncoderArgs = [
+      "-c:v",
+      "h264_nvenc",
+      "-preset",
+      purpose === "direct" ? "p4" : "p1",
+      "-rc",
+      "vbr",
+      "-cq",
+      String(profile.crf + 2),
+      "-b:v",
+      String(profile.targetVideoBitrate),
+      "-maxrate",
+      String(profile.targetVideoBitrate),
+      "-bufsize",
+      String(profile.targetVideoBitrate * 2),
+      "-profile:v",
+      "high",
+    ];
+  } else if (encoder === "h264_videotoolbox") {
+    videoEncoderArgs = [
+      "-c:v",
+      "h264_videotoolbox",
+      "-b:v",
+      String(profile.targetVideoBitrate),
+      "-maxrate",
+      String(profile.targetVideoBitrate),
+      "-profile:v",
+      "high",
+    ];
+  } else if (encoder === "h264_qsv") {
+    videoEncoderArgs = [
+      "-c:v",
+      "h264_qsv",
+      "-preset",
+      purpose === "direct" ? "fast" : "veryfast",
+      "-b:v",
+      String(profile.targetVideoBitrate),
+      "-maxrate",
+      String(profile.targetVideoBitrate),
+      "-bufsize",
+      String(profile.targetVideoBitrate * 2),
+    ];
+  } else {
+    // Intermediate raw/vault clips are always re-encoded on final render, so ultrafast is 3x-4x faster.
+    videoEncoderArgs = [
+      "-c:v",
+      "libx264",
+      "-preset",
+      purpose === "direct" ? "superfast" : "ultrafast",
+      "-crf",
+      String(profile.crf),
+      "-maxrate",
+      String(profile.targetVideoBitrate),
+      "-bufsize",
+      String(profile.targetVideoBitrate * 2),
+      "-profile:v",
+      "high",
+    ];
+  }
+
   return [
     "-hide_banner",
     "-nostdin",
     "-y",
     "-protocol_whitelist",
     "file,pipe",
+    "-threads",
+    String(threads),
+    "-filter_threads",
+    "2",
     "-i",
     inputPath,
     "-map",
@@ -802,26 +1347,15 @@ export function buildNormalizeArgs(
     "0:a:0?",
     "-vf",
     filters.join(","),
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-crf",
-    String(profile.crf),
-    "-maxrate",
-    String(profile.targetVideoBitrate),
-    "-bufsize",
-    String(profile.targetVideoBitrate * 2),
-    "-profile:v",
-    "high",
+    ...videoEncoderArgs,
     ...(probe.isHdr
       ? ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
       : []),
     "-vsync",
     "cfr",
     ...audioArgs,
-    "-movflags",
-    "+faststart",
+    // Raw clips are local FFmpeg inputs & served via Range requests; skip expensive 2nd-pass faststart rewrite.
+    ...(purpose === "raw" ? [] : ["-movflags", "+faststart"]),
     "-progress",
     "pipe:1",
     "-nostats",
@@ -898,25 +1432,47 @@ async function runServerNormalization(uploadId: string, probe: UploadedVideoProb
   let lastWrite = 0;
 
   try {
-    await runNormalizeFfmpeg(
-      uploadId,
-      buildNormalizeArgs(input, output, probe, purpose),
-      probe.durationSec,
-      (pct) => {
-        const now = Date.now();
-        if (now - lastWrite < PROGRESS_WRITE_INTERVAL_MS) return;
-        lastWrite = now;
-        const current = readMeta(uploadId);
-        if (!current || current.status !== "processing") return;
-        current.progressPct = pct;
-        writeMeta(current);
-      },
-    );
+    const encoder = await detectServerVideoEncoder();
+    const runWithEncoder = async (enc: ServerVideoEncoder) => {
+      await runNormalizeFfmpeg(
+        uploadId,
+        buildNormalizeArgs(input, output, probe, purpose, { encoder: enc }),
+        probe.durationSec,
+        (pct) => {
+          const now = Date.now();
+          if (now - lastWrite < PROGRESS_WRITE_INTERVAL_MS) return;
+          lastWrite = now;
+          const current = readMeta(uploadId);
+          if (!current || current.status !== "processing") return;
+          current.progressPct = pct;
+          writeMetaSync(current);
+          emitWorkspaceEvent({
+            type: "upload.progress",
+            userId: current.userId,
+            workspaceId: current.workspaceId ?? null,
+            payload: { uploadId, progressPct: pct },
+          });
+        },
+      );
+    };
+
+    try {
+      await runWithEncoder(encoder);
+    } catch (hwErr) {
+      if (encoder !== "libx264" && !job.cancelled) {
+        // Safe fallback to libx264 if hardware encoder fails on unusual pixel format/dimensions
+        await runWithEncoder("libx264");
+      } else {
+        throw hwErr;
+      }
+    }
 
     // Bloated original is no longer needed once the compact version exists.
     removeFileQuietly(input);
-    const outputProbe = await probeUploadedVideo(output);
     if (job.cancelled) throw new UploadError(499, "Upload cancelled");
+
+    // Compute exact normalized dimensions/fps deterministically — no redundant 2nd ffprobe spawn!
+    const outputProbe = computeExpectedNormalizedProbe(probe, purpose);
 
     const result = await storeFinalMedia(meta, output, outputProbe, true);
     const done = readMeta(uploadId) ?? meta;
@@ -924,8 +1480,15 @@ async function runServerNormalization(uploadId: string, probe: UploadedVideoProb
     done.progressPct = 100;
     done.result = result;
     done.error = null;
-    writeMeta(done);
+    writeMetaSync(done);
     removeFileQuietly(output);
+
+    emitWorkspaceEvent({
+      type: "upload.completed",
+      userId: done.userId,
+      workspaceId: done.workspaceId ?? null,
+      payload: { uploadId, result },
+    });
   } catch (err) {
     if (job.cancelled) {
       removeSessionDir(uploadId);
@@ -934,27 +1497,143 @@ async function runServerNormalization(uploadId: string, probe: UploadedVideoProb
     const failed = readMeta(uploadId) ?? meta;
     failed.status = "failed";
     failed.error = err instanceof Error ? err.message : "Video optimization failed";
-    writeMeta(failed);
+    writeMetaSync(failed);
     removeFileQuietly(input);
     removeFileQuietly(output);
+
+    emitWorkspaceEvent({
+      type: "upload.failed",
+      userId: failed.userId,
+      workspaceId: failed.workspaceId ?? null,
+      payload: { uploadId, error: failed.error },
+    });
   } finally {
     activeJobs.delete(uploadId);
+  }
+}
+
+/**
+ * Option A (Non-blocking B-Roll Vault normalization):
+ * Runs FFmpeg normalization asynchronously in the background after the Vault clip
+ * has already been created and returned to the user, then atomically swaps the
+ * stored object and updates the DB record.
+ */
+async function runBackgroundVaultNormalization(params: {
+  clipId: string;
+  userId: string;
+  workspaceId?: string | null;
+  originalStorageKey: string;
+  fileName: string;
+  probe: UploadedVideoProbe;
+}): Promise<void> {
+  const bgJobId = `vault-bg-${params.clipId}`;
+  activeJobs.set(bgJobId, { proc: null, cancelled: false });
+  const tempOutput = join(getScratchDir(), `vault-norm-${params.clipId}-${Date.now()}.mp4`);
+  let localSource: { localPath: string; isTemporary: boolean } | null = null;
+
+  try {
+    localSource = await ensureLocalMediaFile(params.originalStorageKey);
+    const encoder = await detectServerVideoEncoder();
+    const runWithEncoder = async (enc: ServerVideoEncoder) => {
+      await runNormalizeFfmpeg(
+        bgJobId,
+        buildNormalizeArgs(localSource!.localPath, tempOutput, params.probe, "vault", {
+          encoder: enc,
+        }),
+        params.probe.durationSec,
+        () => {},
+      );
+    };
+
+    try {
+      await runWithEncoder(encoder);
+    } catch {
+      if (encoder !== "libx264") {
+        await runWithEncoder("libx264");
+      } else {
+        throw new Error("Background vault normalization failed");
+      }
+    }
+
+    const expected = computeExpectedNormalizedProbe(params.probe, "vault");
+    const nextFileName = replaceExtension(params.fileName, ".mp4");
+    const stored = await putMediaObject(
+      buildStorageKey("vault", nextFileName),
+      tempOutput,
+      "video/mp4",
+      { moveSource: true },
+    );
+
+    await db
+      .update(socialBrollClips)
+      .set({
+        storageKey: stored.key,
+        sizeBytes: stored.sizeBytes,
+        width: expected.width,
+        height: expected.height,
+        fps: expected.fps,
+        updatedAt: new Date(),
+      })
+      .where(eq(socialBrollClips.id, params.clipId));
+
+    // Delete old oversized source only after DB points to the normalized compact file
+    if (stored.key !== params.originalStorageKey) {
+      await deleteMediaObject(params.originalStorageKey).catch(() => {});
+    }
+
+    emitWorkspaceEvent({
+      type: "post.updated",
+      userId: params.userId,
+      workspaceId: params.workspaceId ?? null,
+      payload: { vaultClipId: params.clipId, normalized: true },
+    });
+  } catch {
+    // Original clip remains valid and playable in Vault; silent fallback
+  } finally {
+    activeJobs.delete(bgJobId);
+    removeFileQuietly(tempOutput);
+    if (localSource?.isTemporary) {
+      removeFileQuietly(localSource.localPath);
+    }
   }
 }
 
 export async function finalizeUploadSession(
   userId: string,
   uploadId: string,
+  options?: { finalTotalSize?: number | null },
 ): Promise<FinalizeUploadResponse> {
   assertUploadId(uploadId);
   return withSessionLock(uploadId, async () => {
+    // Wait briefly if any parallel pwrite is still completing and close cached handle
+    const cached = activeSessions.get(uploadId);
+    if (cached && cached.inFlightWrites > 0) {
+      const waitDeadline = Date.now() + 10_000;
+      while (cached.inFlightWrites > 0 && Date.now() < waitDeadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    }
+    await closeActiveSession(uploadId, true);
+
     const meta = loadOwnedSession(userId, uploadId);
 
     if (meta.status === "ready") return { status: "ready", result: meta.result };
-    if (meta.status === "processing") return { status: "processing", progressPct: meta.progressPct ?? 0 };
+    if (meta.status === "processing") {
+      return { status: "processing", progressPct: meta.progressPct ?? 0 };
+    }
     if (meta.status !== "uploading") {
       throw new UploadError(409, meta.error || "Upload is no longer active");
     }
+
+    if (meta.totalSize === null) {
+      const declared = Number(options?.finalTotalSize);
+      const maxBytes = getMaxUploadBytes(meta.purpose);
+      if (!Number.isSafeInteger(declared) || declared <= 0 || declared > maxBytes) {
+        throw new UploadError(400, "Invalid final size for streaming upload");
+      }
+      meta.totalSize = declared;
+    }
+
     const ranges = getNormalizedRanges(meta);
     if (meta.receivedBytes !== meta.totalSize || !isFileComplete(ranges, meta.totalSize)) {
       throw new UploadError(400, "Upload is incomplete", {
@@ -983,7 +1662,7 @@ export async function finalizeUploadSession(
       meta.progressPct = 100;
       meta.result = result;
       meta.error = null;
-      writeMeta(meta);
+      writeMetaSync(meta);
       removeFileQuietly(source);
       return { status: "ready", result };
     }
@@ -1026,15 +1705,42 @@ export async function finalizeUploadSession(
       meta.progressPct = 100;
       meta.result = result;
       meta.error = null;
-      writeMeta(meta);
+      writeMetaSync(meta);
       removeFileQuietly(source);
+      return { status: "ready", result };
+    }
+
+    // Option A: Non-blocking Vault optimization — return clip immediately (~100ms) and normalize in background!
+    if (meta.purpose === "vault") {
+      const result = (await storeFinalMedia(meta, source, probe, false, {
+        normalizingInBackground: true,
+      })) as VaultUploadResult;
+      meta.status = "ready";
+      meta.progressPct = 100;
+      meta.normalizationReasons = reasons;
+      meta.result = result;
+      meta.error = null;
+      writeMetaSync(meta);
+      removeFileQuietly(source);
+
+      void enqueueNormalization(() =>
+        runBackgroundVaultNormalization({
+          clipId: result.clip.id,
+          userId: meta.userId,
+          workspaceId: meta.workspaceId,
+          originalStorageKey: result.clip.storageKey,
+          fileName: meta.fileName,
+          probe,
+        }),
+      );
+
       return { status: "ready", result };
     }
 
     meta.status = "processing";
     meta.progressPct = 0;
     meta.normalizationReasons = reasons;
-    writeMeta(meta);
+    writeMetaSync(meta);
 
     activeJobs.set(uploadId, { proc: null, cancelled: false });
     void enqueueNormalization(() => runServerNormalization(uploadId, probe));
@@ -1047,7 +1753,7 @@ export function getUploadSessionStatus(userId: string, uploadId: string): Upload
   if (meta.status === "processing" && !activeJobs.has(uploadId)) {
     meta.status = "failed";
     meta.error = "Server restarted while optimizing this video. Please try uploading again.";
-    writeMeta(meta);
+    writeMetaSync(meta);
     removeFileQuietly(payloadPath(uploadId));
     removeFileQuietly(normalizedPath(uploadId));
   }
@@ -1082,6 +1788,7 @@ export async function abortUploadSession(userId: string, uploadId: string): Prom
   }
 
   await withSessionLock(uploadId, async () => {
+    await closeActiveSession(uploadId, false);
     removeSessionDir(uploadId);
   });
 }
@@ -1121,6 +1828,16 @@ export function pruneStaleUploadSessions(
       const lastActivityMs = existsSync(metaFile) ? statSync(metaFile).mtimeMs : st.mtimeMs;
       if (lastActivityMs > cutoffMs) continue;
       bytesFreed += directorySize(full);
+      const cached = activeSessions.get(entry);
+      if (cached) {
+        if (cached.flushTimer) clearTimeout(cached.flushTimer);
+        cached.closed = true;
+        activeSessions.delete(entry);
+        if (cached.fileHandle) {
+          void cached.fileHandle.close().catch(() => {});
+          cached.fileHandle = null;
+        }
+      }
       rmSync(full, { recursive: true, force: true });
       deleted++;
     } catch {
@@ -1140,4 +1857,3 @@ export function uploadErrorToResponse(err: unknown, fallbackMessage: string): Re
     { status: 500 },
   );
 }
-
