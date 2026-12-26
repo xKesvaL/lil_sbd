@@ -18,6 +18,7 @@ import {
   IconLogout,
   IconPlugConnected,
   IconPlus,
+  IconRefresh,
   IconSearch,
   IconSettings,
   IconShare2,
@@ -96,6 +97,7 @@ import {
   useStudioDirtyGuard,
   WorkspaceAvatar,
 } from "#/containers/socials/studio-ui";
+import { usePwaUpdate } from "#/lib/pwa-update";
 import { useStudioEvents } from "#/lib/use-studio-events";
 import {
   createWorkspaceServerFn,
@@ -203,6 +205,7 @@ function SocialAutopilotStudioLayout() {
   const [isIosSafari, setIsIosSafari] = useState(false);
   const [installDismissed, setInstallDismissed] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const pwaUpdate = usePwaUpdate();
 
   // Workspace creation modal state
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
@@ -970,6 +973,30 @@ function SocialAutopilotStudioLayout() {
                   <IconX className="size-3.5" />
                 </button>
               </div>
+            ) : null}
+
+            {pwaUpdate.updateAvailable ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={pwaUpdate.isApplyingUpdate}
+                onClick={() => {
+                  dirtyGuard?.clearAllDirty();
+                  void pwaUpdate.applyUpdate();
+                }}
+                className="h-8 border-emerald-500/45 bg-emerald-500/15 px-2.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                aria-label="Update Studio to latest version"
+                title="A new version of Studio is available — click to reload and apply"
+              >
+                <IconRefresh
+                  className={cn(
+                    "size-3.5 shrink-0",
+                    pwaUpdate.isApplyingUpdate && "animate-spin",
+                  )}
+                />
+                <span>{pwaUpdate.isApplyingUpdate ? "Updating..." : "Update"}</span>
+              </Button>
             ) : null}
 
             {!installPrompt && isIosSafari && !installDismissed ? (

@@ -371,14 +371,25 @@ export function ensureDefaultJobHandlersRegistered(): void {
     const profile = profileRows[0];
     const masterFile = await resolveCatalogAudioFile(track);
 
-    // Wait only if an HDR 10-bit raw clip is mid-tonemap; non-HDR clips start rendering immediately!
+    // Resolve any already-completed background normalization immediately (0ms wait) and wait
+    // only if an HDR 10-bit raw clip is mid-tonemap; acquire read refs atomically on resolved keys
+    // so background normalization can never reclaim a file while FFmpeg is reading it.
     const releaseReadRefs: Array<() => void> = [];
     for (const clip of rawClips) {
+      // Acquire read ref BEFORE awaiting so background normalization cannot delete clip.storageKey mid-check
+      let releaseRef = acquireMediaReadRef(clip.storageKey);
       const resolvedKey = await waitForPendingNormalization(clip.storageKey, { hdrOnly: true });
       if (resolvedKey !== clip.storageKey) {
+        releaseRef();
         clip.storageKey = resolvedKey;
+        releaseRef = acquireMediaReadRef(clip.storageKey);
+        await db
+          .update(socialRawClips)
+          .set({ storageKey: resolvedKey })
+          .where(eq(socialRawClips.id, clip.id))
+          .catch(() => {});
       }
-      releaseReadRefs.push(acquireMediaReadRef(clip.storageKey));
+      releaseReadRefs.push(releaseRef);
     }
 
     try {

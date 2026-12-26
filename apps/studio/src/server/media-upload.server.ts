@@ -487,14 +487,124 @@ interface ActiveJob {
 }
 const activeJobs = new Map<string, ActiveJob>();
 
-// Tracks in-flight background normalizations keyed by normalized storageKey so
-// `render_video` (for HDR clips) and `publish_post` (for direct uploads) stay 100% race-free.
+// Tracks in-flight and completed background normalizations keyed by normalized original storageKey
+// so multi-clip batches, PreEditSyncStudio, `render_video`, and `publish_post` stay 100% race-free.
 interface PendingBackgroundNorm {
   promise: Promise<string>;
   isHdr: boolean;
 }
+
+export interface CompletedBackgroundNorm {
+  storageKey: string;
+  publicUrl: string;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  completedAt: number;
+}
+
+const COMPLETED_NORM_CACHE_MAX = 500;
 const pendingNormalizationsByKey = new Map<string, PendingBackgroundNorm>();
+const completedNormalizationsByKey = new Map<string, CompletedBackgroundNorm>();
 const activeReaderRefCounts = new Map<string, number>();
+const deferredDeleteOriginalKeys = new Set<string>();
+
+function recordCompletedNormalization(
+  originalKey: string,
+  entry: CompletedBackgroundNorm,
+): void {
+  if (completedNormalizationsByKey.size >= COMPLETED_NORM_CACHE_MAX) {
+    const oldest = completedNormalizationsByKey.keys().next().value;
+    if (oldest) completedNormalizationsByKey.delete(oldest);
+  }
+  completedNormalizationsByKey.delete(originalKey);
+  completedNormalizationsByKey.set(originalKey, entry);
+}
+
+/**
+ * Resolves metadata for a media key/URL that has already finished background normalization.
+ * Returns `null` if the key has not been superseded in this process.
+ */
+export function resolveNormalizedMediaMeta(
+  storageKeyOrUrl: string | null | undefined,
+): CompletedBackgroundNorm | null {
+  if (!storageKeyOrUrl) return null;
+  const key = tryNormalizeStorageKey(storageKeyOrUrl);
+  if (!key) return null;
+  return completedNormalizationsByKey.get(key) ?? null;
+}
+
+/**
+ * Resolves a storage key or media URL to its post-normalization replacement if background
+ * normalization already completed; preserves URL vs bare storageKey format.
+ */
+export function resolveNormalizedMediaKey(storageKeyOrUrl: string): string {
+  const completed = resolveNormalizedMediaMeta(storageKeyOrUrl);
+  if (!completed) return storageKeyOrUrl;
+  if (
+    storageKeyOrUrl.startsWith("/api/socials/media/") ||
+    /^https?:\/\//i.test(storageKeyOrUrl)
+  ) {
+    return completed.publicUrl;
+  }
+  return completed.storageKey;
+}
+
+async function hasRemainingDbReferences(storageKey: string): Promise<boolean> {
+  const publicUrl = getPublicMediaUrl(storageKey);
+  try {
+    const [rawRows, brollRows, postRows] = await Promise.all([
+      db
+        .select({ id: socialRawClips.id })
+        .from(socialRawClips)
+        .where(eq(socialRawClips.storageKey, storageKey))
+        .limit(1),
+      db
+        .select({ id: socialBrollClips.id })
+        .from(socialBrollClips)
+        .where(eq(socialBrollClips.storageKey, storageKey))
+        .limit(1),
+      db
+        .select({ id: socialPosts.id })
+        .from(socialPosts)
+        .where(eq(socialPosts.videoUrl, publicUrl))
+        .limit(1),
+    ]);
+    return rawRows.length > 0 || brollRows.length > 0 || postRows.length > 0;
+  } catch {
+    // If DB isn't initialized in a standalone unit test, conservatively avoid deleting
+    return true;
+  }
+}
+
+/**
+ * Safely reclaims a superseded original media file AFTER the caller has committed its
+ * normalized replacement key into Postgres (never deletes while readers or DB refs exist).
+ */
+export async function reclaimSupersededOriginalMedia(
+  originalStorageKeyOrUrl: string,
+): Promise<void> {
+  const origKey = tryNormalizeStorageKey(originalStorageKeyOrUrl);
+  if (!origKey) return;
+  const completed = completedNormalizationsByKey.get(origKey);
+  if (!completed || completed.storageKey === origKey) return;
+
+  if ((activeReaderRefCounts.get(origKey) ?? 0) > 0) {
+    deferredDeleteOriginalKeys.add(origKey);
+    return;
+  }
+  if (await hasRemainingDbReferences(origKey)) {
+    return;
+  }
+  await deleteMediaObject(origKey).catch(() => {});
+}
+
+/** Test-only helper to simulate a server restart wiping in-memory normalization maps. */
+export function __resetCompletedNormalizationsForTest(): void {
+  completedNormalizationsByKey.clear();
+  deferredDeleteOriginalKeys.clear();
+}
 
 export function acquireMediaReadRef(storageKeyOrUrl: string): () => void {
   const key = tryNormalizeStorageKey(storageKeyOrUrl) ?? storageKeyOrUrl;
@@ -506,6 +616,16 @@ export function acquireMediaReadRef(storageKeyOrUrl: string): () => void {
     const next = (activeReaderRefCounts.get(key) ?? 1) - 1;
     if (next <= 0) {
       activeReaderRefCounts.delete(key);
+      if (deferredDeleteOriginalKeys.has(key)) {
+        deferredDeleteOriginalKeys.delete(key);
+        void hasRemainingDbReferences(key)
+          .then((stillReferenced) => {
+            if (!stillReferenced && (activeReaderRefCounts.get(key) ?? 0) <= 0) {
+              return deleteMediaObject(key).catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }
     } else {
       activeReaderRefCounts.set(key, next);
     }
@@ -518,15 +638,27 @@ export function isPendingNormalization(storageKeyOrUrl: string): boolean {
 }
 
 /**
- * Awaits an in-flight background normalization for `storageKeyOrUrl` if one exists.
- * When `hdrOnly: true`, non-HDR clips return immediately (0ms wait) so `render_video`
- * can begin immediately while HDR 10-bit clips wait cleanly for BT.709 tone-mapping.
+ * Resolves a completed normalization immediately or awaits an in-flight background
+ * normalization for `storageKeyOrUrl`.
+ * When `hdrOnly: true`:
+ * - Already-completed normalizations ALWAYS return the normalized key immediately (0ms wait)
+ *   so consumers never try to open a reclaimed original key.
+ * - Non-HDR in-flight normalizations return the still-alive original key immediately (0ms wait),
+ *   while HDR 10-bit clips wait cleanly for BT.709 tone-mapping.
  */
 export async function waitForPendingNormalization(
   storageKeyOrUrl: string,
   options?: { hdrOnly?: boolean },
 ): Promise<string> {
   const key = tryNormalizeStorageKey(storageKeyOrUrl) ?? storageKeyOrUrl;
+  const completed = completedNormalizationsByKey.get(key);
+  if (completed) {
+    return storageKeyOrUrl.startsWith("/api/socials/media/") ||
+      /^https?:\/\//i.test(storageKeyOrUrl)
+      ? completed.publicUrl
+      : completed.storageKey;
+  }
+
   const pending = pendingNormalizationsByKey.get(key);
   if (!pending) return storageKeyOrUrl;
   if (options?.hdrOnly && !pending.isHdr) return storageKeyOrUrl;
@@ -1746,21 +1878,50 @@ function scheduleBackgroundNormalization(params: {
         { moveSource: true },
       );
 
+      // Record completion BEFORE DB swaps or deletion so any concurrent submit / sync / render
+      // holding `originalStorageKey` resolves seamlessly to `stored.key`.
+      recordCompletedNormalization(normalizedOrigKey, {
+        storageKey: stored.key,
+        publicUrl: stored.publicUrl,
+        sizeBytes: stored.sizeBytes,
+        width: expected.width,
+        height: expected.height,
+        fps: expected.fps,
+        completedAt: Date.now(),
+      });
+
+      let migratedRowCount = 0;
       try {
         if (params.purpose === "vault" && params.vaultClipId) {
-          await db
-            .update(socialBrollClips)
-            .set({
-              storageKey: stored.key,
-              sizeBytes: stored.sizeBytes,
-              width: expected.width,
-              height: expected.height,
-              fps: expected.fps,
-              updatedAt: new Date(),
-            })
-            .where(eq(socialBrollClips.id, params.vaultClipId));
+          const [vaultUpdated, rawUpdated] = await Promise.all([
+            db
+              .update(socialBrollClips)
+              .set({
+                storageKey: stored.key,
+                sizeBytes: stored.sizeBytes,
+                width: expected.width,
+                height: expected.height,
+                fps: expected.fps,
+                updatedAt: new Date(),
+              })
+              .where(eq(socialBrollClips.id, params.vaultClipId))
+              .returning({ id: socialBrollClips.id }),
+            // Also migrate any post that already attached this vault clip mid-normalization
+            db
+              .update(socialRawClips)
+              .set({
+                storageKey: stored.key,
+                sizeBytes: stored.sizeBytes,
+                width: expected.width,
+                height: expected.height,
+                fps: expected.fps,
+              })
+              .where(eq(socialRawClips.storageKey, params.originalStorageKey))
+              .returning({ id: socialRawClips.id }),
+          ]);
+          migratedRowCount = vaultUpdated.length + rawUpdated.length;
         } else if (params.purpose === "raw") {
-          await db
+          const updated = await db
             .update(socialRawClips)
             .set({
               storageKey: stored.key,
@@ -1769,27 +1930,38 @@ function scheduleBackgroundNormalization(params: {
               height: expected.height,
               fps: expected.fps,
             })
-            .where(eq(socialRawClips.storageKey, params.originalStorageKey));
+            .where(eq(socialRawClips.storageKey, params.originalStorageKey))
+            .returning({ id: socialRawClips.id });
+          migratedRowCount = updated.length;
         } else if (params.purpose === "direct" && params.originalPublicUrl) {
-          await db
+          const updated = await db
             .update(socialPosts)
             .set({
               videoUrl: stored.publicUrl,
               videoSizeBytes: stored.sizeBytes,
               updatedAt: new Date(),
             })
-            .where(eq(socialPosts.videoUrl, params.originalPublicUrl));
+            .where(eq(socialPosts.videoUrl, params.originalPublicUrl))
+            .returning({ id: socialPosts.id });
+          migratedRowCount = updated.length;
         }
       } catch {
         // DB may not be initialized in standalone unit tests; stored file is still valid
       }
 
-      // Safely reclaim the original oversized file only when no active render is reading it
-      if (
-        stored.key !== params.originalStorageKey &&
-        (activeReaderRefCounts.get(normalizedOrigKey) ?? 0) <= 0
-      ) {
-        await deleteMediaObject(params.originalStorageKey).catch(() => {});
+      // CRITICAL: Only reclaim `originalStorageKey` here when at least one DB row was actually
+      // migrated to `stored.key`. If `migratedRowCount === 0`, the client has NOT submitted the
+      // post/pack yet (e.g. clips 2–3 are still uploading or user is in PreEditSyncStudio), so
+      // deleting the original now would cause `Media file not found` if a render/worker or
+      // post-restart request references it. Instead, `createContentPackImpl` / `createAutoEditPostImpl`
+      // / `createAutopilotDraftImpl` resolve `originalStorageKey -> stored.key` via
+      // `resolveNormalizedMediaMeta()` and reclaim the original safely once committed.
+      if (stored.key !== params.originalStorageKey && migratedRowCount > 0) {
+        if ((activeReaderRefCounts.get(normalizedOrigKey) ?? 0) <= 0) {
+          await deleteMediaObject(params.originalStorageKey).catch(() => {});
+        } else {
+          deferredDeleteOriginalKeys.add(normalizedOrigKey);
+        }
       }
 
       emitWorkspaceEvent({

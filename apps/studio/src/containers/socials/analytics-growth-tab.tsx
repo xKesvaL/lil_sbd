@@ -19,7 +19,7 @@ import {
   IconTrophy,
   IconUserStar,
 } from "@tabler/icons-react";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
@@ -143,11 +143,15 @@ export function AnalyticsGrowthTab({
   const [revokeTarget, setRevokeTarget] = useState<{ id: string; title: string } | null>(null);
   const [isRevokingLink, setIsRevokingLink] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [clientOrigin, setClientOrigin] = useState("");
 
-  const referralUrl =
-    typeof window !== "undefined"
-      ? `${window.location.origin}/login?ref=${encodeURIComponent(referral.code)}`
-      : `/login?ref=${encodeURIComponent(referral.code)}`;
+  useEffect(() => {
+    setClientOrigin(window.location.origin);
+  }, []);
+
+  const referralUrl = clientOrigin
+    ? `${clientOrigin}/login?ref=${encodeURIComponent(referral.code)}`
+    : `/login?ref=${encodeURIComponent(referral.code)}`;
 
   const platformChartData = useMemo(
     () =>

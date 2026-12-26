@@ -10,8 +10,16 @@ import { defineConfig, loadEnv } from "vite-plus";
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = resolve(currentDir, "../..");
+const fallbackBuildStamp = `build-${Date.now().toString(36)}`;
 
 export default defineConfig(({ mode }) => {
+  const studioBuildId =
+    mode === "development" || mode === "test"
+      ? "dev"
+      : process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 12) ||
+        process.env.GITHUB_SHA?.slice(0, 12) ||
+        process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) ||
+        fallbackBuildStamp;
   // Load all root .env keys (including non-VITE server secrets like META_APP_ID,
   // TIKTOK_CLIENT_KEY, GOOGLE_CLIENT_ID, DATABASE_URL) into process.env for dev/preview
   // without leaking real credentials into Vitest or overwriting host env vars.
@@ -26,6 +34,9 @@ export default defineConfig(({ mode }) => {
 
   return {
     envDir: "../..",
+    define: {
+      __STUDIO_BUILD_ID__: JSON.stringify(studioBuildId),
+    },
     test: {
       clearMocks: false,
     },

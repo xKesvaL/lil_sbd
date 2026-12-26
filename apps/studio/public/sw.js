@@ -43,7 +43,11 @@ const activeRuns = new Map();
 let cachedDbPromise = null;
 
 self.addEventListener("install", () => {
-  self.skipWaiting();
+  // Activate immediately on first install; on updates, wait so the UI can show an "Update" button
+  // and let the user reload cleanly without interrupting active work or uploads.
+  if (!self.registration || !self.registration.active) {
+    self.skipWaiting();
+  }
 });
 
 self.addEventListener("activate", (event) => {
@@ -1011,6 +1015,11 @@ async function cancelJobInSw(jobId) {
 self.addEventListener("message", (event) => {
   const data = event.data;
   if (!data || typeof data !== "object") return;
+
+  if (data.type === "STUDIO_SW_SKIP_WAITING") {
+    self.skipWaiting();
+    return;
+  }
 
   if (data.type === "SW_START_UPLOAD" && typeof data.jobId === "string") {
     event.waitUntil(startOrAttachJobRun(data.jobId));

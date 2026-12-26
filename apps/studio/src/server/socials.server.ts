@@ -174,6 +174,11 @@ import {
   resolveCatalogAudioFile,
 } from "./audio-analysis.server";
 import { syncRawClipFilesToMasterFile } from "./audio-sync.server";
+import {
+  reclaimSupersededOriginalMedia,
+  resolveNormalizedMediaKey,
+  resolveNormalizedMediaMeta,
+} from "./media-upload.server";
 
 export async function requireSessionImpl() {
   await ensureSchemaInitialized();
@@ -897,6 +902,14 @@ export async function createAutopilotDraftImpl(data: {
     }
   }
 
+  const resolvedDirectNorm = resolveNormalizedMediaMeta(data.videoUrl);
+  const resolvedVideoUrl = resolvedDirectNorm
+    ? resolvedDirectNorm.publicUrl
+    : data.videoUrl;
+  const resolvedVideoSizeBytes = resolvedDirectNorm
+    ? resolvedDirectNorm.sizeBytes
+    : (data.videoSizeBytes ?? null);
+
   const id = `post-${userId}-${Date.now()}`;
   await db.insert(socialPosts).values({
     id,
@@ -911,9 +924,9 @@ export async function createAutopilotDraftImpl(data: {
     platforms: chosenPlatforms,
     pillar: contentMode === "creator_brand" ? "behind_the_scenes" : "drop_showcase",
     scheduledFor: nextSlot,
-    videoUrl: data.videoUrl,
+    videoUrl: resolvedVideoUrl,
     videoFileName: data.videoFileName ?? null,
-    videoSizeBytes: data.videoSizeBytes ?? null,
+    videoSizeBytes: resolvedVideoSizeBytes,
     autoPublish: false,
     platformDeliveries: {},
     platformCopy,
@@ -926,6 +939,10 @@ export async function createAutopilotDraftImpl(data: {
     hashtags: defaultHashtags,
     shotList: [],
   });
+
+  if (resolvedDirectNorm) {
+    await reclaimSupersededOriginalMedia(data.videoUrl);
+  }
 
   return { id, scheduledFor: nextSlot.toISOString(), contentMode };
 }
@@ -1121,6 +1138,29 @@ type RawClipInput = {
   syncConfidence?: number | null;
 };
 
+function resolveIncomingRawClips(clips: RawClipInput[]): {
+  resolvedClips: RawClipInput[];
+  supersededOriginals: string[];
+} {
+  const supersededOriginals: string[] = [];
+  const resolvedClips = clips.map((clip) => {
+    const completed = resolveNormalizedMediaMeta(clip.storageKey);
+    if (!completed || completed.storageKey === clip.storageKey) {
+      return clip;
+    }
+    supersededOriginals.push(clip.storageKey);
+    return {
+      ...clip,
+      storageKey: completed.storageKey,
+      sizeBytes: completed.sizeBytes,
+      width: completed.width ?? clip.width ?? null,
+      height: completed.height ?? clip.height ?? null,
+      fps: completed.fps ?? clip.fps ?? null,
+    };
+  });
+  return { resolvedClips, supersededOriginals };
+}
+
 export async function createAutoEditPostImpl(data: {
   catalogItemId: string;
   existingPostId?: string;
@@ -1138,15 +1178,17 @@ export async function createAutoEditPostImpl(data: {
   const userId = session.user.id;
   const workspaceId = workspace.id;
 
-  const clipsToAttach: RawClipInput[] =
+  const rawIncomingClips: RawClipInput[] =
     data.rawClips && data.rawClips.length > 0
       ? data.rawClips.slice(0, 6)
       : data.rawClip
         ? [data.rawClip]
         : [];
-  if (clipsToAttach.length === 0) {
+  if (rawIncomingClips.length === 0) {
     throw new Error("Upload at least one raw clip to auto-edit.");
   }
+  const { resolvedClips: clipsToAttach, supersededOriginals } =
+    resolveIncomingRawClips(rawIncomingClips);
 
   await assertMonthlyQuota({
     organizationId: organization.id,
@@ -1307,6 +1349,10 @@ export async function createAutoEditPostImpl(data: {
     maxAttempts: 2,
   });
 
+  if (supersededOriginals.length > 0) {
+    await Promise.all(supersededOriginals.map((origKey) => reclaimSupersededOriginalMedia(origKey)));
+  }
+
   ensureBackgroundWorkerRunning();
 
   return {
@@ -1334,10 +1380,12 @@ export async function createContentPackImpl(data: {
   const userId = session.user.id;
   const workspaceId = workspace.id;
 
-  const clipsToAttach = data.rawClips.slice(0, 6);
-  if (clipsToAttach.length === 0) {
+  const rawIncomingClips = data.rawClips.slice(0, 6);
+  if (rawIncomingClips.length === 0) {
     throw new Error("Provide at least one clip to generate a content pack.");
   }
+  const { resolvedClips: clipsToAttach, supersededOriginals } =
+    resolveIncomingRawClips(rawIncomingClips);
 
   const [profileRows, existingPosts, trackRows] = await Promise.all([
     db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
@@ -1518,6 +1566,10 @@ export async function createContentPackImpl(data: {
     createdPostIds.push(postId);
   }
 
+  if (supersededOriginals.length > 0) {
+    await Promise.all(supersededOriginals.map((origKey) => reclaimSupersededOriginalMedia(origKey)));
+  }
+
   ensureBackgroundWorkerRunning();
   triggerWorkerTickSoon();
 
@@ -1655,7 +1707,7 @@ export async function previewSyncRawClipsImpl(data: {
     }
 
     const syncResults = await syncRawClipFilesToMasterFile({
-      rawClipStorageKeysOrPaths: data.clips.map((c) => c.storageKey),
+      rawClipStorageKeysOrPaths: data.clips.map((c) => resolveNormalizedMediaKey(c.storageKey)),
       masterAudioLocalPath: masterFile.localPath,
       trackAnalysis,
     });

@@ -17,6 +17,7 @@ import {
   readMediaBuffer,
   resolveLocalMediaPath,
 } from "#/server/media-storage.server";
+import { resolveNormalizedMediaKey } from "#/server/media-upload.server";
 import { verifySignedMediaRequest } from "#/server/security.server";
 
 function parseByteRange(
@@ -139,8 +140,20 @@ export async function handleSocialMediaGet(
     }
   }
 
-  const contentType = guessContentType(key);
-  const fullPath = resolveLocalMediaPath(key);
+  let resolvedKey = key;
+  let fullPath = resolveLocalMediaPath(resolvedKey);
+  if (!existsSync(fullPath)) {
+    const swapped = resolveNormalizedMediaKey(resolvedKey);
+    if (swapped !== resolvedKey) {
+      try {
+        resolvedKey = normalizeStorageKey(swapped);
+        fullPath = resolveLocalMediaPath(resolvedKey);
+      } catch {
+        // Keep original key if normalization fails
+      }
+    }
+  }
+  const contentType = guessContentType(resolvedKey);
   const isHead = request.method.toUpperCase() === "HEAD";
   const commonHeaders = {
     "Accept-Ranges": "bytes",
@@ -194,7 +207,7 @@ export async function handleSocialMediaGet(
 
   // Fallback: proxy from S3/R2 with full HTTP Range support
   try {
-    const buffer = await readMediaBuffer(key);
+    const buffer = await readMediaBuffer(resolvedKey);
     const totalSize = buffer.byteLength;
     const rangeHeader = request.headers.get("range");
 
