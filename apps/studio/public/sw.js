@@ -779,7 +779,11 @@ async function runProxyUploadInSw(job, signal) {
     }
   };
 
-  const workerCount = Math.min(PROXY_CHUNK_CONCURRENCY, Math.max(1, pendingChunks.length));
+  const requestedConcurrency =
+    typeof job.chunkConcurrency === "number" && Number.isInteger(job.chunkConcurrency)
+      ? Math.max(1, Math.min(PROXY_CHUNK_CONCURRENCY, job.chunkConcurrency))
+      : PROXY_CHUNK_CONCURRENCY;
+  const workerCount = Math.min(requestedConcurrency, Math.max(1, pendingChunks.length));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
   if (fatalError) throw fatalError;

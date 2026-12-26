@@ -158,9 +158,13 @@ export async function decodeAudioToMonoPcm(
   const { stdout } = await runProcessCapture("ffmpeg", [
     "-v",
     "error",
+    "-threads",
+    "2",
     "-i",
     filePath,
     "-vn",
+    "-sn",
+    "-dn",
     "-ac",
     "1",
     "-ar",

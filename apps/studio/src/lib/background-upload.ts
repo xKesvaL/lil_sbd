@@ -46,6 +46,7 @@ export interface BackgroundUploadJobRecord {
   chunkSize?: number;
   minChunkSize?: number;
   maxChunkSize?: number;
+  chunkConcurrency?: number;
   offset?: number;
   objectId?: string | null;
   s3UploadId?: string | null;
@@ -886,6 +887,7 @@ export async function tryRunServiceWorkerProxyUpload<TResult>(params: {
   chunkSize: number;
   minChunkSize: number;
   maxChunkSize: number;
+  chunkConcurrency?: number;
   clientDurationSec?: number | null;
   optimizedOnDevice?: boolean;
   vault?: { tags?: string[]; energyLevel?: string; label?: string };
@@ -919,6 +921,7 @@ export async function tryRunServiceWorkerProxyUpload<TResult>(params: {
     chunkSize: params.chunkSize,
     minChunkSize: params.minChunkSize,
     maxChunkSize: params.maxChunkSize,
+    chunkConcurrency: params.chunkConcurrency,
     offset: 0,
     clientDurationSec: params.clientDurationSec ?? null,
     optimizedOnDevice: params.optimizedOnDevice ?? false,

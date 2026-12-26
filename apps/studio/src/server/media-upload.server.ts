@@ -1743,6 +1743,37 @@ async function runServerNormalization(uploadId: string, probe: UploadedVideoProb
   }
 }
 
+const inFlightTrackAnalyses = new Map<string, Promise<TrackAudioAnalysis>>();
+let activeFinalizeCount = 0;
+const finalizeIdleWaiters: Array<() => void> = [];
+
+function notifyFinalizeIdleIfReady(): void {
+  if (activeFinalizeCount > 0 || finalizeIdleWaiters.length === 0) return;
+  const waiters = finalizeIdleWaiters.splice(0, finalizeIdleWaiters.length);
+  for (const fn of waiters) fn();
+}
+
+/**
+ * Yields briefly before starting CPU-heavy background libx264 normalization whenever another
+ * upload is actively probing/syncing inside `finalizeUploadSession`, preventing Clip 1's
+ * background encode from starving Clips 2 & 3 on 2–4 vCPU production servers.
+ */
+async function waitForActiveFinalizesToSettle(maxWaitMs = 8_000): Promise<void> {
+  if (activeFinalizeCount <= 0) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      const idx = finalizeIdleWaiters.indexOf(onIdle);
+      if (idx >= 0) finalizeIdleWaiters.splice(idx, 1);
+      resolve();
+    }, maxWaitMs);
+    const onIdle = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    finalizeIdleWaiters.push(onIdle);
+  });
+}
+
 /**
  * Runs zero-RTT inline FFT acoustic sync for a newly uploaded raw clip against a
  * catalog track (using cached master envelopes), returning null cleanly on any miss.
@@ -1765,31 +1796,42 @@ async function runInlineRawSync(
     try {
       let trackAnalysis = track.audioAnalysis;
       if (!trackAnalysis || (trackAnalysis.version ?? 1) < 3) {
-        trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm, {
-          lockedBpm: track.audioAnalysis?.bpmLocked && track.bpm ? track.bpm : null,
-        });
-        const manualMarkers = (track.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
-        if (manualMarkers.length > 0) {
-          const merged = [...trackAnalysis.drops];
-          for (const m of manualMarkers) {
-            if (!merged.some((d) => Math.abs(d.dropImpactSec - m.dropImpactSec) < 0.75)) {
-              merged.push(m);
+        let pendingAnalysis = inFlightTrackAnalyses.get(track.id);
+        if (!pendingAnalysis) {
+          pendingAnalysis = (async () => {
+            const analyzed = await analyzeAudioFile(masterFile.localPath, track.bpm, {
+              lockedBpm: track.audioAnalysis?.bpmLocked && track.bpm ? track.bpm : null,
+            });
+            const manualMarkers = (track.audioAnalysis?.drops ?? []).filter((d) => d.isManual);
+            if (manualMarkers.length > 0) {
+              const merged = [...analyzed.drops];
+              for (const m of manualMarkers) {
+                if (!merged.some((d) => Math.abs(d.dropImpactSec - m.dropImpactSec) < 0.75)) {
+                  merged.push(m);
+                }
+              }
+              merged.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
+              analyzed.drops = merged;
             }
-          }
-          merged.sort((a, b) => a.dropImpactSec - b.dropImpactSec);
-          trackAnalysis.drops = merged;
+            await db
+              .update(artistCatalogItems)
+              .set({
+                bpm:
+                  track.audioAnalysis?.bpmLocked && track.bpm
+                    ? track.bpm
+                    : Math.round(analyzed.bpm),
+                audioAnalysis: analyzed,
+                updatedAt: new Date(),
+              })
+              .where(eq(artistCatalogItems.id, track.id));
+            return analyzed;
+          })();
+          inFlightTrackAnalyses.set(track.id, pendingAnalysis);
+          void pendingAnalysis.finally(() => {
+            inFlightTrackAnalyses.delete(track.id);
+          });
         }
-        await db
-          .update(artistCatalogItems)
-          .set({
-            bpm:
-              track.audioAnalysis?.bpmLocked && track.bpm
-                ? track.bpm
-                : Math.round(trackAnalysis.bpm),
-            audioAnalysis: trackAnalysis,
-            updatedAt: new Date(),
-          })
-          .where(eq(artistCatalogItems.id, track.id));
+        trackAnalysis = await pendingAnalysis;
       }
 
       const syncRes = await syncRawClipFileToMasterFile({
@@ -1839,6 +1881,8 @@ function scheduleBackgroundNormalization(params: {
   const bgJobId = `bg-norm-${params.purpose}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
   const taskPromise = enqueueNormalization(async () => {
+    // Let any sibling uploads in a multi-clip batch finish probing & inline audio sync first
+    await waitForActiveFinalizesToSettle();
     activeJobs.set(bgJobId, { proc: null, cancelled: false });
     const tempOutput = join(getScratchDir(), `${bgJobId}.mp4`);
     let localSource: { localPath: string; isTemporary: boolean } | null = null;
@@ -2073,6 +2117,7 @@ export async function finalizeUploadSession(
     // Run ffprobe AND zero-RTT inline acoustic sync concurrently when `syncTrackId` is set!
     let probe: UploadedVideoProbe;
     let inlineSync: { sync: InlineRawSyncPayload; trackAnalysis: TrackAudioAnalysis } | null = null;
+    activeFinalizeCount++;
     try {
       const [probed, synced] = await Promise.all([
         probeUploadedVideo(source),
@@ -2085,6 +2130,9 @@ export async function finalizeUploadSession(
     } catch {
       removeSessionDir(uploadId);
       throw new UploadError(400, "Could not read this video file. Export it as MP4 or MOV.");
+    } finally {
+      activeFinalizeCount = Math.max(0, activeFinalizeCount - 1);
+      notifyFinalizeIdleIfReady();
     }
     if (!probe.hasVideo) {
       removeSessionDir(uploadId);

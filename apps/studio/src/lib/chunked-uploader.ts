@@ -263,6 +263,7 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
   clientDurationSec?: number | null;
   vault?: UploadMediaOptions["vault"];
   signal: AbortSignal;
+  onBytesUploaded?: () => void;
   emit: (
     stage: UploadStage,
     stagePct: number,
@@ -279,7 +280,16 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
     return { handled: false };
   }
 
-  const { file, originalSizeBytes, purpose, clientDurationSec, vault, signal, emit } = params;
+  const {
+    file,
+    originalSizeBytes,
+    purpose,
+    clientDurationSec,
+    vault,
+    signal,
+    onBytesUploaded,
+    emit,
+  } = params;
   const fingerprint = buildUploadFingerprint(file, purpose);
 
   const emitFromSw = (snap: BackgroundUploadJobSnapshot) => {
@@ -289,6 +299,9 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
         : snap.stage === "optimizing_server"
           ? "optimizing_server"
           : "uploading";
+    if (mappedStage === "finalizing" || mappedStage === "optimizing_server") {
+      onBytesUploaded?.();
+    }
     emit(mappedStage, snap.stagePct, snap.label, {
       uploadSizeBytes: snap.totalSize,
       uploadedBytes: snap.uploadedBytes,
@@ -1432,6 +1445,8 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
     let activeUploads = 0;
     let uploadedBytes = 0;
     let encodePct = 0;
+    let encodeDone = false;
+    let finalTotalSize = 0;
     let streamError: Error | null = null;
     let resolveIdle: (() => void) | null = null;
 
@@ -1477,16 +1492,27 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
                 if (putRes.ok) {
                   recordUploadThroughput(item.bytes.byteLength, Date.now() - t0);
                   uploadedBytes += item.bytes.byteLength;
-                  emit(
-                    "optimizing_device",
-                    encodePct,
-                    `Optimizing & uploading live (${encodePct}% • ${formatUploadBytes(uploadedBytes)} sent)...`,
-                    {
-                      canSkipDeviceOptimization: true,
-                      streamingLive: true,
-                      uploadedBytes,
-                    },
-                  );
+                  if (encodeDone && finalTotalSize > 0) {
+                    const drainPct = Math.min(
+                      99,
+                      Math.round((uploadedBytes / finalTotalSize) * 100),
+                    );
+                    emit("uploading", drainPct, `Uploading (${drainPct}%)...`, {
+                      uploadSizeBytes: finalTotalSize,
+                      uploadedBytes: Math.min(finalTotalSize, uploadedBytes),
+                    });
+                  } else {
+                    emit(
+                      "optimizing_device",
+                      encodePct,
+                      `Optimizing & uploading live (${encodePct}% • ${formatUploadBytes(uploadedBytes)} sent)...`,
+                      {
+                        canSkipDeviceOptimization: true,
+                        streamingLive: true,
+                        uploadedBytes,
+                      },
+                    );
+                  }
                   return;
                 }
                 if (!isRetryableStatus(putRes.status) || attempt >= MAX_CHUNK_RETRIES) {
@@ -1547,11 +1573,17 @@ async function tryStreamOptimizeAndUpload<TResult>(params: {
     }
     recordDeviceEncodeSpeed(outcome.durationSec ?? clientDurationSec, Date.now() - streamEncodeStart);
 
-    // Drain any final in-flight chunks
+    // Drain any final in-flight chunks with real byte progress (never freeze at 95%)
+    encodeDone = true;
+    finalTotalSize = outcome.totalSize;
     if (activeUploads > 0 || queue.length > 0) {
-      emit("uploading", 95, "Finishing final chunks...", {
+      const initialDrainPct = Math.min(
+        99,
+        Math.max(1, Math.round((uploadedBytes / outcome.totalSize) * 100)),
+      );
+      emit("uploading", initialDrainPct, `Uploading (${initialDrainPct}%)...`, {
         uploadSizeBytes: outcome.totalSize,
-        uploadedBytes,
+        uploadedBytes: Math.min(outcome.totalSize, uploadedBytes),
       });
       await new Promise<void>((resolve) => {
         resolveIdle = resolve;
@@ -1663,8 +1695,8 @@ async function uploadProxyChunksParallel(params: {
     let activeLoaded = 0;
     for (const v of inFlightLoaded.values()) activeLoaded += v;
     const totalLoaded = Math.min(file.size, completedBytes + activeLoaded);
-    const pct =
-      totalLoaded >= file.size ? 100 : Math.min(99, Math.round((totalLoaded / file.size) * 100));
+    // Keep uploading capped at 99% until server acknowledges final chunk and transitions to finalizing/syncing
+    const pct = Math.min(99, Math.round((totalLoaded / file.size) * 100));
     emit("uploading", pct, `Uploading (${pct}%)...`, {
       uploadSizeBytes: file.size,
       uploadedBytes: totalLoaded,
@@ -1993,6 +2025,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       clientDurationSec,
       vault: options.vault,
       signal: cancelController.signal,
+      onBytesUploaded: notifyBytesUploaded,
       emit,
     });
     if (directAttempt.handled) {
@@ -2104,6 +2137,11 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           : snap.stage === "optimizing_server"
             ? "optimizing_server"
             : "uploading";
+      // Free the batch network uplink slot the instant SW finishes uploading bytes and enters
+      // server finalization/sync so queued clips start uploading immediately!
+      if (mappedStage === "finalizing" || mappedStage === "optimizing_server") {
+        notifyBytesUploaded();
+      }
       emit(mappedStage, snap.stagePct, snap.label, {
         uploadSizeBytes: snap.totalSize,
         uploadedBytes: snap.uploadedBytes,
@@ -2147,6 +2185,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         chunkSize: currentChunkSize,
         minChunkSize,
         maxChunkSize: maxAdaptiveChunkSize,
+        chunkConcurrency: proxyConcurrency,
         clientDurationSec,
         optimizedOnDevice,
         vault: options.vault,

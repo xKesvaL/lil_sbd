@@ -134,6 +134,7 @@ interface CachedMasterEnvelope {
 
 const MASTER_ENVELOPE_CACHE_MAX = 16;
 const masterEnvelopeCache = new Map<string, CachedMasterEnvelope>();
+const inFlightMasterEnvelopes = new Map<string, Promise<CachedMasterEnvelope>>();
 
 async function getCachedMasterEnvelope(
   masterAudioLocalPath: string,
@@ -150,26 +151,41 @@ async function getCachedMasterEnvelope(
       masterEnvelopeCache.set(cacheKey, hit);
       return hit;
     }
+    const inFlight = inFlightMasterEnvelopes.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
   } catch {
     cacheKey = null;
   }
 
-  const masterSamples = await decodeAudioToMonoPcm(masterAudioLocalPath, sampleRate);
-  const env = computeOnsetAndEnergyEnvelopes(masterSamples, sampleRate);
-  const entry: CachedMasterEnvelope = {
-    onset: env.onset,
-    rms: env.rms,
-    frameRate: env.frameRate,
-  };
+  const computePromise = (async (): Promise<CachedMasterEnvelope> => {
+    const masterSamples = await decodeAudioToMonoPcm(masterAudioLocalPath, sampleRate);
+    const env = computeOnsetAndEnergyEnvelopes(masterSamples, sampleRate);
+    const entry: CachedMasterEnvelope = {
+      onset: env.onset,
+      rms: env.rms,
+      frameRate: env.frameRate,
+    };
+
+    if (cacheKey) {
+      if (masterEnvelopeCache.size >= MASTER_ENVELOPE_CACHE_MAX) {
+        const oldestKey = masterEnvelopeCache.keys().next().value;
+        if (oldestKey) masterEnvelopeCache.delete(oldestKey);
+      }
+      masterEnvelopeCache.set(cacheKey, entry);
+    }
+    return entry;
+  })();
 
   if (cacheKey) {
-    if (masterEnvelopeCache.size >= MASTER_ENVELOPE_CACHE_MAX) {
-      const oldestKey = masterEnvelopeCache.keys().next().value;
-      if (oldestKey) masterEnvelopeCache.delete(oldestKey);
-    }
-    masterEnvelopeCache.set(cacheKey, entry);
+    inFlightMasterEnvelopes.set(cacheKey, computePromise);
+    void computePromise.finally(() => {
+      inFlightMasterEnvelopes.delete(cacheKey!);
+    });
   }
-  return entry;
+
+  return computePromise;
 }
 
 /**

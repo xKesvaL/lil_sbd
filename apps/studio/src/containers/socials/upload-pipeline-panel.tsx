@@ -224,8 +224,8 @@ function getStageMeta(item: BatchUploadItemState): {
       };
     case "finalizing":
       return {
-        label: "Syncing",
-        barClass: "bg-gradient-to-r from-violet-400 to-emerald-400",
+        label: "Syncing audio...",
+        barClass: "bg-gradient-to-r from-violet-400 to-emerald-400 animate-pulse",
         pillClass: "border-violet-400/40 bg-violet-500/15 text-violet-100",
         pct: 96,
       };
@@ -496,15 +496,25 @@ export function UploadPipelinePanel({
   const speedText = formatSpeed(snapshot.aggregateSpeedBps);
   const etaText = formatEta(snapshot.etaSec);
 
+  const activeItems = snapshot.items.filter(
+    (it) => it.stage !== "ready" && it.stage !== "error" && it.stage !== "cancelled",
+  );
+  const allActiveFinalizing =
+    activeItems.length > 0 && activeItems.every((it) => it.stage === "finalizing");
+
   const headline = snapshot.allDone
     ? snapshot.failedCount > 0
       ? `${snapshot.completedCount} of ${snapshot.totalCount} clips ready (${snapshot.failedCount} failed)`
       : snapshot.totalCount === 1
         ? "Clip ready"
         : `All ${snapshot.totalCount} clips ready`
-    : snapshot.totalCount === 1
-      ? "Uploading clip"
-      : `Uploading ${snapshot.totalCount} clips`;
+    : allActiveFinalizing
+      ? snapshot.totalCount === 1
+        ? "Syncing audio & finalizing..."
+        : `Syncing audio for ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""}...`
+      : snapshot.totalCount === 1
+        ? "Uploading clip"
+        : `Uploading ${snapshot.totalCount} clips`;
 
   return (
     <div
