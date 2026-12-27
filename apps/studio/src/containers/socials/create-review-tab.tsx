@@ -421,11 +421,10 @@ function ReviewInboxCard({
   }, [serverCopySnapshot, post.title, post.captionEn, post.captionFr, post.hashtags, post.platformCopy]);
 
   useEffect(() => {
+    if (post.reviewStatus === "processing" || Boolean(activeJob)) return;
     if (post.editRecipe) {
       setEditPreset(post.editRecipe.preset);
-      if (post.editRecipe.colorGrade) {
-        setColorGrade(post.editRecipe.colorGrade);
-      }
+      setColorGrade(post.editRecipe.colorGrade ?? "clean_natural");
       setTweakStartSec(post.editRecipe.masterStartSec.toFixed(1));
       setTweakDurationSec(
         Math.max(
@@ -438,7 +437,7 @@ function ReviewInboxCard({
         setHookOverlayText(post.editRecipe.hookOverlayText);
       }
     }
-  }, [post.editRecipe]);
+  }, [post.editRecipe, post.reviewStatus, activeJob]);
 
   const clipOffsetsSignature = postRawClips
     .map((c) => `${c.id}:${c.detectedOffsetSec ?? ""}`)
@@ -544,19 +543,49 @@ function ReviewInboxCard({
     overridePreset?: EditPreset,
     overrideColorGrade?: ColorGradePreset,
   ) => {
+    const targetPreset = overridePreset ?? editPreset;
+    const targetColorGrade = overrideColorGrade ?? colorGrade;
+    const currentServerPreset = post.editRecipe?.preset ?? "punchy";
+    const currentServerColorGrade = post.editRecipe?.colorGrade ?? "clean_natural";
+
+    if (
+      post.videoUrl &&
+      !isFailed &&
+      !hasPendingRenderTweaks &&
+      ((overrideColorGrade !== undefined && targetColorGrade === currentServerColorGrade) ||
+        (overridePreset !== undefined &&
+          overrideColorGrade === undefined &&
+          targetPreset === currentServerPreset))
+    ) {
+      return;
+    }
+
     setIsRerendering(true);
     try {
-      const targetPreset = overridePreset ?? editPreset;
-      const targetColorGrade = overrideColorGrade ?? colorGrade;
       setEditPreset(targetPreset);
       setColorGrade(targetColorGrade);
-      const parsedOffset = tweakOffsetSec.trim() !== "" ? Number(tweakOffsetSec) : undefined;
-      const parsedStart = tweakStartSec.trim() !== "" ? Number(tweakStartSec) : undefined;
-      const parsedDuration =
-        tweakDurationSec.trim() !== "" ? Number(tweakDurationSec) : undefined;
+      const offsetChanged = tweakOffsetSec !== serverOffsetStr;
+      const parsedOffset =
+        offsetChanged && tweakOffsetSec.trim() !== "" ? Number(tweakOffsetSec) : undefined;
+
+      const startChanged = tweakStartSec !== serverStartStr;
+      const parsedStart = startChanged
+        ? tweakStartSec.trim() !== ""
+          ? Number(tweakStartSec)
+          : undefined
+        : post.editRecipe?.masterStartSec;
+
+      const durChanged = tweakDurationSec !== serverDurStr;
+      const parsedDuration = durChanged
+        ? tweakDurationSec.trim() !== ""
+          ? Number(tweakDurationSec)
+          : undefined
+        : post.editRecipe
+          ? Math.max(4, Math.min(45, post.editRecipe.masterEndSec - post.editRecipe.masterStartSec))
+          : undefined;
 
       const overrideClipOffsets: Record<string, number> = {};
-      if (postRawClips.length > 1) {
+      if (postRawClips.length > 1 && hasClipOffsetTweaks) {
         for (const c of postRawClips) {
           const rawVal = tweakClipOffsets[c.id];
           if (rawVal !== undefined && rawVal.trim() !== "") {
@@ -1268,7 +1297,9 @@ function ReviewInboxCard({
                   <span className="inline-flex items-center gap-1 text-violet-200">
                     <IconBolt className="size-3.5" />
                     {PRESET_LABELS[post.editRecipe.preset]?.label ?? post.editRecipe.preset} ·{" "}
-                    {Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)}s
+                    {COLOR_GRADE_META[post.editRecipe.colorGrade ?? "clean_natural"]?.shortLabel ??
+                      "Natural"}{" "}
+                    · {Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)}s
                   </span>
                 ) : null}
               </p>
@@ -1286,7 +1317,10 @@ function ReviewInboxCard({
                   </span>
                   <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
                     {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
-                      const active = (post.editRecipe?.preset ?? editPreset) === p;
+                      const displayedPreset =
+                        (activeJob?.payload?.preset as EditPreset | undefined) ??
+                        (isProcessing ? editPreset : (post.editRecipe?.preset ?? editPreset));
+                      const active = displayedPreset === p;
                       return (
                         <button
                           key={p}
@@ -1315,7 +1349,10 @@ function ReviewInboxCard({
                   </span>
                   <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
                     {COLOR_GRADE_LIST.map((g) => {
-                      const active = (post.editRecipe?.colorGrade ?? colorGrade) === g;
+                      const displayedColorGrade =
+                        (activeJob?.payload?.colorGrade as ColorGradePreset | undefined) ??
+                        (isProcessing ? colorGrade : (post.editRecipe?.colorGrade ?? colorGrade));
+                      const active = displayedColorGrade === g;
                       return (
                         <button
                           key={g}

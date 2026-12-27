@@ -546,9 +546,9 @@ function findDrawtextFontFile(): string | null {
 }
 
 /**
- * Builds tasteful, understated signature color-grade FFmpeg filters.
- * Intentionally subtle so skin tones stay natural while giving Lil SBD clips
- * a recognizable dark/club visual identity.
+ * Builds distinct, production-ready signature color-grade FFmpeg filters.
+ * Each look creates an unmistakable, cohesive mood (visible after H.264 4:2:0 encoding)
+ * while preserving natural skin readability.
  */
 export function buildColorGradeFilters(
   colorGrade: ColorGradePreset | undefined,
@@ -563,27 +563,28 @@ export function buildColorGradeFilters(
 
   switch (grade) {
     case "midnight_purple": {
-      const c = Number((baseContrast * 1.02).toFixed(3));
-      const s = Number((baseSaturation * 1.01).toFixed(3));
+      const c = Number((baseContrast * 1.1).toFixed(3));
+      const s = Number((baseSaturation * 1.06).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.98:brightness='${brightnessExpr}':eval=frame`,
-        `colorbalance=rs=0.022:gs=-0.014:bs=0.045:rm=0.008:gm=-0.006:bm=0.014:rh=0.004:gh=0.000:bh=0.008`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.92:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=0.120:gs=-0.110:bs=0.245:rm=0.068:gm=-0.092:bm=0.190:rh=0.026:gh=-0.022:bh=0.088`,
       ];
     }
     case "club_tungsten": {
-      const c = Number((baseContrast * 1.03).toFixed(3));
-      const s = Number((baseSaturation * 0.99).toFixed(3));
+      const c = Number((baseContrast * 1.12).toFixed(3));
+      const s = Number((baseSaturation * 1.05).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.96:brightness='${brightnessExpr}':eval=frame`,
-        `colorbalance=rs=0.014:gs=0.002:bs=-0.016:rh=0.016:gh=0.006:bh=-0.012`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.89:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=-0.030:gs=-0.018:bs=0.032:rm=0.082:gm=0.016:bm=-0.105:rh=0.135:gh=0.048:bh=-0.145`,
       ];
     }
     case "raw_hard": {
-      const c = Number((baseContrast * 1.05).toFixed(3));
-      const s = Number((baseSaturation * 0.92).toFixed(3));
+      const c = Number((baseContrast * 1.18).toFixed(3));
+      const s = Number((baseSaturation * 0.64).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.97:brightness='${brightnessExpr}':eval=frame`,
-        `unsharp=3:3:0.35:3:3:0.0`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.90:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=-0.032:gs=-0.006:bs=0.038:rm=-0.018:gm=0.000:bm=0.024:rh=0.010:gh=0.010:bh=0.016`,
+        `unsharp=5:5:0.85:5:5:0.0`,
       ];
     }
     case "clean_natural":

@@ -1232,4 +1232,131 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     };
     expect(payload.data.overrideClipOffsets?.["clip-neg"]).toBe(-1.6);
   });
+
+  it("switches Look on an existing render without clobbering untouched sync offsets or rounding the cut window", async () => {
+    const existingPost: SocialPostRecord = {
+      id: "post-look-switch",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "PHONKYZAAG — Look Test",
+      status: "ready",
+      reviewStatus: "needs_review",
+      editMode: "single_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: NOW,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/existing.mp4",
+      videoFileName: "existing.mp4",
+      videoSizeBytes: 2_500_000,
+      thumbnailUrl: null,
+      autoPublish: false,
+      platformDeliveries: {},
+      editRecipe: {
+        mode: "single_take",
+        preset: "punchy",
+        colorGrade: "clean_natural",
+        masterStartSec: 12.345,
+        masterEndSec: 29.995,
+        audioHeadroomDb: -1.5,
+        burnHookOverlay: false,
+        segments: [],
+        fxEvents: [],
+      },
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Test caption",
+      captionFr: "Test caption",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempohardcore"],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: false,
+        audioSynced: true,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    const clip = {
+      id: "clip-look-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      postId: existingPost.id,
+      storageKey: "raw/look-1.mp4",
+      fileName: "look-1.mp4",
+      sizeBytes: 1_000_000,
+      durationSec: 30,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      detectedOffsetSec: 5.125,
+      syncConfidence: 0.78,
+      orderIndex: 0,
+      createdAt: NOW,
+    };
+
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[existingPost]}
+        rawClips={[clip]}
+        brollClips={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    // Clicking the already-active look ("Natural") should be a no-op
+    fireEvent.click(screen.getByRole("button", { name: "Natural" }));
+    expect(mockRerenderPost).not.toHaveBeenCalled();
+
+    // Clicking "Midnight" triggers a validated re-render with exact cut window & untouched sync offset
+    fireEvent.click(screen.getByRole("button", { name: "Midnight" }));
+    await waitFor(() => {
+      expect(mockRerenderPost).toHaveBeenCalledTimes(1);
+    });
+
+    const payload = mockRerenderPost.mock.calls[0]![0] as {
+      data: {
+        colorGrade?: string;
+        overrideOffsetSec?: number;
+        overrideMasterStartSec?: number;
+        overrideDurationSec?: number;
+      };
+    };
+    expect(payload.data.colorGrade).toBe("midnight_purple");
+    expect(payload.data.overrideOffsetSec).toBeUndefined();
+    expect(payload.data.overrideMasterStartSec).toBeCloseTo(12.345, 3);
+    expect(payload.data.overrideDurationSec).toBeCloseTo(17.65, 2);
+  });
 });

@@ -1795,15 +1795,25 @@ export async function rerenderPostImpl(data: {
   if (data.forceResync !== undefined) payload.forceResync = data.forceResync;
   if (data.variationSeed !== undefined) payload.variationSeed = data.variationSeed;
 
+  const targetPreset = data.preset ?? post.editRecipe?.preset ?? "punchy";
+  const targetLook = data.colorGrade ?? post.editRecipe?.colorGrade;
+  const lookSuffix =
+    data.colorGrade && data.colorGrade !== post.editRecipe?.colorGrade
+      ? ` · ${data.colorGrade.replace("_", " ")}`
+      : targetLook && targetLook !== "clean_natural"
+        ? ` · ${targetLook.replace("_", " ")}`
+        : "";
+
   const job = await enqueueJob({
     userId,
+    workspaceId: post.workspaceId,
     postId: post.id,
     catalogItemId: post.catalogItemId,
     jobType: "render_video",
     stageLabel:
       data.variationSeed !== undefined
         ? "Shuffling multi-take angle cuts..."
-        : `Re-rendering (${data.preset ?? post.editRecipe?.preset ?? "punchy"})...`,
+        : `Re-rendering (${targetPreset}${lookSuffix})...`,
     payload,
     maxAttempts: 2,
   });
@@ -1952,6 +1962,7 @@ export async function rerollPostEditImpl(data: { postId: string }) {
   const variationSeed = Math.floor(Math.random() * 10_000) + 1;
   const job = await enqueueJob({
     userId,
+    workspaceId: post.workspaceId,
     postId: post.id,
     catalogItemId: post.catalogItemId,
     jobType: "render_video",

@@ -8,6 +8,7 @@ import { auth } from "@lilsbd/auth";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import {
   artistCatalogItems,
+  backgroundJobs,
   socialBrollClips,
   socialPosts,
   socialRawClips,
@@ -578,7 +579,7 @@ describe("Major User Action Paths — Real Uploads, Background Normalization, Re
         .where(eq(socialRawClips.postId, created.postId));
       expect(clips).toHaveLength(1);
 
-      await rerenderPostImpl(
+      const rerenderRes = await rerenderPostImpl(
         rerenderPostInputSchema.parse({
           postId: created.postId,
           preset: "hard",
@@ -589,6 +590,14 @@ describe("Major User Action Paths — Real Uploads, Background Normalization, Re
           overrideDurationSec: 7,
         }),
       );
+
+      // Re-render job must be scoped to the post's workspace so dashboard progress & SSE track it
+      const [enqueuedRerenderJob] = await db
+        .select()
+        .from(backgroundJobs)
+        .where(eq(backgroundJobs.id, rerenderRes.jobId))
+        .limit(1);
+      expect(enqueuedRerenderJob?.workspaceId).toBe(firstRender?.workspaceId);
 
       const rerenderJobs = await drainAllQueuedJobs(4);
       expect(rerenderJobs[0]?.status, rerenderJobs[0]?.error ?? undefined).toBe("succeeded");

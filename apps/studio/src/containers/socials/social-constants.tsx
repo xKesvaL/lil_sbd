@@ -499,19 +499,19 @@ export const COLOR_GRADE_META: Record<
   midnight_purple: {
     label: "Midnight Purple",
     shortLabel: "Midnight",
-    hint: "Subtle cool-violet shadows with clean skin highlights",
+    hint: "Deep indigo-violet shadows & cool studio midtones with clean skin highlights",
     swatchClass: "bg-violet-400",
   },
   club_tungsten: {
     label: "Club Tungsten",
     shortLabel: "Club",
-    hint: "Deep club shadows with subtle warm-neutral highlights",
+    hint: "Deep ink shadows with warm amber-tungsten club lighting",
     swatchClass: "bg-amber-400",
   },
   raw_hard: {
     label: "Raw Contrast",
     shortLabel: "Raw",
-    hint: "Crisp micro-contrast & tightened saturation for high-energy clips",
+    hint: "Bleach-bypass punch — crushed blacks, steely desaturated color & crisp detail",
     swatchClass: "bg-rose-400",
   },
 };

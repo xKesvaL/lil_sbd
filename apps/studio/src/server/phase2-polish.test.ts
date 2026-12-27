@@ -59,7 +59,7 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
     }
   });
 
-  it("generates subtle, distinct FFmpeg filter chains for each signature brand color look", () => {
+  it("generates distinct, visibly different FFmpeg filter chains for each signature brand color look", async () => {
     const natural = buildColorGradeFilters("clean_natural", 1.08, 1.09, "0");
     expect(natural).toHaveLength(1);
     expect(natural[0]).toContain("eq=contrast=1.08:saturation=1.09");
@@ -67,16 +67,17 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
     const midnight = buildColorGradeFilters("midnight_purple", 1.08, 1.09, "0");
     expect(midnight).toHaveLength(2);
     expect(midnight[1]).toContain("colorbalance=");
-    expect(midnight[1]).toContain("bs=0.045");
+    expect(midnight[1]).toContain("bs=0.245");
 
     const club = buildColorGradeFilters("club_tungsten", 1.08, 1.09, "0");
     expect(club).toHaveLength(2);
-    expect(club[0]).toContain("gamma=0.96");
+    expect(club[0]).toContain("gamma=0.89");
     expect(club[1]).toContain("colorbalance=");
 
     const raw = buildColorGradeFilters("raw_hard", 1.08, 1.09, "0");
-    expect(raw).toHaveLength(2);
-    expect(raw[1]).toContain("unsharp=3:3:0.35");
+    expect(raw).toHaveLength(3);
+    expect(raw[1]).toContain("colorbalance=");
+    expect(raw[2]).toContain("unsharp=5:5:0.85");
 
     const recipe: PostEditRecipe = {
       mode: "single_take",
@@ -91,6 +92,82 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
     };
     const graph = buildSingleTakeFiltergraph(recipe, { width: 540, height: 960, fps: 30 });
     expect(graph.videoFilter).toContain("colorbalance=");
+
+    // Render a real tonal test card through FFmpeg for every look and verify visible RGB deltas
+    const renderRgb = (filters: string[]) =>
+      new Promise<Buffer>((resolvePromise, rejectPromise) => {
+        const proc = spawn(
+          "ffmpeg",
+          [
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=120x120:duration=0.1:rate=10",
+            "-frames:v",
+            "1",
+            "-vf",
+            [...filters, "format=rgb24"].join(","),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+          ],
+          { windowsHide: true },
+        );
+        const chunks: Buffer[] = [];
+        let stderr = "";
+        proc.stdout.on("data", (c: Buffer) => chunks.push(c));
+        proc.stderr.on("data", (c: Buffer) => {
+          stderr += c.toString("utf8");
+        });
+        proc.on("error", rejectPromise);
+        proc.on("close", (code) => {
+          if (code !== 0) rejectPromise(new Error(`ffmpeg rgb failed (${code}): ${stderr}`));
+          else resolvePromise(Buffer.concat(chunks));
+        });
+      });
+
+    const [baseBuf, midnightBuf, clubBuf, rawBuf] = await Promise.all([
+      renderRgb(natural),
+      renderRgb(midnight),
+      renderRgb(club),
+      renderRgb(raw),
+    ]);
+
+    const meanAbsDelta = (a: Buffer, b: Buffer) => {
+      let sum = 0;
+      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i]! - b[i]!);
+      return sum / Math.max(1, a.length);
+    };
+
+    const meanChannelShift = (target: Buffer, base: Buffer) => {
+      let dr = 0;
+      let dg = 0;
+      let db = 0;
+      const pixels = base.length / 3;
+      for (let i = 0; i < base.length; i += 3) {
+        dr += target[i]! - base[i]!;
+        dg += target[i + 1]! - base[i + 1]!;
+        db += target[i + 2]! - base[i + 2]!;
+      }
+      return { r: dr / pixels, g: dg / pixels, b: db / pixels };
+    };
+
+    // Every non-default look must differ clearly from Clean Natural (not < 2/255 invisible tweaks)
+    expect(meanAbsDelta(midnightBuf, baseBuf)).toBeGreaterThanOrEqual(8);
+    expect(meanAbsDelta(clubBuf, baseBuf)).toBeGreaterThanOrEqual(8);
+    expect(meanAbsDelta(rawBuf, baseBuf)).toBeGreaterThanOrEqual(12);
+    // And each look must be visibly distinct from the other looks too
+    expect(meanAbsDelta(midnightBuf, clubBuf)).toBeGreaterThanOrEqual(12);
+
+    const midnightShift = meanChannelShift(midnightBuf, baseBuf);
+    expect(midnightShift.b).toBeGreaterThan(midnightShift.g + 6);
+
+    const clubShift = meanChannelShift(clubBuf, baseBuf);
+    expect(clubShift.r).toBeGreaterThan(clubShift.b + 12);
   });
 
   it("extracts 5 cover candidates and renders a custom 1080x1920 cover with optional title via FFmpeg", async () => {
