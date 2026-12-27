@@ -106,7 +106,7 @@ describe("Full Autopilot Mode & Smart Safety Net", () => {
   it(
     "auto-approves & schedules when Full Autopilot passes, and holds in Review when Gemini falls back",
     async () => {
-      const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+      const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
       if (!existsSync(trackPath)) return;
 
       await ensureSchemaInitialized();

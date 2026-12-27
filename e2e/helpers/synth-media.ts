@@ -39,7 +39,7 @@ export interface SynthPackClipFixtures {
  *  4. `creator-bts-65fps.mov`: 4s @ 65fps (exceeds `direct.maxFps = 61`) for Direct Upload normalization E2E.
  */
 export async function createSynthPackClipFixtures(): Promise<SynthPackClipFixtures> {
-  const trackPath = resolve(process.cwd(), "apps", "web", "public", "songs", "induzaag.mp3");
+  const trackPath = resolve(process.cwd(), "apps", "web", "media", "songs", "induzaag.mp3");
   if (!existsSync(trackPath)) {
     throw new Error(`Expected master track fixture at ${trackPath}`);
   }

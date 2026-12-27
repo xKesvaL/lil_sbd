@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 import {
   buildPressKitUrl,
   classifyPressKitExtension,
+  populatePressKitThumbnails,
   scanPressKitDirectory,
 } from "#/vite/presskit-manifest.ts";
 import {
@@ -134,5 +135,39 @@ describe("presskit manifest scanner", () => {
     expect(buildPressKitUrl("03_PHOTOS_HD/Photo été 01.jpg")).toBe(
       "/presskit/03_PHOTOS_HD/Photo%20%C3%A9t%C3%A9%2001.jpg",
     );
+  });
+
+  it("reuses cached thumbnails across mtime changes (fresh git clone / Docker build)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lilsbd-presskit-cache-"));
+    const presskitDir = path.join(tmpDir, "presskit");
+    const cacheDir = path.join(tmpDir, "cache");
+
+    try {
+      fs.mkdirSync(path.join(presskitDir, "02_LOGOS"), { recursive: true });
+      const svgPath = path.join(presskitDir, "02_LOGOS", "logo.svg");
+      fs.writeFileSync(
+        svgPath,
+        '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#a855f7"/></svg>',
+      );
+
+      const firstManifest = scanPressKitDirectory(presskitDir);
+      const firstThumbs = await populatePressKitThumbnails(firstManifest, presskitDir, cacheDir);
+      const [firstName, firstPath] = [...firstThumbs.entries()][0]!;
+      const firstMtimeMs = fs.statSync(firstPath).mtimeMs;
+
+      // Simulate a fresh git clone updating source file mtime without changing content
+      const future = new Date(Date.now() + 60_000);
+      fs.utimesSync(svgPath, future, future);
+
+      const secondManifest = scanPressKitDirectory(presskitDir);
+      const secondThumbs = await populatePressKitThumbnails(secondManifest, presskitDir, cacheDir);
+      const [secondName, secondPath] = [...secondThumbs.entries()][0]!;
+
+      expect(secondName).toBe(firstName);
+      expect(secondPath).toBe(firstPath);
+      expect(fs.statSync(secondPath).mtimeMs).toBe(firstMtimeMs);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

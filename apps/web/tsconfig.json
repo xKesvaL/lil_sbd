@@ -4,7 +4,8 @@
   "exclude": [
     "src/routes/course*.tsx",
     "src/containers/course/**",
-    "src/containers/home/home-course.tsx"
+    "src/containers/home/home-course.tsx",
+    "src/lib/course.ts"
   ],
   "compilerOptions": {
     "paths": {

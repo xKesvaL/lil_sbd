@@ -228,10 +228,11 @@ function readThumbnailIndex(indexPath: string): ThumbnailCacheIndex {
   }
 }
 
-function computeThumbnailKey(file: PressKitFileNode): string {
+function computeThumbnailKey(file: PressKitFileNode, sourcePath: string): string {
+  const contentHash = crypto.createHash("sha1").update(fs.readFileSync(sourcePath)).digest("hex");
   return crypto
     .createHash("sha1")
-    .update(`${THUMB_SPEC_VERSION}:${file.path}:${file.size}:${file.modifiedAt}`)
+    .update(`${THUMB_SPEC_VERSION}:${file.path}:${file.size}:${contentHash}`)
     .digest("hex")
     .slice(0, 12);
 }
@@ -310,7 +311,8 @@ export async function populatePressKitThumbnails(
   );
 
   await mapWithConcurrency(candidates, THUMB_CONCURRENCY, async (file) => {
-    const hash = computeThumbnailKey(file);
+    const sourcePath = path.join(presskitDir, ...file.path.split("/"));
+    const hash = computeThumbnailKey(file, sourcePath);
     const fileName = `${hash}.webp`;
     const cachedFilePath = path.join(cacheDir, fileName);
     const cachedMeta = cacheIndex[hash];
@@ -323,7 +325,6 @@ export async function populatePressKitThumbnails(
       return;
     }
 
-    const sourcePath = path.join(presskitDir, ...file.path.split("/"));
     const result = await generateSingleThumbnail(sourcePath, file.extension, cachedFilePath);
 
     if (result) {

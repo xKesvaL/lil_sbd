@@ -20,7 +20,7 @@ lil_sbd/
 
 All internal packages under `packages/*` are **JIT TypeScript** packages (no separate build step during dev, instant Vite HMR, explicit subpath exports with no barrel files).
 
-- **`apps/web`** stays lightweight (no FFmpeg, no media volume, no auth/studio dependencies) and owns `public/covers`, `public/songs`, and `public/presskit`.
+- **`apps/web`** stays lightweight (no FFmpeg, no media volume, no auth/studio dependencies) and owns `public/covers`, `public/presskit`, and `media/songs` (streamed via `/songs/*` so builds never copy or hash lossless WAVs).
 - **`apps/studio`** runs in its own isolated container (or split web + dedicated worker containers) with FFmpeg, Direct-to-R2/S3 multipart uploads (or local `/app/.data` storage), multi-tenant workspaces, Better Auth, Stripe billing, Public REST API v1, and real-time SSE job streaming. It keeps the `/socials/*` namespace so future music tools can live alongside it cleanly.
 
 ---
@@ -359,7 +359,7 @@ Mark both as **Available at Buildtime** in Coolify on the `apps/web` service.
 
 ## Coolify Production Deployment Guide
 
-Both services deploy from this same Git repository using `turbo prune --docker` so each image only installs its own dependencies and assets.
+Both services deploy directly from this same Git repository using BuildKit cache mounts (`--mount=type=cache`) and per-Dockerfile ignore files (`apps/web/Dockerfile.dockerignore` and `apps/studio/Dockerfile.dockerignore`) so each image only transfers and builds its own code and assets.
 
 ### Step 1 — Shared PostgreSQL Database
 
@@ -370,18 +370,55 @@ Both services deploy from this same Git repository using `turbo prune --docker` 
 
 - **Build Pack**: `Dockerfile` | **Base Directory**: `/` | **Dockerfile Location**: `/apps/web/Dockerfile`
 - **Domains**: `https://lilsbd.com` | **Ports Exposes**: `3000`
-- **Env**: `DATABASE_URL` (and optional buildtime `VITE_POSTHOG_KEY` / `VITE_POSTHOG_HOST`).
+- **Watch Paths** (*Configuration → General → Watch Paths*):
+  ```text
+  apps/web/**
+  packages/ui/**
+  packages/catalog/**
+  packages/db/**
+  package.json
+  bun.lock
+  tsconfig.base.json
+  ```
+- **Env**: `DATABASE_URL` (**Runtime only**); optional `VITE_POSTHOG_KEY` and `VITE_POSTHOG_HOST` (**Available at Buildtime**).
+- **Advanced → Build**:
+  - **Use Docker Build Cache**: Enabled
+  - **Build Arguments**: Managed manually in Dockerfile *(prevents Coolify from injecting `ARG`s above `bun install`)*
+  - **Source Commit Availability**: Excluded *(maximizes cache reuse)*
 
 ### Step 3 — Deploy `studio.lilsbd.com` (`apps/studio`)
 
-- **Build Pack**: `Dockerfile` | **Base Directory**: `/` | **Dockerfile Location**: `/apps/studio/Dockerfile` *(non-root Bun 1.4 image + FFmpeg + DejaVu fonts + `/api/healthz` `HEALTHCHECK`)*
+- **Build Pack**: `Dockerfile` | **Base Directory**: `/` | **Dockerfile Location**: `/apps/studio/Dockerfile` *(non-root Bun 1.4.5 image + FFmpeg + DejaVu fonts + `/api/healthz` `HEALTHCHECK`; excludes `apps/web` from build context)*
 - **Domains**: `https://studio.lilsbd.com` | **Ports Exposes**: `3000`
+- **Watch Paths** (*Configuration → General → Watch Paths*):
+  ```text
+  apps/studio/**
+  packages/ui/**
+  packages/catalog/**
+  packages/db/**
+  packages/auth/**
+  package.json
+  bun.lock
+  tsconfig.base.json
+  ```
+- **Env**: Mark **only** `VITE_PUBLIC_SITE_URL` as **Available at Buildtime**. Keep `DATABASE_URL`, auth/encryption secrets, OAuth keys, S3/R2, Stripe, Gemini, and worker vars strictly **Runtime only** so changing secrets never busts Docker build caches.
+- **Advanced → Build**:
+  - **Use Docker Build Cache**: Enabled
+  - **Build Arguments**: Managed manually in Dockerfile *(Dockerfiles declare `ARG VITE_PUBLIC_SITE_URL` and `ARG SOURCE_COMMIT` after `bun install`)*
+  - **Source Commit Availability**: Included *(injects real Git SHA into `/api/healthz` `buildId` without busting `bun install` or `apt-get install ffmpeg`)*
 - **Storage**: Mount a persistent volume at `/app/.data` (or configure Cloudflare R2 for stateless multi-replica scaling).
 - **Scheduled Task (`*/5 * * * *`)**:
   ```sh
   bun -e "fetch('http://127.0.0.1:3000/api/socials/cron',{method:'POST',headers:{Authorization:'Bearer '+process.env.CRON_SECRET}}).then(async r=>{const t=await r.text();console.log(r.status,t);if(!r.ok)process.exit(1)})"
   ```
 - **Optional Scaling to Dedicated Workers**: When traffic grows, set `STUDIO_WORKER_MODE=web_only` on the web service (with Cloudflare R2 enabled) and deploy dedicated worker services from the same image overriding the start command to `bun run --filter @lilsbd/studio worker` with `STUDIO_WORKER_MODE=worker_media` (FFmpeg/audio) and `STUDIO_WORKER_MODE=worker_io` (publishing/AI/webhooks).
+
+### Step 4 — Coolify Server Build-Speed Checklist
+
+- **Git Submodules**: Disable on both apps (no submodules in this repo).
+- **BuildKit Cache Retention** (*Server → Advanced → Docker Cleanup*): Keep moderate disk cleanup thresholds rather than pruning build cache on every deploy, so `bun-cache`, `apt-cache`, and `presskit-thumbs` BuildKit mounts stay warm.
+- **Concurrent Builds** (*Server → Settings*): Set to `1` on VPS instances with ≤ 4 vCPUs / ≤ 8 GB RAM so shared `packages/*` pushes build `web` and `studio` sequentially without starving live FFmpeg renders.
+- **Verify Cache Hits**: Temporarily set `BUILDKIT_PROGRESS=plain` on an app if you want line-by-line confirmation that `bun install`, `apt-get`, and `COPY apps/web/media/songs` report `CACHED`.
 
 ---
 

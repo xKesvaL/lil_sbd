@@ -38,7 +38,7 @@ describe("In-App Camera Recorder — Clock-Locked Pre-Synced Video-Only Pipeline
   it(
     "renders a video-only (silent) pre-synced clip straight through render_video without acoustic sync and preserves exact window",
     async () => {
-      const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+      const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
       if (!existsSync(trackPath)) return;
 
       await ensureSchemaInitialized();

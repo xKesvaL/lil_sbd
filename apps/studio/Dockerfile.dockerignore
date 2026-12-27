@@ -1,0 +1,29 @@
+.git
+.github
+.vscode
+**/node_modules
+**/.data
+**/.output
+**/.nitro
+**/.turbo
+**/.cache
+**/.tanstack
+**/.content-collections
+**/dist
+e2e
+playwright-report
+test-results
+playwright.config.ts
+**/*.test.ts
+**/*.test.tsx
+.env
+.env.*
+!.env.example
+*.log
+README.md
+AGENTS.md
+
+# Exclude @lilsbd/web (including 1.24 GB media/songs & public assets) from Studio builds,
+# keeping only apps/web/package.json so bun install --frozen-lockfile matches bun.lock.
+apps/web/**
+!apps/web/package.json

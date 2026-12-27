@@ -39,7 +39,7 @@ function runFfmpegTestHelper(args: string[]): Promise<void> {
 
 describe("Milestone 3 — Acoustic Auto-Sync & Single-Take Dynamic FFmpeg Auto-Editor", () => {
   it("recovers exact master track timestamp from a noisy room-mic slice of INDUZAAG", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const sampleRate = 8000;
@@ -87,7 +87,7 @@ describe("Milestone 3 — Acoustic Auto-Sync & Single-Take Dynamic FFmpeg Auto-E
   });
 
   it("builds a beat-synced edit recipe and direct-loudness FFmpeg filtergraph (-1.5dB, no -14 LUFS)", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const analysis = await analyzeAudioFile(trackPath, 200);
@@ -115,7 +115,7 @@ describe("Milestone 3 — Acoustic Auto-Sync & Single-Take Dynamic FFmpeg Auto-E
   it(
     "runs end-to-end render_video job: auto-syncs raw video, renders beat-synced MP4 + thumbnail via FFmpeg",
     async () => {
-      const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+      const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
       if (!existsSync(trackPath)) return;
 
       await ensureSchemaInitialized();

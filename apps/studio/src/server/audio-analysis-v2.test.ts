@@ -9,7 +9,7 @@ import {
   planContentPackWindows,
 } from "./video-editor.server";
 
-const songPath = (name: string) => resolve(process.cwd(), "..", "web", "public", "songs", name);
+const songPath = (name: string) => resolve(process.cwd(), "..", "web", "media", "songs", name);
 
 describe("Audio Brain v3 — LUFS Drop vs. Pre-drop/Verse Separation, High-Precision BPM & Auto-Edit Safety", () => {
   it("detects exact BPM without 200 BPM bias on real Lil SBD catalog tracks", async () => {

@@ -256,7 +256,7 @@ async function drainAllQueuedJobs(maxJobs = 12) {
 }
 
 describe("Major User Action Paths — Real Uploads, Background Normalization, Renders & Storage Integrity", () => {
-  const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+  const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
   const scratchToClean: string[] = [];
   const mediaKeysToClean: string[] = [];
 

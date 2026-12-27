@@ -14,8 +14,8 @@ import {
   runPipelinedBatchUpload,
 } from "./batch-upload-pipeline";
 import {
-  computeMinEncodeSpeedRatio,
-  recordObservedEncodeSpeedRatio,
+  getEstimatedUplinkBps,
+  recordUploadedBytes,
   resetClientSpeedModelForTests,
   shouldOptimizeVideoInBrowser,
 } from "./client-video-optimizer";
@@ -711,20 +711,24 @@ describe("chunked uploader resilience", () => {
     expect(maxConcurrentUploads).toBeGreaterThanOrEqual(2);
   });
 
-  it("skips client WebCodecs on fast broadband when raw upload is faster, but optimizes on slow mobile", () => {
+  it("compresses only when a smaller file saves real upload time", () => {
     const meta = { width: 2160, height: 3840, fps: 60, durationSec: 30, codec: "h264" };
-    const sizeBytes = 50 * 1024 * 1024; // 50 MB 4K60 clip
+    const sizeBytes = 50 * 1024 * 1024; // 50 MB 4K60 clip, ~21 MB compressed
 
-    // Fast studio fiber (100 Mbps uplink -> raw upload takes 4.0s vs ~17s client encode) -> SKIP client encode!
-    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 100_000_000, 1.8)).toBe(false);
+    // 100 Mbps saves ~2.5s, less than it costs to start compressing
+    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 100_000_000)).toBe(false);
+    // 8 Mbps saves ~30s
+    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 8_000_000)).toBe(true);
+  });
 
-    // Slow mobile 4G (8 Mbps uplink -> raw upload takes 50s vs ~18s streaming encode) -> OPTIMIZE!
-    expect(shouldOptimizeVideoInBrowser(meta, sizeBytes, "raw", 8_000_000, 1.8)).toBe(true);
-
-    // Very large >250 MB file always optimizes even on fast uplink
-    expect(shouldOptimizeVideoInBrowser(meta, 280 * 1024 * 1024, "raw", 100_000_000, 1.8)).toBe(
-      true,
-    );
+  it("measures upload speed across all concurrent chunks, not per chunk", () => {
+    // Six chunks sharing 800 KB/s (6.4 Mbps)
+    for (let tick = 0; tick <= 20; tick++) {
+      for (let chunk = 0; chunk < 6; chunk++) recordUploadedBytes(80_000 / 6);
+      vi.advanceTimersByTime(100);
+    }
+    expect(getEstimatedUplinkBps()).toBeGreaterThan(6_000_000);
+    expect(getEstimatedUplinkBps()).toBeLessThan(6_700_000);
   });
 
   it("releases batch upload slots immediately on onBytesUploaded before server finalize completes and supports per-item retry", async () => {
@@ -842,23 +846,7 @@ describe("chunked uploader resilience", () => {
     expect(prevPct).toBe(100);
   });
 
-  it("skips client compression immediately after a slow GPU watchdog reading and skips presign-init when primed for local NVMe", async () => {
-    const phoneClipMeta = { width: 1080, height: 1920, fps: 30, durationSec: 120, codec: "h264" };
-    const size360Mb = 360 * 1024 * 1024;
-
-    // Fast GPU compresses 360 MB phone clip -> ~75 MB on 25 Mbps uplink
-    expect(shouldOptimizeVideoInBrowser(phoneClipMeta, size360Mb, "raw", 25_000_000, 3.0)).toBe(
-      true,
-    );
-    expect(computeMinEncodeSpeedRatio(size360Mb, 120, "raw", 25_000_000)).toBeGreaterThanOrEqual(
-      1.1,
-    );
-
-    // After 3s watchdog records a slow/software encode (0.35x realtime), subsequent clips skip in 0ms!
-    recordObservedEncodeSpeedRatio(0.35);
-    expect(shouldOptimizeVideoInBrowser(phoneClipMeta, size360Mb, "raw", 25_000_000)).toBe(false);
-
-    // Priming local NVMe strategy eliminates the wasted presign-init round-trip completely
+  it("skips presign-init when primed for local NVMe", async () => {
     let presignCalls = 0;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

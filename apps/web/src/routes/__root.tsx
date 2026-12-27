@@ -1,5 +1,4 @@
 import { IconArrowLeft } from "@tabler/icons-react";
-import { TanStackDevtools } from "@tanstack/react-devtools";
 import type { QueryClient } from "@tanstack/react-query";
 import {
   createRootRouteWithContext,
@@ -8,8 +7,7 @@ import {
   Link,
   Scripts,
 } from "@tanstack/react-router";
-import { useEffect } from "react";
-import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
+import { lazy, Suspense, useEffect } from "react";
 import { audioPlayerTracks, latestSong } from "@lilsbd/catalog/songs";
 import { buttonVariants } from "@lilsbd/ui/components/button";
 import { Toaster } from "@lilsbd/ui/components/sonner";
@@ -22,8 +20,11 @@ import { Header } from "#/components/layout/Header.tsx";
 import DarkVeil from "#/components/react-bits/dark-veil.tsx";
 import { captureWebError } from "#/lib/posthog";
 import PostHogProvider from "../integrations/posthog/provider";
-import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import appCss from "../styles.css?url";
+
+const DevtoolsOverlay = import.meta.env.DEV
+  ? lazy(() => import("../integrations/tanstack-query/devtools-overlay"))
+  : null;
 
 interface MyRouterContext {
   queryClient: QueryClient;
@@ -218,18 +219,11 @@ function RootDocument({ children }: { children: React.ReactNode }) {
               <Footer />
               <MiniPlayer />
               <Toaster theme="dark" richColors position="top-right" />
-              <TanStackDevtools
-                config={{
-                  position: "bottom-right",
-                }}
-                plugins={[
-                  {
-                    name: "Tanstack Router",
-                    render: <TanStackRouterDevtoolsPanel />,
-                  },
-                  TanStackQueryDevtools,
-                ]}
-              />
+              {DevtoolsOverlay ? (
+                <Suspense fallback={null}>
+                  <DevtoolsOverlay />
+                </Suspense>
+              ) : null}
             </AudioProvider>
           </TooltipProvider>
         </PostHogProvider>

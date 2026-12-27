@@ -1,5 +1,4 @@
 import { IconAlertTriangle, IconArrowLeft, IconRefresh } from "@tabler/icons-react";
-import { TanStackDevtools } from "@tanstack/react-devtools";
 import type { QueryClient } from "@tanstack/react-query";
 import {
   createRootRouteWithContext,
@@ -10,8 +9,7 @@ import {
   useRouterState,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
-import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { getPublicSiteOrigin } from "@lilsbd/catalog/urls";
 import { Button, buttonVariants } from "@lilsbd/ui/components/button";
 import { Toaster } from "@lilsbd/ui/components/sonner";
@@ -23,8 +21,11 @@ import {
   initStudioPostHog,
   trackStudioPageview,
 } from "#/lib/posthog";
-import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import appCss from "../styles.css?url";
+
+const DevtoolsOverlay = import.meta.env.DEV
+  ? lazy(() => import("../integrations/tanstack-query/devtools-overlay"))
+  : null;
 
 interface MyRouterContext {
   queryClient: QueryClient;
@@ -158,19 +159,10 @@ function RootDocument({ children }: { children: React.ReactNode }) {
             {children}
           </main>
           <Toaster theme="dark" richColors position="top-right" mobileOffset={{ top: "4.5rem" }} />
-          {import.meta.env.DEV ? (
-            <TanStackDevtools
-              config={{
-                position: "bottom-right",
-              }}
-              plugins={[
-                {
-                  name: "Tanstack Router",
-                  render: <TanStackRouterDevtoolsPanel />,
-                },
-                TanStackQueryDevtools,
-              ]}
-            />
+          {DevtoolsOverlay ? (
+            <Suspense fallback={null}>
+              <DevtoolsOverlay />
+            </Suspense>
           ) : null}
         </TooltipProvider>
         <Scripts />

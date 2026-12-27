@@ -1,8 +1,8 @@
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
-import { PGlite } from "@electric-sql/pglite";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { sql } from "drizzle-orm";
-import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { drizzle as drizzlePostgres } from "drizzle-orm/postgres-js";
 import postgres from "postgres";
 import * as schema from "./schema";
@@ -22,14 +22,40 @@ export function hasRemoteDatabaseUrl(): boolean {
   return true;
 }
 
+function createPgliteConnection(dataDir?: string): DrizzleDb {
+  const pglitePkg = "@electric-sql/pglite";
+  const drizzlePglitePkg = "drizzle-orm/pglite";
+  const resolutionBases = [
+    import.meta.url,
+    pathToFileURL(resolve(process.cwd(), "packages", "db", "package.json")).href,
+    pathToFileURL(resolve(process.cwd(), "..", "..", "packages", "db", "package.json")).href,
+  ];
+  let req = createRequire(import.meta.url);
+  for (const base of resolutionBases) {
+    try {
+      const candidate = createRequire(base);
+      candidate.resolve(pglitePkg);
+      req = candidate;
+      break;
+    } catch {
+      // try next workspace root
+    }
+  }
+  const { PGlite } = req(pglitePkg) as typeof import("@electric-sql/pglite");
+  const { drizzle: drizzlePglite } = req(
+    drizzlePglitePkg,
+  ) as typeof import("drizzle-orm/pglite");
+  const pglite = dataDir ? new PGlite(dataDir) : new PGlite();
+  return drizzlePglite(pglite, { schema }) as unknown as DrizzleDb;
+}
+
 function createDatabaseConnection(): DrizzleDb {
   // Always isolate Vitest and E2E in-memory runs so tests never touch remote/dev Postgres or lock .data/pglite
   if (
     (process.env.VITEST || process.env.PGLITE_IN_MEMORY === "true") &&
     process.env.TEST_USE_REMOTE_DB !== "true"
   ) {
-    const pglite = new PGlite();
-    return drizzlePglite(pglite, { schema }) as unknown as DrizzleDb;
+    return createPgliteConnection();
   }
 
   if (hasRemoteDatabaseUrl()) {
@@ -54,8 +80,7 @@ function createDatabaseConnection(): DrizzleDb {
   const dataDir = process.env.SOCIAL_DATA_DIR?.trim() || ".data";
   const pgliteDir = join(dataDir, "pglite");
   mkdirSync(pgliteDir, { recursive: true });
-  const pglite = new PGlite(pgliteDir);
-  return drizzlePglite(pglite, { schema }) as unknown as DrizzleDb;
+  return createPgliteConnection(pgliteDir);
 }
 
 export const db: DrizzleDb = globalForDb.__lilSbdDb ?? createDatabaseConnection();

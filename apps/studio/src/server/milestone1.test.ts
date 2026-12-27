@@ -72,7 +72,7 @@ describe("Milestone 1 — MediaStorage, Audio DSP Analyzer & Background Job Queu
   });
 
   it("analyzes a real Lil SBD track via FFmpeg (public/songs/induzaag.mp3)", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const analysis = await analyzeAudioFile(trackPath, 200);
@@ -135,7 +135,7 @@ describe("Milestone 1 — MediaStorage, Audio DSP Analyzer & Background Job Queu
     expect(secondRun?.result).toEqual({ cleaned: 2 });
 
     // 2. Test full analyze_track job updating artist_catalog_items.audio_analysis
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (existsSync(trackPath)) {
       const catId = `cat-m1-${Date.now()}`;
       await db.insert(artistCatalogItems).values({

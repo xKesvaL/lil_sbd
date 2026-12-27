@@ -11,12 +11,11 @@ import {
 } from "#/lib/background-upload";
 import { LocalFileReadError, readChunkBlobSafely } from "#/lib/file-staging";
 import {
-  computeMinEncodeSpeedRatio,
   getEstimatedUplinkBps,
   isWebCodecsSupported,
   optimizeVideoInBrowser,
   probeVideoMetadataFast,
-  recordDeviceEncodeSpeed,
+  recordUploadedBytes,
   recordUploadThroughput,
   shouldOptimizeVideoInBrowser,
   VideoDurationExceededError,
@@ -555,7 +554,6 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
             });
           });
 
-          const putStart = Date.now();
           try {
             const putRes = await fetchWithTimeout(
               part.url,
@@ -564,7 +562,6 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
               CHUNK_RESPONSE_TIMEOUT_MS,
             );
             if (putRes.ok) {
-              recordUploadThroughput(blob.size, Date.now() - putStart);
               etag =
                 putRes.headers.get("etag") ||
                 putRes.headers.get("ETag") ||
@@ -604,7 +601,11 @@ async function tryDirectS3MultipartUpload<TResult>(params: {
     };
 
     const workerCount = Math.min(DIRECT_S3_CONCURRENCY, Math.max(1, remainingQueue.length));
+    const resumedBytes = uploadedBytes;
+    const partsStartedAt = Date.now();
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    // Parts upload side by side, so only their combined time gives the real speed.
+    recordUploadThroughput(uploadedBytes - resumedBytes, Date.now() - partsStartedAt);
 
     emit("finalizing", 100, "Finalizing direct upload...", {
       uploadSizeBytes: file.size,
@@ -1720,6 +1721,7 @@ async function uploadProxyChunksParallel(params: {
             blob,
             handoffController.signal,
             (loaded) => {
+              recordUploadedBytes(loaded - (inFlightLoaded.get(spec.id) ?? 0));
               inFlightLoaded.set(spec.id, loaded);
               reportProgress(false, null);
             },
@@ -1732,7 +1734,6 @@ async function uploadProxyChunksParallel(params: {
 
           if (res.status >= 200 && res.status < 300) {
             const elapsedMs = Date.now() - t0;
-            recordUploadThroughput(blob.size, elapsedMs);
             currentChunkSize = computeNextChunkSize(
               currentChunkSize,
               { ok: true, elapsedMs, wasFullChunk },
@@ -1825,8 +1826,8 @@ async function uploadProxyChunksParallel(params: {
  * and Master Audio.
  *
  * 1. Instant Mediabunny header probe (~15ms on dedicated Probe Worker) + guardrails
- * 2. Hardware-only Web Worker GPU compression with 3s real-time speed watchdog
- *    (auto-aborts slow/software encodes and skips subsequent clips in 0ms)
+ * 2. Hardware-only Web Worker GPU compression, stopped by the watchdog once it no longer
+ *    beats uploading the original (judged per clip, nothing remembered)
  * 3. Zero-copy 6-way adaptive parallel foreground XHR (or 1-shot atomic <= 16 MB, or Direct R2/S3)
  *    with Option 1 zero-copy mobile/PWA background handoff on `visibilitychange: hidden`
  * 4. Instant finalize + 45s-capped inline acoustic sync + deferred background server FFmpeg
@@ -1991,18 +1992,11 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         const abortOpt = () => optController.abort();
         cancelController.signal.addEventListener("abort", abortOpt, { once: true });
         skipController.signal.addEventListener("abort", abortOpt, { once: true });
-        const encodeStartMs = Date.now();
-        const minSpeedRatio = computeMinEncodeSpeedRatio(
-          file.size,
-          clientDurationSec,
-          purpose,
-          estimatedUplinkBps,
-        );
 
         try {
           const outcome = await optimizeVideoInBrowser(file, purpose, {
             signal: optController.signal,
-            minSpeedRatio,
+            uplinkBps: estimatedUplinkBps,
             onProgress: (pct) => {
               emit("optimizing_device", pct, `Compressing on GPU (${pct}%)...`, {
                 canSkipDeviceOptimization: true,
@@ -2015,10 +2009,6 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
             clientDurationSec = outcome.durationSec;
           }
           if (outcome.optimized) {
-            recordDeviceEncodeSpeed(
-              outcome.durationSec ?? clientDurationSec,
-              Date.now() - encodeStartMs,
-            );
             uploadFile = outcome.file;
             optimizedOnDevice = true;
           } else if (outcome.reason === "too_slow") {

@@ -24,10 +24,12 @@ export function findLocalPublicWebAsset(rawPath: string): string | null {
   const candidates = [
     resolve(cwd, "public", rel),
     resolve(cwd, ".output", "public", rel),
-    // Local monorepo sibling `apps/web/public` (used in `turbo dev` and Vitest)
+    // Local monorepo sibling `apps/web/public` and `apps/web/media` (used in `turbo dev` and Vitest)
     resolve(cwd, "..", "web", "public", rel),
+    resolve(cwd, "..", "web", "media", rel),
     // When invoked from monorepo root
     resolve(cwd, "apps", "web", "public", rel),
+    resolve(cwd, "apps", "web", "media", rel),
   ];
 
   for (const candidate of candidates) {

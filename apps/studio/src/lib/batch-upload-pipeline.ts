@@ -6,13 +6,12 @@ import {
   type UploadTransportKind,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
+import { acquireUploadWakeLock } from "#/lib/background-upload";
 import {
-  computeMinEncodeSpeedRatio,
   getEstimatedUplinkBps,
   isWebCodecsSupported,
   optimizeVideoInBrowser,
   probeVideoMetadataFast,
-  recordDeviceEncodeSpeed,
   shouldOptimizeVideoInBrowser,
   VideoDurationExceededError,
 } from "#/lib/client-video-optimizer";
@@ -244,7 +243,7 @@ function extractResultHints(result: unknown): {
 /**
  * True 3-stage resource-dedicated multi-file upload pipeline:
  * - Stage 1 (Optional GPU Compress): strictly serialized (`optimizeConcurrency = 1`) on a
- *   dedicated Encode Worker with a 3s real-time speed watchdog so Clip #2 compresses on GPU
+ *   dedicated Encode Worker with a break-even watchdog, so Clip #2 compresses on GPU
  *   while Clip #1 uploads over the network (zero GPU contention, zero software-encode stalls).
  * - Stage 2 (Full-Line-Rate Parallel XHR): saturates 100% of the uplink with 6 adaptive
  *   zero-copy chunks and RELEASES the network slot the millisecond the last byte lands
@@ -532,22 +531,15 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
           throw new VideoDurationExceededError(durationSec ?? MAX_VIDEO_DURATION_SEC + 1);
         }
 
-        const currentUplinkBps = getEstimatedUplinkBps();
         const shouldOpt =
           isWebCodecsSupported() &&
-          shouldOptimizeVideoInBrowser(probe, file.size, videoPurpose, currentUplinkBps);
+          shouldOptimizeVideoInBrowser(probe, file.size, videoPurpose, getEstimatedUplinkBps());
 
         if (shouldOpt) {
           const releaseOpt = await acquireOptimizeSlot();
-          // Re-check after waiting for GPU slot: if Clip #1's watchdog just proved this GPU is slow,
-          // skip Clip #2 in 0ms without wasting another 3 seconds!
-          const stillWorthOptimizing = shouldOptimizeVideoInBrowser(
-            probe,
-            file.size,
-            videoPurpose,
-            getEstimatedUplinkBps(),
-          );
-          if (!stillWorthOptimizing) {
+          // Re-check after waiting: uploads that finished meanwhile may have updated the speed.
+          const uplinkBps = getEstimatedUplinkBps();
+          if (!shouldOptimizeVideoInBrowser(probe, file.size, videoPurpose, uplinkBps)) {
             releaseOpt();
             item.phaseDetail = "Fast upload (server will optimize in background)";
           } else {
@@ -561,18 +553,13 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
             item.canSkip = true;
             updateMonotonicPct(item);
             emitAll();
-            const encodeStart = Date.now();
-            const minSpeedRatio = computeMinEncodeSpeedRatio(
-              file.size,
-              durationSec,
-              videoPurpose,
-              getEstimatedUplinkBps(),
-            );
+            // A screen that sleeps mid-encode would stall the compression.
+            const releaseWakeLock = acquireUploadWakeLock();
 
             try {
               const outcome = await optimizeVideoInBrowser(file, videoPurpose, {
                 signal: optAbort.signal,
-                minSpeedRatio,
+                uplinkBps,
                 onProgress: (pct) => {
                   item.stage = "optimizing_device";
                   item.stagePct = pct;
@@ -582,10 +569,6 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
               });
               if (outcome.durationSec && !durationSec) durationSec = outcome.durationSec;
               if (outcome.optimized) {
-                recordDeviceEncodeSpeed(
-                  outcome.durationSec ?? durationSec,
-                  Date.now() - encodeStart,
-                );
                 uploadFile = outcome.file;
                 optimizedOnDevice = true;
                 item.uploadSizeBytes = outcome.file.size;
@@ -593,6 +576,7 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
                 item.phaseDetail = "Fast upload (skipped slow compression — server will optimize)";
               }
             } finally {
+              releaseWakeLock();
               item.canSkip = false;
               itemSkipMap.delete(item.id);
               itemAbort.signal.removeEventListener("abort", onCancel);

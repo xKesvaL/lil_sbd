@@ -7,6 +7,7 @@ import { artistCatalogItems, user } from "@lilsbd/db/schema";
 import { resolveSmartLinkTrackBySlug } from "#/server/smart-link.server";
 
 const PUBLIC_DIR = resolve(process.cwd(), "public");
+const MEDIA_DIR = resolve(process.cwd(), "media");
 
 describe("Public Catalog, Asset Files & PWA Manifest Integrity", () => {
   it("verifies every song in songs.ts has unique slug, valid metadata, existing artwork/audio files, and live /listen/$slug resolution", async () => {
@@ -28,12 +29,12 @@ describe("Public Catalog, Asset Files & PWA Manifest Integrity", () => {
       }
 
       if (song.urlMP3.startsWith("/")) {
-        const mp3Path = resolve(PUBLIC_DIR, song.urlMP3.replace(/^\/+/, ""));
+        const mp3Path = resolve(MEDIA_DIR, song.urlMP3.replace(/^\/+/, ""));
         expect(existsSync(mp3Path), `Missing MP3 audio on disk: ${song.urlMP3}`).toBe(true);
       }
 
       if (song.urlWAV.startsWith("/")) {
-        const wavPath = resolve(PUBLIC_DIR, song.urlWAV.replace(/^\/+/, ""));
+        const wavPath = resolve(MEDIA_DIR, song.urlWAV.replace(/^\/+/, ""));
         expect(existsSync(wavPath), `Missing WAV audio on disk: ${song.urlWAV}`).toBe(true);
       }
 

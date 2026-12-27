@@ -113,7 +113,7 @@ describe("Milestone 5 — Multi-Take Beat-Cut Mashup Engine", () => {
   it(
     "runs end-to-end multi-take render_video job: auto-syncs 2 takes and renders beat-cut vertical MP4 + thumbnail",
     async () => {
-      const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+      const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
       if (!existsSync(trackPath)) return;
 
       await ensureSchemaInitialized();

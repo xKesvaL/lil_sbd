@@ -15,6 +15,7 @@ import { Route as PresskitRouteImport } from './routes/presskit'
 import { Route as ListenSlugRouteImport } from './routes/listen.$slug'
 import { Route as PresskitIndexRouteImport } from './routes/presskit.index'
 import { Route as PresskitDownloadRouteImport } from './routes/presskit.download'
+import { Route as SongsSplatRouteImport } from './routes/songs.$'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -46,6 +47,11 @@ const PresskitDownloadRoute = PresskitDownloadRouteImport.update({
   path: '/download',
   getParentRoute: () => PresskitRoute,
 } as any)
+const SongsSplatRoute = SongsSplatRouteImport.update({
+  id: '/songs/$',
+  path: '/songs/$',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -53,6 +59,7 @@ export interface FileRoutesByFullPath {
   '/presskit': typeof PresskitRouteWithChildren
   '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
+  '/songs/$': typeof SongsSplatRoute
   '/presskit/': typeof PresskitIndexRoute
 }
 export interface FileRoutesByTo {
@@ -60,6 +67,7 @@ export interface FileRoutesByTo {
   '/download': typeof DownloadRoute
   '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
+  '/songs/$': typeof SongsSplatRoute
   '/presskit': typeof PresskitIndexRoute
 }
 export interface FileRoutesById {
@@ -69,6 +77,7 @@ export interface FileRoutesById {
   '/presskit': typeof PresskitRouteWithChildren
   '/listen/$slug': typeof ListenSlugRoute
   '/presskit/download': typeof PresskitDownloadRoute
+  '/songs/$': typeof SongsSplatRoute
   '/presskit/': typeof PresskitIndexRoute
 }
 export interface FileRouteTypes {
@@ -79,9 +88,16 @@ export interface FileRouteTypes {
     | '/presskit'
     | '/listen/$slug'
     | '/presskit/download'
+    | '/songs/$'
     | '/presskit/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/download' | '/listen/$slug' | '/presskit/download' | '/presskit'
+  to:
+    | '/'
+    | '/download'
+    | '/listen/$slug'
+    | '/presskit/download'
+    | '/songs/$'
+    | '/presskit'
   id:
     | '__root__'
     | '/'
@@ -89,6 +105,7 @@ export interface FileRouteTypes {
     | '/presskit'
     | '/listen/$slug'
     | '/presskit/download'
+    | '/songs/$'
     | '/presskit/'
   fileRoutesById: FileRoutesById
 }
@@ -97,6 +114,7 @@ export interface RootRouteChildren {
   DownloadRoute: typeof DownloadRoute
   PresskitRoute: typeof PresskitRouteWithChildren
   ListenSlugRoute: typeof ListenSlugRoute
+  SongsSplatRoute: typeof SongsSplatRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -143,6 +161,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof PresskitDownloadRouteImport
       parentRoute: typeof PresskitRoute
     }
+    '/songs/$': {
+      id: '/songs/$'
+      path: '/songs/$'
+      fullPath: '/songs/$'
+      preLoaderRoute: typeof SongsSplatRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -165,6 +190,7 @@ const rootRouteChildren: RootRouteChildren = {
   DownloadRoute: DownloadRoute,
   PresskitRoute: PresskitRouteWithChildren,
   ListenSlugRoute: ListenSlugRoute,
+  SongsSplatRoute: SongsSplatRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -131,13 +131,13 @@ describe("downloadableSongs", () => {
     expect(downloadableSongs.length).toBeGreaterThan(0);
   });
 
-  it("only points at files that exist in /public/songs", async () => {
+  it("only points at files that exist in /media/songs", async () => {
     const { existsSync } = await import("node:fs");
     const { join } = await import("node:path");
 
     for (const song of downloadableSongs) {
       for (const url of [song.urlWAV, song.urlMP3]) {
-        expect(existsSync(join(process.cwd(), "public", url)), url).toBe(true);
+        expect(existsSync(join(process.cwd(), "media", url)), url).toBe(true);
       }
     }
   });

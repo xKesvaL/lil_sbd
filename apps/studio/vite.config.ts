@@ -12,11 +12,13 @@ const currentDir = dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = resolve(currentDir, "../..");
 const fallbackBuildStamp = `build-${Date.now().toString(36)}`;
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
+  const isBuild = command === "build";
   const studioBuildId =
     mode === "development" || mode === "test"
       ? "dev"
-      : process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 12) ||
+      : process.env.SOURCE_COMMIT?.slice(0, 12) ||
+        process.env.RAILWAY_GIT_COMMIT_SHA?.slice(0, 12) ||
         process.env.GITHUB_SHA?.slice(0, 12) ||
         process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) ||
         fallbackBuildStamp;
@@ -48,16 +50,22 @@ export default defineConfig(({ mode }) => {
     },
     resolve: { tsconfigPaths: true },
     plugins: [
-      devtools(),
+      ...(isBuild ? [] : [devtools()]),
       nitro({
         preset: "bun",
         serverEntry: "./src/nitro-server.ts",
-        rollupConfig: { external: [/^@sentry\//] },
+        rollupConfig: {
+          external: [/^@sentry\//, /^@electric-sql\/pglite/, /^drizzle-orm\/pglite/],
+        },
       }),
       tailwindcss(),
       tanstackStart(),
       viteReact(),
-      babel({ presets: [reactCompilerPreset()] }),
+      babel({
+        presets: [reactCompilerPreset()],
+        sourceMap: !isBuild,
+        exclude: [/[\\/]node_modules[\\/]/, /\.server\.ts$/],
+      }),
     ],
   };
 });

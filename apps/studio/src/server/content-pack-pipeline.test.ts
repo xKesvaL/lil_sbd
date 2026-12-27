@@ -96,7 +96,7 @@ describe("Content Pack Pipeline — Negative Pre-Roll Offsets & Multi-Video Inte
   });
 
   it("recovers accurate negative offsetSec when clip starts recording before master t=0", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const sampleRate = 8000;
@@ -188,7 +188,7 @@ describe("Content Pack Pipeline — Negative Pre-Roll Offsets & Multi-Video Inte
   it(
     "validates through createContentPackInputSchema, creates pack posts via createContentPackImpl with negative rawClips[2].detectedOffsetSec, and renders via FFmpeg",
     async () => {
-      const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+      const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
       if (!existsSync(trackPath)) return;
 
       await ensureSchemaInitialized();

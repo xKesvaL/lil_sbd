@@ -118,7 +118,7 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
     expect(graph.videoFilter).toContain("boxcolor=0x151124@0.72");
 
     // End-to-end FFmpeg verification that our timed drawtext filter renders cleanly with exit code 0
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const synthClip = join(getScratchDir(), `m4-hook-test-${Date.now()}.mp4`);
@@ -213,7 +213,7 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
     );
 
     // End-to-end FFmpeg render of Hard preset to prove rotate + crop + eq + vignette + unsharp compile cleanly
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const synthClip = join(getScratchDir(), `m4-hard-fx-test-${Date.now()}.mp4`);
@@ -295,7 +295,7 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
   }, 25_000);
 
   it("rescues very low-volume phone audio with room rumble during acoustic auto-sync and flags silent clips for manual sync", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     const sampleRate = 8000;
@@ -330,8 +330,8 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
   }, 15_000);
 
   it("frames full multi-part drop arcs (including Part 2 & bar-snapped endings) instead of cutting short at 16s", async () => {
-    const hardcorePath = resolve(process.cwd(), "..", "web", "public", "songs", "hardcore-power.mp3");
-    const induzaagPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const hardcorePath = resolve(process.cwd(), "..", "web", "media", "songs", "hardcore-power.mp3");
+    const induzaagPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(hardcorePath) || !existsSync(induzaagPath)) return;
 
     const [hardcore, induzaag] = await Promise.all([
@@ -386,7 +386,7 @@ describe("Milestone 4 — Gemini Dead-Air Trim, Timed Hook Text & Multi-Take Cut
   }, 20_000);
 
   it("eliminates cumulative multi-take cut drift across 16+ angle switches on mixed 29.97fps and VFR clips", async () => {
-    const trackPath = resolve(process.cwd(), "..", "web", "public", "songs", "induzaag.mp3");
+    const trackPath = resolve(process.cwd(), "..", "web", "media", "songs", "induzaag.mp3");
     if (!existsSync(trackPath)) return;
 
     // 190 BPM non-frame-aligned beat grid (1 beat = 0.3158s, 2 beats = 0.6316s, 1 bar = 1.2632s)

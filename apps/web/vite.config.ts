@@ -13,7 +13,9 @@ import { presskitManifestPlugin } from "./src/vite/presskit-manifest";
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const monorepoRoot = resolve(currentDir, "../..");
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
+  const isBuild = command === "build";
+
   if (mode !== "test") {
     const loaded = loadEnv(mode, monorepoRoot, "");
     for (const [key, value] of Object.entries(loaded)) {
@@ -34,6 +36,7 @@ export default defineConfig(({ mode }) => {
         "src/routes/course*.tsx",
         "src/containers/course/**",
         "src/containers/home/home-course.tsx",
+        "src/lib/course.ts",
       ],
       jsPlugins: [{ name: "vite-plus", specifier: "vite-plus/oxlint-plugin" }],
       rules: { "vite-plus/prefer-vite-plus-imports": "error" },
@@ -41,10 +44,12 @@ export default defineConfig(({ mode }) => {
     },
     resolve: { tsconfigPaths: true },
     plugins: [
-      devtools(),
+      ...(isBuild ? [] : [devtools()]),
       nitro({
         preset: "bun",
-        rollupConfig: { external: [/^@sentry\//] },
+        rollupConfig: {
+          external: [/^@sentry\//, /^@electric-sql\/pglite/, /^drizzle-orm\/pglite/],
+        },
       }),
       tailwindcss(),
       tanstackStart({
@@ -54,8 +59,12 @@ export default defineConfig(({ mode }) => {
         },
       }),
       viteReact(),
-      babel({ presets: [reactCompilerPreset()] }),
-      contentCollections(),
+      babel({
+        presets: [reactCompilerPreset()],
+        sourceMap: !isBuild,
+        exclude: [/[\\/]node_modules[\\/]/, /\.server\.ts$/],
+      }),
+      ...(isBuild ? [] : [contentCollections()]),
       presskitManifestPlugin(),
     ],
   };

@@ -1,0 +1,31 @@
+.git
+.github
+.vscode
+**/node_modules
+**/.data
+**/.output
+**/.nitro
+**/.turbo
+**/.cache
+**/.tanstack
+**/.content-collections
+**/dist
+e2e
+playwright-report
+test-results
+playwright.config.ts
+**/*.test.ts
+**/*.test.tsx
+.env
+.env.*
+!.env.example
+*.log
+README.md
+AGENTS.md
+
+# Exclude @lilsbd/studio and @lilsbd/auth source from Web builds,
+# keeping only their package.json files so bun install --frozen-lockfile matches bun.lock.
+apps/studio/**
+!apps/studio/package.json
+packages/auth/**
+!packages/auth/package.json
