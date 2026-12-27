@@ -1546,7 +1546,9 @@ function ReviewInboxCard({
               </div>
               {copyTab !== "all" ? (
                 <span className="text-[0.64rem] text-muted-foreground">
-                  Tailored override (falls back to Shared if empty)
+                  {copyTab === "tiktok"
+                    ? "Optional override (defaults to Title + hashtags if empty)"
+                    : "Tailored override (falls back to Shared if empty)"}
                 </span>
               ) : null}
             </div>
@@ -1788,7 +1790,9 @@ function ReviewInboxCard({
                         },
                       }))
                     }
-                    placeholder={caption}
+                    placeholder={
+                      title.replace(/\s*#shorts\b/gi, "").trim() || caption || "Short TikTok caption..."
+                    }
                     className="w-full resize-y border border-border/75 bg-background/80 p-2.5 text-xs leading-relaxed text-foreground transition-colors focus-visible:border-violet-400 focus-visible:outline-none"
                   />
                 </div>

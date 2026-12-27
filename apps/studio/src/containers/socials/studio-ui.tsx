@@ -14,6 +14,7 @@ import {
 import { Button } from "@lilsbd/ui/components/button";
 import { Skeleton } from "@lilsbd/ui/components/skeleton";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { isLikelyVersionSkewError, isStudioVersionMismatchError } from "#/lib/studio-version";
 
 interface ConfirmActionDialogProps {
   open: boolean;
@@ -273,6 +274,8 @@ export function StudioRouteErrorFallback({
   error: unknown;
   reset?: () => void;
 }) {
+  const isVersionSkew =
+    isStudioVersionMismatchError(error) || isLikelyVersionSkewError(error);
   const message =
     error instanceof Error && error.message
       ? error.message
@@ -284,29 +287,47 @@ export function StudioRouteErrorFallback({
           <IconAlertTriangle className="size-5" />
         </div>
         <div className="min-w-0 space-y-1">
-          <h2 className="text-base font-semibold text-foreground">This view hit a snag</h2>
+          <h2 className="text-base font-semibold text-foreground">
+            {isVersionSkew ? "Studio Was Updated" : "This view hit a snag"}
+          </h2>
           <p className="text-sm text-muted-foreground">
-            Your workspace and sidebar are intact. You can retry loading this section or switch tabs.
+            {isVersionSkew
+              ? "A newer version of Studio was deployed while this tab was open. Reload to get back in sync."
+              : "Your workspace and sidebar are intact. You can retry loading this section or switch tabs."}
           </p>
         </div>
       </div>
-      <p className="rounded-md border border-border bg-background/70 px-3 py-2 font-mono text-xs text-rose-200 break-words">
-        {message}
-      </p>
+      {!isVersionSkew ? (
+        <p className="rounded-md border border-border bg-background/70 px-3 py-2 font-mono text-xs text-rose-200 break-words">
+          {message}
+        </p>
+      ) : null}
       <div className="flex items-center gap-2">
-        {reset ? (
-          <Button size="sm" onClick={reset}>
+        {isVersionSkew ? (
+          <Button
+            size="sm"
+            onClick={() => typeof window !== "undefined" && window.location.reload()}
+          >
             <IconRefresh className="size-3.5" />
-            <span>Retry Section</span>
+            <span>Reload Studio</span>
           </Button>
-        ) : null}
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => typeof window !== "undefined" && window.location.reload()}
-        >
-          Reload Studio
-        </Button>
+        ) : (
+          <>
+            {reset ? (
+              <Button size="sm" onClick={reset}>
+                <IconRefresh className="size-3.5" />
+                <span>Retry Section</span>
+              </Button>
+            ) : null}
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => typeof window !== "undefined" && window.location.reload()}
+            >
+              Reload Studio
+            </Button>
+          </>
+        )}
       </div>
     </div>
   );

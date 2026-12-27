@@ -104,7 +104,13 @@ export const updateReviewPostInputSchema = z.object({
   firstCommentText: z.string().max(400).optional(),
   platforms: z.array(publishablePlatformSchema).optional(),
   catalogItemId: z.string().nullable().optional(),
-  scheduledFor: z.string().nullable().optional(),
+  scheduledFor: z
+    .string()
+    .refine((val) => !Number.isNaN(Date.parse(val)), {
+      message: "Invalid scheduled date",
+    })
+    .nullable()
+    .optional(),
   reviewStatus: z.enum(["needs_review", "approved"]).optional(),
   autoPublish: z.boolean().optional(),
 });

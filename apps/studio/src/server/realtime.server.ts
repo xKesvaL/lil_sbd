@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { getStudioBuildId, STUDIO_BUILD_HEADER } from "#/lib/studio-version";
 
 export type StudioRealtimeEventType =
   | "connected"
@@ -110,9 +111,11 @@ export function createWorkspaceEventStreamResponse(params: {
         }
       };
 
+      const serverBuildId = getStudioBuildId();
       send("connected", {
         type: "connected",
         workspaceId: params.workspaceId ?? null,
+        buildId: serverBuildId,
         timestamp: new Date().toISOString(),
       });
 
@@ -157,6 +160,7 @@ export function createWorkspaceEventStreamResponse(params: {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      [STUDIO_BUILD_HEADER]: getStudioBuildId(),
     },
   });
 }

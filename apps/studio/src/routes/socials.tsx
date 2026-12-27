@@ -35,7 +35,7 @@ import {
   useRouter,
   useRouterState,
 } from "@tanstack/react-router";
-import { useCallback, useEffect, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { getPublicSiteOrigin } from "@lilsbd/catalog/urls";
 import { signOut } from "@lilsbd/auth/client";
@@ -97,6 +97,7 @@ import {
   useStudioDirtyGuard,
   WorkspaceAvatar,
 } from "#/containers/socials/studio-ui";
+import { listBackgroundUploadJobs } from "#/lib/background-upload";
 import {
   captureStudioError,
   identifyStudioUser,
@@ -105,6 +106,7 @@ import {
 } from "#/lib/posthog";
 import { primeUploadStrategyHint } from "#/lib/chunked-uploader";
 import { usePwaUpdate } from "#/lib/pwa-update";
+import { listForegroundBatches } from "#/lib/studio-upload-store";
 import { useStudioEvents } from "#/lib/use-studio-events";
 import {
   createWorkspaceServerFn,
@@ -117,6 +119,26 @@ function isUnauthorizedError(err: unknown): boolean {
   if (!err) return false;
   const msg = err instanceof Error ? err.message : String(err);
   return msg.includes("UNAUTHORIZED") || /\b401\b/.test(msg);
+}
+
+async function hasActiveStudioUploads(): Promise<boolean> {
+  if (
+    listForegroundBatches().some((b) => b.snapshot.activeCount > 0 && !b.snapshot.allDone)
+  ) {
+    return true;
+  }
+  try {
+    const bgJobs = await listBackgroundUploadJobs();
+    return bgJobs.some(
+      (j) =>
+        j.stage === "uploading" ||
+        j.stage === "paused_background" ||
+        j.stage === "finalizing" ||
+        j.stage === "optimizing_server",
+    );
+  } catch {
+    return false;
+  }
 }
 
 function sanitizeStudioRedirect(href?: string): string {
@@ -246,11 +268,101 @@ function SocialAutopilotStudioLayout() {
     }
   }, [data.storageStats?.storageMode]);
 
+  const dirtyGuardRef = useRef(dirtyGuard);
+  dirtyGuardRef.current = dirtyGuard;
+  const pwaUpdateRef = useRef(pwaUpdate);
+  pwaUpdateRef.current = pwaUpdate;
+  const prevPathnameRef = useRef(pathname);
+  const trackedUpdateSourceRef = useRef<string | null>(null);
+
+  const showUpdateAvailableToast = useCallback(async () => {
+    const busy =
+      Boolean(dirtyGuardRef.current?.hasDirtyChanges) || (await hasActiveStudioUploads());
+    toast.info("New version of Studio is live", {
+      id: "studio-update-available",
+      duration: Infinity,
+      description: busy
+        ? "Finish your unsaved edits or active uploads, then reload to apply."
+        : "Reload now so Studio actions stay in sync with the latest server.",
+      action: {
+        label: "Reload",
+        onClick: () => {
+          trackStudioEvent("studio_pwa_update_applied", {
+            source: pwaUpdateRef.current.updateSource,
+            automatic: false,
+          });
+          dirtyGuardRef.current?.clearAllDirty();
+          void pwaUpdateRef.current.applyUpdate();
+        },
+      },
+    });
+  }, []);
+
+  const trySafeAutoReload = useCallback(async (): Promise<boolean> => {
+    if (dirtyGuardRef.current?.hasDirtyChanges) return false;
+    if (await hasActiveStudioUploads()) return false;
+
+    const started = await pwaUpdateRef.current.applyUpdate({ automatic: true });
+    if (started) {
+      trackStudioEvent("studio_pwa_update_applied", {
+        source: pwaUpdateRef.current.updateSource,
+        automatic: true,
+      });
+      toast.info("Studio updated — reloading...", {
+        id: "studio-update-available",
+        duration: 3000,
+      });
+    }
+    return started;
+  }, []);
+
   useEffect(() => {
-    if (pwaUpdate.updateAvailable && pwaUpdate.updateSource) {
+    if (!pwaUpdate.updateAvailable || !pwaUpdate.updateSource) return;
+    if (trackedUpdateSourceRef.current !== pwaUpdate.updateSource) {
+      trackedUpdateSourceRef.current = pwaUpdate.updateSource;
       trackStudioEvent("studio_pwa_update_available", { source: pwaUpdate.updateSource });
     }
-  }, [pwaUpdate.updateAvailable, pwaUpdate.updateSource]);
+
+    let cancelled = false;
+    if (pwaUpdate.updateSource === "server_fn") {
+      // User just hit a version-skew error while clicking an action: reload immediately
+      // when safe, or show a prominent prompt if they have unsaved edits/uploads.
+      void trySafeAutoReload().then((reloaded) => {
+        if (!cancelled && !reloaded) {
+          void showUpdateAvailableToast();
+        }
+      });
+    } else {
+      void showUpdateAvailableToast();
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pwaUpdate.updateAvailable, pwaUpdate.updateSource, showUpdateAvailableToast, trySafeAutoReload]);
+
+  // Apply pending updates automatically on route switch when no edits/uploads are active
+  useEffect(() => {
+    if (pathname === prevPathnameRef.current) return;
+    prevPathnameRef.current = pathname;
+    if (pwaUpdate.updateAvailable) {
+      void trySafeAutoReload();
+    }
+  }, [pathname, pwaUpdate.updateAvailable, trySafeAutoReload]);
+
+  // Apply pending updates automatically when returning to an idle backgrounded tab
+  useEffect(() => {
+    if (!pwaUpdate.updateAvailable || typeof document === "undefined") return;
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void trySafeAutoReload();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [pwaUpdate.updateAvailable, trySafeAutoReload]);
 
   // Workspace creation modal state
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);

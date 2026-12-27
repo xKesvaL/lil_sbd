@@ -460,6 +460,49 @@ export function parseStudioDateTimeLocalToIso(
   return new Date(guess).toISOString();
 }
 
+export function studioDateKeyToCalendarDate(dateKey?: string | null): Date | undefined {
+  if (!dateKey) return undefined;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!match) return undefined;
+  const [, yStr, mStr, dStr] = match;
+  return new Date(Number(yStr), Number(mStr) - 1, Number(dStr), 12, 0, 0);
+}
+
+export function calendarDateToStudioDateKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function splitStudioInputDateTime(
+  inputValue: string,
+  fallbackTime = "18:00",
+): { dateStr: string; timeStr: string } {
+  const trimmed = inputValue.trim();
+  const [rawDate, rawTime] = trimmed.split("T");
+  const dateStr = rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : "";
+  const timeMatch = rawTime ? /^(\d{2}:\d{2})/.exec(rawTime) : null;
+  const fallbackMatch = /^(\d{2}:\d{2})/.exec(fallbackTime.trim());
+  return {
+    dateStr,
+    timeStr: timeMatch?.[1] ?? fallbackMatch?.[1] ?? "18:00",
+  };
+}
+
+export function formatStudioDateKeyLong(dateKey?: string | null): string {
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey.trim())) return "Select date";
+  const dt = new Date(`${dateKey.trim()}T12:00:00.000Z`);
+  if (Number.isNaN(dt.getTime())) return "Select date";
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(dt);
+}
+
 export const JOB_TYPE_LABELS: Record<string, string> = {
   render_video: "Video Render",
   analyze_track: "Audio Analysis",

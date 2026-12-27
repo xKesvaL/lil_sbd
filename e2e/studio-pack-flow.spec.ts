@@ -198,6 +198,45 @@ test.describe("Studio Real-Browser E2E — Major User Action Paths", () => {
       await page.goto("/socials/queue", { waitUntil: "networkidle" });
       await expect(page.getByText(/INDUZAAG/i).first()).toBeVisible({ timeout: 15_000 });
 
+      // 5b. Verify Post Inspector Datepicker (Popover inside modal Sheet) moves the approved post to next month
+      await page.getByRole("button", { name: /Quick edit post inline/i }).first().click();
+      await expect(page.getByRole("heading", { name: /Post Inspector/i })).toBeVisible({
+        timeout: 10_000,
+      });
+      await page.getByRole("button", { name: "Scheduled date" }).click();
+      const nextMonthPopoverBtn = page.getByRole("button", { name: /Go to the Next Month/i });
+      await expect(nextMonthPopoverBtn).toBeVisible({ timeout: 5_000 });
+      await nextMonthPopoverBtn.click();
+      await page.locator('[data-slot="calendar"] button[data-day]').filter({ hasText: /^15$/ }).first().click();
+      await page.getByLabel("Scheduled time").fill("19:30");
+      await page.getByRole("button", { name: /Save Changes/i }).click();
+      await expect(page.getByText(/Updated & rescheduled/i).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      const viewMonthBtn = page.getByRole("button", { name: /View Month/i }).first();
+      if (await viewMonthBtn.isVisible({ timeout: 3_000 }).catch(() => false)) {
+        await viewMonthBtn.click();
+      }
+      await expect(page.locator('[role="gridcell"] [draggable="true"]').first()).toBeVisible({
+        timeout: 10_000,
+      });
+
+      // 5c. Verify cross-month Drag & Drop via right edge-swipe rail
+      const draggablePill = page.locator('[role="gridcell"] [draggable="true"]').first();
+      const initialMonthText = await page.locator("section h3").first().innerText();
+      await draggablePill.dispatchEvent("dragstart");
+      const nextEdgeRail = page.getByTestId("calendar-drag-next-edge");
+      await expect(nextEdgeRail).toBeVisible({ timeout: 5_000 });
+      await nextEdgeRail.dispatchEvent("dragover");
+      await expect(page.locator("section h3").first()).not.toHaveText(initialMonthText, {
+        timeout: 5_000,
+      });
+      await nextEdgeRail.dispatchEvent("dragleave");
+      const dropTargetCell = page.locator('[role="gridcell"][data-date]').nth(16);
+      await dropTargetCell.dispatchEvent("dragover");
+      await dropTargetCell.dispatchEvent("drop");
+      await expect(page.getByText(/Rescheduled "/i).first()).toBeVisible({ timeout: 15_000 });
+
       // 6. Verify Settings -> Storage shows ALL 3 uploaded raw clips as USED and ZERO Unused orphans!
       await page.goto("/socials/settings?section=storage", { waitUntil: "networkidle" });
       await expect(page.getByRole("button", { name: /Unused \(0\)/i })).toBeVisible({

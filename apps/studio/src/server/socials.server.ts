@@ -843,23 +843,58 @@ export async function createAutopilotDraftImpl(data: {
     "#behindthescenes",
   ].slice(0, 4);
 
+  const musicTemplateCopy =
+    contentMode === "music" && track
+      ? buildTemplatePostCopy({
+          title: track.title,
+          slug: track.slug,
+          bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 128),
+          albumOrChapter: track.albumOrChapter,
+          releaseDate: track.releaseDate,
+          scheduledFor: nextSlot,
+          stageName: profile?.stageName || workspace.name,
+          genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+          tagline: profile?.tagline,
+          brandVoice: profile?.brandVoice || workspace.brandVoice,
+          defaultBioLink: profile?.defaultBioLink || "",
+          streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+          smartLinkUrl: track.slug
+            ? buildTrackSmartLink(track.slug, profile?.defaultBioLink)
+            : null,
+          downloadUrl: track.slug
+            ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink)
+            : null,
+          artists: track.artists ?? [],
+          collaboratorHandles: track.collaboratorHandles ?? [],
+          isFreeDownload: isFreeDownloadBootleg(track),
+          copyTemplates: profile?.copyTemplates,
+        })
+      : null;
+
   let resolvedTitle =
     data.title?.trim() ||
+    musicTemplateCopy?.title ||
     (track
-      ? `${track.title} — Drop Clip`
-      : data.videoFileName?.replace(/\.[^/.]+$/, "") || `${profile?.stageName || "Artist"} — Creator Clip`);
+      ? track.title
+      : data.videoFileName?.replace(/\.[^/.]+$/, "") ||
+        `${profile?.stageName || "Artist"} — Creator Clip`);
 
   let defaultCaption =
     data.caption?.trim() ||
+    musicTemplateCopy?.caption ||
     (track
       ? `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`
       : data.creatorNotes?.trim() ||
         `${resolvedTitle}${profile?.defaultBioLink ? ` — ${profile.defaultBioLink}` : ""}`);
 
   let defaultHashtags =
-    data.hashtags && data.hashtags.length > 0 ? data.hashtags : genericTags;
-  let onScreenHook = "";
-  let platformCopy: PlatformCopyVariants = {};
+    data.hashtags && data.hashtags.length > 0
+      ? data.hashtags
+      : musicTemplateCopy?.hashtags?.length
+        ? musicTemplateCopy.hashtags
+        : genericTags;
+  let onScreenHook = musicTemplateCopy?.hookOverlayText || "";
+  let platformCopy: PlatformCopyVariants = musicTemplateCopy?.platformCopy ?? {};
 
   if (contentMode === "creator_brand" && data.useAiCopy !== false && !data.caption?.trim()) {
     const templateCopy = await generateCreatorBrandCopyWithGemini({

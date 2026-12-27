@@ -11,6 +11,7 @@ import {
   rerenderPostInputSchema,
   setPostCoverFrameInputSchema,
   updateArtistProfileInputSchema,
+  updateReviewPostInputSchema,
   updateTrackAudioMetadataInputSchema,
 } from "./socials.schemas";
 
@@ -268,5 +269,28 @@ describe("Studio Server-Function Zod Schema Contracts (socials.schemas.ts)", () 
       preset: "punchy",
     });
     expect(parsedAutoEdit.rawClips).toHaveLength(4);
+  });
+
+  it("validates scheduledFor dates cleanly in updateReviewPostInputSchema", () => {
+    expect(
+      updateReviewPostInputSchema.parse({
+        postId: "post-1",
+        scheduledFor: "2027-02-15T18:00:00.000Z",
+      }).scheduledFor,
+    ).toBe("2027-02-15T18:00:00.000Z");
+
+    expect(
+      updateReviewPostInputSchema.parse({
+        postId: "post-1",
+        scheduledFor: null,
+      }).scheduledFor,
+    ).toBeNull();
+
+    expect(() =>
+      updateReviewPostInputSchema.parse({
+        postId: "post-1",
+        scheduledFor: "not-a-real-date",
+      }),
+    ).toThrow();
   });
 });

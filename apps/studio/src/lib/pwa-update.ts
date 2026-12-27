@@ -1,48 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { registerStudioServiceWorker } from "./background-upload";
-
-declare const __STUDIO_BUILD_ID__: string | undefined;
+import {
+  canAttemptAutoUpdateReload,
+  fetchServerStudioBuildId,
+  getStudioBuildId,
+  getStudioUpdateSignal,
+  isVersionSkewBuild,
+  markAutoUpdateReloadAttempted,
+  type StudioUpdateSource,
+  subscribeStudioUpdateSignal,
+} from "./studio-version";
 
 export const STUDIO_SW_SKIP_WAITING_MESSAGE = "STUDIO_SW_SKIP_WAITING";
 const UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 const MIN_CHECK_GAP_MS = 30 * 1000;
 const RELOAD_FALLBACK_TIMEOUT_MS = 1500;
 
-export type PwaUpdateSource = "service_worker" | "app_build" | null;
+export type PwaUpdateSource = StudioUpdateSource | null;
+
+export interface ApplyUpdateOptions {
+  /** When true, enforces a 30s sessionStorage cooldown to prevent reload loops. */
+  automatic?: boolean;
+}
 
 export interface PwaUpdateState {
   updateAvailable: boolean;
   isApplyingUpdate: boolean;
   updateSource: PwaUpdateSource;
-  applyUpdate: () => Promise<void>;
+  applyUpdate: (options?: ApplyUpdateOptions) => Promise<boolean>;
   checkForUpdates: () => Promise<boolean>;
 }
 
 export function getClientStudioBuildId(): string {
-  return typeof __STUDIO_BUILD_ID__ === "string" ? __STUDIO_BUILD_ID__ : "dev";
+  return getStudioBuildId();
 }
 
-export async function fetchServerStudioBuildId(
-  fetchImpl: typeof fetch = fetch,
-): Promise<string | null> {
-  try {
-    const res = await fetchImpl("/api/healthz", {
-      method: "GET",
-      cache: "no-store",
-      headers: { Accept: "application/json" },
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { buildId?: unknown };
-    return typeof json.buildId === "string" && json.buildId.trim() ? json.buildId.trim() : null;
-  } catch {
-    return null;
-  }
-}
+export { fetchServerStudioBuildId };
 
 export function isNewerServerBuild(clientBuildId: string, serverBuildId: string | null): boolean {
-  if (!serverBuildId || !clientBuildId) return false;
-  if (clientBuildId === "dev" || serverBuildId === "dev") return false;
-  return serverBuildId !== clientBuildId;
+  return isVersionSkewBuild(clientBuildId, serverBuildId);
 }
 
 export interface UsePwaUpdateOptions {
@@ -76,9 +72,12 @@ export function usePwaUpdate(options?: UsePwaUpdateOptions): PwaUpdateState {
     });
   const pollIntervalMs = options?.pollIntervalMs ?? UPDATE_CHECK_INTERVAL_MS;
 
-  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const initialSignal = getStudioUpdateSignal();
+  const [updateAvailable, setUpdateAvailable] = useState(Boolean(initialSignal));
   const [isApplyingUpdate, setIsApplyingUpdate] = useState(false);
-  const [updateSource, setUpdateSource] = useState<PwaUpdateSource>(null);
+  const [updateSource, setUpdateSource] = useState<PwaUpdateSource>(
+    initialSignal?.source ?? null,
+  );
 
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const reloadingRef = useRef(false);
@@ -88,8 +87,18 @@ export function usePwaUpdate(options?: UsePwaUpdateOptions): PwaUpdateState {
 
   const markUpdateAvailable = useCallback((source: Exclude<PwaUpdateSource, null>) => {
     setUpdateAvailable(true);
-    setUpdateSource((prev) => prev ?? source);
+    setUpdateSource((prev) => (source === "server_fn" ? "server_fn" : (prev ?? source)));
   }, []);
+
+  useEffect(() => {
+    const existing = getStudioUpdateSignal();
+    if (existing) {
+      markUpdateAvailable(existing.source);
+    }
+    return subscribeStudioUpdateSignal((signal) => {
+      markUpdateAvailable(signal.source);
+    });
+  }, [markUpdateAvailable]);
 
   const checkForUpdates = useCallback(async (): Promise<boolean> => {
     if (typeof window === "undefined") return false;
@@ -205,7 +214,15 @@ export function usePwaUpdate(options?: UsePwaUpdateOptions): PwaUpdateState {
     };
   }, [checkForUpdates, markUpdateAvailable, pollIntervalMs]);
 
-  const applyUpdate = useCallback(async () => {
+  const applyUpdate = useCallback(async (applyOpts?: ApplyUpdateOptions): Promise<boolean> => {
+    if (reloadingRef.current) return false;
+    if (applyOpts?.automatic) {
+      if (!canAttemptAutoUpdateReload()) {
+        return false;
+      }
+      markAutoUpdateReloadAttempted();
+    }
+
     setIsApplyingUpdate(true);
     reloadingRef.current = true;
 
@@ -215,16 +232,17 @@ export function usePwaUpdate(options?: UsePwaUpdateOptions): PwaUpdateState {
         waiting.postMessage({ type: STUDIO_SW_SKIP_WAITING_MESSAGE });
       } catch {
         reloadFnRef.current();
-        return;
+        return true;
       }
       // Fallback reload in case controllerchange doesn't fire within 1.5s
       window.setTimeout(() => {
         reloadFnRef.current();
       }, RELOAD_FALLBACK_TIMEOUT_MS);
-      return;
+      return true;
     }
 
     reloadFnRef.current();
+    return true;
   }, []);
 
   return {

@@ -1,24 +1,26 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { getStudioBuildId, STUDIO_BUILD_HEADER } from "#/lib/studio-version";
 import { resolveWorkerMode } from "#/server/jobs.server";
 
-declare const __STUDIO_BUILD_ID__: string | undefined;
-
 const STARTED_AT_MS = Date.now();
-const STUDIO_BUILD_ID = typeof __STUDIO_BUILD_ID__ === "string" ? __STUDIO_BUILD_ID__ : "dev";
 
 export function handleHealthzGet(): Response {
+  const buildId = getStudioBuildId();
   return Response.json(
     {
       ok: true,
       service: "studio",
-      buildId: STUDIO_BUILD_ID,
+      buildId,
       workerMode: resolveWorkerMode(),
       uptimeSec: Math.round((Date.now() - STARTED_AT_MS) / 1000),
       timestamp: new Date().toISOString(),
     },
     {
       status: 200,
-      headers: { "Cache-Control": "no-store" },
+      headers: {
+        "Cache-Control": "no-store",
+        [STUDIO_BUILD_HEADER]: buildId,
+      },
     },
   );
 }

@@ -118,7 +118,7 @@ describe("Social Growth Studio — Clean Database, Accounts & Pre-Programmed Pub
     expect(savedPosts[0]?.videoUrl).toBe("/api/socials/media/test-drop.mp4");
 
     const assembled = assemblePostCaption(savedPosts[0]!);
-    expect(assembled).toContain("Wait for the 2nd kick switch on DEAD OPS (200 BPM)...");
+    expect(assembled).not.toContain("Wait for the 2nd kick switch on DEAD OPS (200 BPM)...");
     expect(assembled).toContain("Full track streaming everywhere -> https://lilsbd.com");
     expect(assembled).toContain("#uptempohardcore #zaagkick");
 

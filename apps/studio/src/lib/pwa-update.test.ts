@@ -6,6 +6,11 @@ import {
   STUDIO_SW_SKIP_WAITING_MESSAGE,
   usePwaUpdate,
 } from "./pwa-update";
+import {
+  __resetStudioUpdateSignalForTest,
+  AUTO_UPDATE_RELOAD_STORAGE_KEY,
+  notifyStudioUpdateAvailable,
+} from "./studio-version";
 
 const mockRegisterSw = vi.fn();
 
@@ -18,6 +23,8 @@ describe("Studio PWA Update Detection & Activation (usePwaUpdate)", () => {
     cleanup();
     vi.clearAllMocks();
     vi.useRealTimers();
+    __resetStudioUpdateSignalForTest();
+    window.sessionStorage.removeItem(AUTO_UPDATE_RELOAD_STORAGE_KEY);
   });
 
   it("ignores dev builds and detects mismatched production build IDs", () => {
@@ -121,5 +128,63 @@ describe("Studio PWA Update Detection & Activation (usePwaUpdate)", () => {
     });
 
     expect(reloadFn).toHaveBeenCalledTimes(1);
+  });
+
+  it("reacts immediately to SSE and server_fn update signals and enforces auto-reload cooldown", async () => {
+    mockRegisterSw.mockResolvedValue(null);
+    const reloadFn = vi.fn();
+
+    const { result } = renderHook(() =>
+      usePwaUpdate({
+        clientBuildId: "prod-v1",
+        reloadFn,
+      }),
+    );
+
+    expect(result.current.updateAvailable).toBe(false);
+
+    act(() => {
+      notifyStudioUpdateAvailable("sse", "prod-v2");
+    });
+
+    expect(result.current.updateAvailable).toBe(true);
+    expect(result.current.updateSource).toBe("sse");
+
+    // Escalate urgency if a server function hits skew after passive SSE detection
+    act(() => {
+      notifyStudioUpdateAvailable("server_fn", "prod-v2");
+    });
+    expect(result.current.updateSource).toBe("server_fn");
+
+    // First automatic reload succeeds and records cooldown timestamp
+    let started = false;
+    await act(async () => {
+      started = await result.current.applyUpdate({ automatic: true });
+    });
+    expect(started).toBe(true);
+    expect(reloadFn).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem(AUTO_UPDATE_RELOAD_STORAGE_KEY)).toBeTruthy();
+
+    // Fresh hook instance within the 30s cooldown skips automatic reload to prevent loops
+    const reloadFn2 = vi.fn();
+    const { result: result2 } = renderHook(() =>
+      usePwaUpdate({
+        clientBuildId: "prod-v1",
+        reloadFn: reloadFn2,
+      }),
+    );
+
+    let secondAutoStarted = true;
+    await act(async () => {
+      secondAutoStarted = await result2.current.applyUpdate({ automatic: true });
+    });
+    expect(secondAutoStarted).toBe(false);
+    expect(reloadFn2).not.toHaveBeenCalled();
+
+    // Manual update click always bypasses the cooldown
+    await act(async () => {
+      await result2.current.applyUpdate();
+    });
+    expect(reloadFn2).toHaveBeenCalledTimes(1);
   });
 });

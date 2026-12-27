@@ -27,7 +27,8 @@ import {
   IconVideo,
   IconX,
 } from "@tabler/icons-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
@@ -69,10 +70,12 @@ import {
   retryFailedPublishServerFn,
   updateReviewPostServerFn,
 } from "#/server/socials";
+import { ScheduleDatePicker } from "./schedule-date-picker";
 import { VisualGridPlanner } from "./visual-grid-planner";
 import {
   DELIVERY_STATUS_META,
   formatRelativeTime,
+  formatStudioDateKeyLong,
   formatStudioDateTime,
   formatStudioInputDateTime,
   getStudioDateKey,
@@ -83,12 +86,61 @@ import {
   PLATFORM_META,
   PUBLISHABLE_PLATFORMS,
   resolveDisplayPlatforms,
+  splitStudioInputDateTime,
   type ReleasesSection,
   type SafeSocialConnection,
   type SettingsSection,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
 import { ConfirmActionDialog } from "./studio-ui";
+
+const EDGE_SWIPE_INITIAL_MS = 450;
+const EDGE_SWIPE_REPEAT_MS = 850;
+
+const CALENDAR_SLIDE_TRANSITION = {
+  type: "spring" as const,
+  stiffness: 420,
+  damping: 34,
+  mass: 0.85,
+};
+
+const EDGE_RAIL_SPRING = {
+  type: "spring" as const,
+  stiffness: 480,
+  damping: 36,
+};
+
+const calendarGridVariants = {
+  enter: (dir: number) => ({
+    x: dir >= 0 ? 44 : -44,
+    opacity: 0,
+  }),
+  center: {
+    x: 0,
+    opacity: 1,
+  },
+  exit: (dir: number) => ({
+    x: dir >= 0 ? -44 : 44,
+    opacity: 0,
+    pointerEvents: "none" as const,
+  }),
+};
+
+function canSwipePrevForPeriod(
+  scale: "month" | "week",
+  monthDate: Date,
+  weekOff: number,
+  todayKey: string,
+): boolean {
+  if (scale === "week") return weekOff > 0;
+  const prevEnd = new Date(
+    Date.UTC(monthDate.getUTCFullYear(), monthDate.getUTCMonth(), 0, 12, 0, 0),
+  );
+  const y = prevEnd.getUTCFullYear();
+  const m = String(prevEnd.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(prevEnd.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}` >= todayKey;
+}
 
 interface AutopilotQueueTabProps {
   profile: ArtistProfileRecord;
@@ -115,6 +167,8 @@ export function AutopilotQueueTab({
   onNavigateTab,
 }: AutopilotQueueTabProps) {
   const studioTz = getStudioTimeZone(profile.timezone);
+  const todayStr = getStudioDateKey(new Date(), studioTz);
+  const [todayY, todayM] = todayStr.split("-").map(Number);
   const [showTzMismatchBadge, setShowTzMismatchBadge] = useState(false);
 
   useEffect(() => {
@@ -141,25 +195,226 @@ export function AutopilotQueueTab({
   const [queueViewMode, setQueueViewMode] = useState<"calendar" | "grid">("calendar");
   const [calendarScale, setCalendarScale] = useState<"month" | "week">("month");
   const [weekOffset, setWeekOffset] = useState(0);
+  const [calendarMonth, setCalendarMonth] = useState(() => {
+    const todayParts = getStudioDateKey(new Date(), studioTz).split("-");
+    const y = Number(todayParts[0]) || new Date().getUTCFullYear();
+    const m = (Number(todayParts[1]) || new Date().getUTCMonth() + 1) - 1;
+    return new Date(Date.UTC(y, m, 1, 12, 0, 0));
+  });
+  const [calendarDirection, setCalendarDirection] = useState<1 | -1>(1);
   const [pendingShiftDays, setPendingShiftDays] = useState<number | null>(null);
   const [isBulkShifting, setIsBulkShifting] = useState(false);
   const [draggingCalendarPostId, setDraggingCalendarPostId] = useState<string | null>(null);
   const [dragOverDateStr, setDragOverDateStr] = useState<string | null>(null);
+  const [edgeSwipeDirection, setEdgeSwipeDirection] = useState<"prev" | "next" | null>(null);
+  const [edgeSwipeChargeKey, setEdgeSwipeChargeKey] = useState(0);
+  const [edgeSwipeDurationMs, setEdgeSwipeDurationMs] = useState(EDGE_SWIPE_INITIAL_MS);
+  const [recentlyMovedPostId, setRecentlyMovedPostId] = useState<string | null>(null);
   const [quickEditPost, setQuickEditPost] = useState<SocialPostRecord | null>(null);
   const [quickEditTitle, setQuickEditTitle] = useState("");
   const [quickEditCaption, setQuickEditCaption] = useState("");
   const [quickEditHashtags, setQuickEditHashtags] = useState("");
+  const [quickEditDateStr, setQuickEditDateStr] = useState("");
+  const [quickEditTimeStr, setQuickEditTimeStr] = useState(profile.cadenceTime || "18:00");
+  const [quickEditOriginalSlot, setQuickEditOriginalSlot] = useState("");
   const [isSavingQuickEdit, setIsSavingQuickEdit] = useState(false);
+
+  const draggingCalendarPostIdRef = useRef<string | null>(null);
+  const activeEdgeRef = useRef<"prev" | "next" | null>(null);
+  const edgeSwipeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recentlyMovedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const calendarStateRef = useRef({
+    calendarScale,
+    calendarMonth,
+    weekOffset,
+    todayStr,
+  });
+
+  useEffect(() => {
+    calendarStateRef.current = { calendarScale, calendarMonth, weekOffset, todayStr };
+  }, [calendarScale, calendarMonth, weekOffset, todayStr]);
+
+  useEffect(() => {
+    return () => {
+      if (edgeSwipeTimerRef.current) clearTimeout(edgeSwipeTimerRef.current);
+      if (recentlyMovedTimerRef.current) clearTimeout(recentlyMovedTimerRef.current);
+    };
+  }, []);
+
+  const markPostRecentlyMoved = useCallback((postId: string) => {
+    setRecentlyMovedPostId(postId);
+    if (recentlyMovedTimerRef.current) clearTimeout(recentlyMovedTimerRef.current);
+    recentlyMovedTimerRef.current = setTimeout(() => {
+      setRecentlyMovedPostId((prev) => (prev === postId ? null : prev));
+    }, 1500);
+  }, []);
+
+  const stopEdgeSwipe = useCallback(() => {
+    if (edgeSwipeTimerRef.current) {
+      clearTimeout(edgeSwipeTimerRef.current);
+      edgeSwipeTimerRef.current = null;
+    }
+    activeEdgeRef.current = null;
+    setEdgeSwipeDirection(null);
+  }, []);
+
+  const clearCalendarDragState = useCallback(() => {
+    draggingCalendarPostIdRef.current = null;
+    setDraggingCalendarPostId(null);
+    setDragOverDateStr(null);
+    stopEdgeSwipe();
+  }, [stopEdgeSwipe]);
+
+  const navigateCalendarMonth = useCallback((targetYear: number, targetMonth: number) => {
+    setSelectedDateStr(null);
+    setDragOverDateStr(null);
+    const current = calendarStateRef.current.calendarMonth;
+    const currentIdx = current.getUTCFullYear() * 12 + current.getUTCMonth();
+    const nextIdx = targetYear * 12 + targetMonth;
+    setCalendarDirection(nextIdx >= currentIdx ? 1 : -1);
+    const nextDate = new Date(Date.UTC(targetYear, targetMonth, 1, 12, 0, 0));
+    calendarStateRef.current = { ...calendarStateRef.current, calendarMonth: nextDate };
+    setCalendarMonth(nextDate);
+  }, []);
+
+  const stepCalendarPeriod = useCallback((direction: "prev" | "next") => {
+    const delta = direction === "next" ? 1 : -1;
+    setCalendarDirection(delta);
+    setSelectedDateStr(null);
+    setDragOverDateStr(null);
+    const snap = calendarStateRef.current;
+    if (snap.calendarScale === "week") {
+      const nextWeek = snap.weekOffset + delta;
+      calendarStateRef.current = { ...snap, weekOffset: nextWeek };
+      setWeekOffset(nextWeek);
+    } else {
+      const nextMonth = new Date(
+        Date.UTC(snap.calendarMonth.getUTCFullYear(), snap.calendarMonth.getUTCMonth() + delta, 1, 12, 0, 0),
+      );
+      calendarStateRef.current = { ...snap, calendarMonth: nextMonth };
+      setCalendarMonth(nextMonth);
+    }
+  }, []);
+
+  const startEdgeSwipe = useCallback(
+    (direction: "prev" | "next") => {
+      if (!draggingCalendarPostIdRef.current) return;
+      const snap = calendarStateRef.current;
+      if (
+        direction === "prev" &&
+        !canSwipePrevForPeriod(snap.calendarScale, snap.calendarMonth, snap.weekOffset, snap.todayStr)
+      ) {
+        return;
+      }
+      if (activeEdgeRef.current === direction) return;
+
+      if (edgeSwipeTimerRef.current) {
+        clearTimeout(edgeSwipeTimerRef.current);
+        edgeSwipeTimerRef.current = null;
+      }
+
+      activeEdgeRef.current = direction;
+      setDragOverDateStr(null);
+      setEdgeSwipeDirection(direction);
+      setEdgeSwipeDurationMs(EDGE_SWIPE_INITIAL_MS);
+      setEdgeSwipeChargeKey((k) => k + 1);
+
+      const tick = () => {
+        if (!draggingCalendarPostIdRef.current || activeEdgeRef.current !== direction) {
+          stopEdgeSwipe();
+          return;
+        }
+        const cur = calendarStateRef.current;
+        if (
+          direction === "prev" &&
+          !canSwipePrevForPeriod(cur.calendarScale, cur.calendarMonth, cur.weekOffset, cur.todayStr)
+        ) {
+          stopEdgeSwipe();
+          return;
+        }
+
+        stepCalendarPeriod(direction);
+
+        const after = calendarStateRef.current;
+        const canContinue =
+          direction === "next" ||
+          canSwipePrevForPeriod(
+            after.calendarScale,
+            after.calendarMonth,
+            after.weekOffset,
+            after.todayStr,
+          );
+
+        if (canContinue && activeEdgeRef.current === direction && draggingCalendarPostIdRef.current) {
+          setEdgeSwipeDurationMs(EDGE_SWIPE_REPEAT_MS);
+          setEdgeSwipeChargeKey((k) => k + 1);
+          edgeSwipeTimerRef.current = setTimeout(tick, EDGE_SWIPE_REPEAT_MS);
+        } else {
+          stopEdgeSwipe();
+        }
+      };
+
+      edgeSwipeTimerRef.current = setTimeout(tick, EDGE_SWIPE_INITIAL_MS);
+    },
+    [stepCalendarPeriod, stopEdgeSwipe],
+  );
+
+  // Guarantee drag state cleans up even if the source draggable element unmounted after flipping months
+  useEffect(() => {
+    if (!draggingCalendarPostId) return;
+    const handleWindowDragEnd = () => clearCalendarDragState();
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") clearCalendarDragState();
+    };
+    const handleWindowPointerMove = (e: PointerEvent) => {
+      if (e.buttons === 0) clearCalendarDragState();
+    };
+    window.addEventListener("dragend", handleWindowDragEnd);
+    window.addEventListener("keydown", handleWindowKeyDown);
+    window.addEventListener("pointermove", handleWindowPointerMove);
+    return () => {
+      window.removeEventListener("dragend", handleWindowDragEnd);
+      window.removeEventListener("keydown", handleWindowKeyDown);
+      window.removeEventListener("pointermove", handleWindowPointerMove);
+    };
+  }, [draggingCalendarPostId, clearCalendarDragState]);
 
   const openQuickEdit = (post: SocialPostRecord) => {
     setQuickEditPost(post);
     setQuickEditTitle(post.title);
     setQuickEditCaption(post.captionEn || "");
     setQuickEditHashtags((post.hashtags ?? []).join(" "));
+    const existingInput = formatStudioInputDateTime(post.scheduledFor, studioTz);
+    const { dateStr, timeStr } = splitStudioInputDateTime(
+      existingInput,
+      profile.cadenceTime || "18:00",
+    );
+    setQuickEditDateStr(dateStr);
+    setQuickEditTimeStr(timeStr);
+    setQuickEditOriginalSlot(dateStr ? `${dateStr}T${timeStr}` : "");
   };
 
   const handleSaveQuickEdit = async () => {
     if (!quickEditPost) return;
+    const canEditSchedule = quickEditPost.status !== "posted";
+    const resolvedTime = quickEditTimeStr || profile.cadenceTime || "18:00";
+    const nextSlot = quickEditDateStr ? `${quickEditDateStr}T${resolvedTime}` : "";
+    const scheduleChanged = canEditSchedule && nextSlot !== quickEditOriginalSlot;
+
+    let nextScheduledIso: string | undefined;
+    if (scheduleChanged) {
+      if (!quickEditDateStr || quickEditDateStr < todayStr) {
+        toast.error("Choose today or a future date to reschedule.");
+        return;
+      }
+      const parsedIso = parseStudioDateTimeLocalToIso(nextSlot, studioTz);
+      if (!parsedIso) {
+        toast.error("Choose a valid date and time.");
+        return;
+      }
+      nextScheduledIso = parsedIso;
+    }
+
     setIsSavingQuickEdit(true);
     try {
       const hashtags = quickEditHashtags
@@ -173,11 +428,33 @@ export function AutopilotQueueTab({
           title: quickEditTitle.trim() || quickEditPost.title,
           caption: quickEditCaption,
           hashtags,
+          ...(nextScheduledIso ? { scheduledFor: nextScheduledIso } : {}),
         },
       });
       await onRefresh();
+      const savedPostId = quickEditPost.id;
+      const savedDateStr = quickEditDateStr;
       setQuickEditPost(null);
-      toast.success("Scheduled post updated in place");
+      if (nextScheduledIso) {
+        markPostRecentlyMoved(savedPostId);
+        const [targetY, targetM] = savedDateStr.split("-").map(Number);
+        const targetMonthIdx = (targetM || 1) - 1;
+        const isDifferentMonth =
+          calendarScale === "month" &&
+          targetY !== undefined &&
+          (targetY !== calendarMonth.getUTCFullYear() ||
+            targetMonthIdx !== calendarMonth.getUTCMonth());
+        toast.success(`Updated & rescheduled to ${formatStudioDateTime(nextScheduledIso, studioTz)}`, {
+          action: isDifferentMonth
+            ? {
+                label: "View Month",
+                onClick: () => navigateCalendarMonth(targetY, targetMonthIdx),
+              }
+            : undefined,
+        });
+      } else {
+        toast.success("Scheduled post updated in place");
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not update post");
     } finally {
@@ -264,20 +541,16 @@ export function AutopilotQueueTab({
         data: { postId: post.id, scheduledFor: nextIso },
       });
       await onRefresh();
-      toast.success(`Rescheduled "${post.title}" to ${targetDateStr} at ${timePart}`);
+      markPostRecentlyMoved(post.id);
+      toast.success(
+        `Rescheduled "${post.title}" to ${formatStudioDateKeyLong(targetDateStr)} at ${timePart}`,
+      );
     } catch {
       toast.error("Could not reschedule post");
     } finally {
       setReschedulingPostId(null);
     }
   };
-
-  const [calendarMonth, setCalendarMonth] = useState(() => {
-    const todayParts = getStudioDateKey(new Date(), studioTz).split("-");
-    const y = Number(todayParts[0]) || new Date().getUTCFullYear();
-    const m = (Number(todayParts[1]) || new Date().getUTCMonth() + 1) - 1;
-    return new Date(Date.UTC(y, m, 1, 12, 0, 0));
-  });
 
   const queuedPosts = [...posts]
     .filter(
@@ -522,22 +795,77 @@ export function AutopilotQueueTab({
   const month = calendarMonth.getUTCMonth();
   const firstDayOfWeek = (new Date(Date.UTC(year, month, 1, 12, 0, 0)).getUTCDay() + 6) % 7; // Mon = 0
   const daysInMonth = new Date(Date.UTC(year, month + 1, 0, 12, 0, 0)).getUTCDate();
-  const calendarCells: Array<{ dateStr: string; dayNumber: number; weekday: number } | null> = [];
-  for (let i = 0; i < firstDayOfWeek; i++) calendarCells.push(null);
-  for (let d = 1; d <= daysInMonth; d++) {
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const dt = new Date(Date.UTC(year, month, d, 12, 0, 0));
+  const prevMonthDays = new Date(Date.UTC(year, month, 0, 12, 0, 0)).getUTCDate();
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const calendarCells: Array<{
+    dateStr: string;
+    dayNumber: number;
+    weekday: number;
+    isOutsideMonth: boolean;
+    outsideMonthPrefix?: string;
+    cellYear: number;
+    cellMonth: number;
+  }> = [];
+
+  for (let i = firstDayOfWeek - 1; i >= 0; i--) {
+    const dt = new Date(Date.UTC(year, month - 1, prevMonthDays - i, 12, 0, 0));
+    const cy = dt.getUTCFullYear();
+    const cm = dt.getUTCMonth();
+    const cd = dt.getUTCDate();
     calendarCells.push({
-      dateStr: `${year}-${pad(month + 1)}-${pad(d)}`,
-      dayNumber: d,
+      dateStr: `${cy}-${pad2(cm + 1)}-${pad2(cd)}`,
+      dayNumber: cd,
       weekday: dt.getUTCDay(),
+      isOutsideMonth: true,
+      outsideMonthPrefix:
+        i === 0
+          ? new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short" }).format(dt)
+          : undefined,
+      cellYear: cy,
+      cellMonth: cm,
     });
   }
 
-  const todayStr = getStudioDateKey(new Date(), studioTz);
-  const [todayY, todayM] = todayStr.split("-").map(Number);
+  for (let d = 1; d <= daysInMonth; d++) {
+    const dt = new Date(Date.UTC(year, month, d, 12, 0, 0));
+    calendarCells.push({
+      dateStr: `${year}-${pad2(month + 1)}-${pad2(d)}`,
+      dayNumber: d,
+      weekday: dt.getUTCDay(),
+      isOutsideMonth: false,
+      cellYear: year,
+      cellMonth: month,
+    });
+  }
+
+  const trailingCount = (7 - (calendarCells.length % 7)) % 7;
+  for (let d = 1; d <= trailingCount; d++) {
+    const dt = new Date(Date.UTC(year, month + 1, d, 12, 0, 0));
+    const cy = dt.getUTCFullYear();
+    const cm = dt.getUTCMonth();
+    const cd = dt.getUTCDate();
+    calendarCells.push({
+      dateStr: `${cy}-${pad2(cm + 1)}-${pad2(cd)}`,
+      dayNumber: cd,
+      weekday: dt.getUTCDay(),
+      isOutsideMonth: true,
+      outsideMonthPrefix:
+        d === 1
+          ? new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short" }).format(dt)
+          : undefined,
+      cellYear: cy,
+      cellMonth: cm,
+    });
+  }
+
   const isCurrentMonth =
     year === todayY && month === (todayM ? todayM - 1 : new Date().getUTCMonth());
+  const canSwipePrev = canSwipePrevForPeriod(calendarScale, calendarMonth, weekOffset, todayStr);
+  const draggingPost = draggingCalendarPostId
+    ? posts.find((p) => p.id === draggingCalendarPostId) ?? null
+    : null;
+  const calendarPeriodKey =
+    calendarScale === "week" ? `week-${weekOffset}` : `month-${year}-${month}`;
 
   const getCalendarDateForPost = (p: SocialPostRecord) =>
     p.status === "posted" || p.reviewStatus === "published"
@@ -1283,465 +1611,672 @@ export function AutopilotQueueTab({
       </section>
 
       {/* ====================================================================
-          3. WEEK / MONTH CADENCE CALENDAR (FIXED GRIDCELL D&D)
+          3. WEEK / MONTH CADENCE CALENDAR (MOTION CROSS-MONTH D&D)
           ==================================================================== */}
-      <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <IconCalendar className="size-4.5 text-violet-300" />
-            <div>
-              <h3 className="text-sm font-semibold text-foreground sm:text-base">
-                {calendarScale === "week"
-                  ? `${weekDays[0]?.shortLabel} — ${weekDays[6]?.shortLabel}`
-                  : new Intl.DateTimeFormat("en-US", {
-                      timeZone: "UTC",
-                      month: "long",
-                      year: "numeric",
-                    }).format(calendarMonth)}
-              </h3>
-              <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-xs bg-primary" /> Scheduled
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-xs bg-emerald-400" /> Posted
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-xs bg-amber-400" /> In Review
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-xs bg-rose-400" /> Failed
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-full border border-violet-400 bg-violet-400/35" />{" "}
-                  Open cadence slot
-                </span>
+      <MotionConfig reducedMotion="user">
+        <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <IconCalendar className="size-4.5 text-violet-300" />
+              <div>
+                <div className="overflow-hidden">
+                  <motion.h3
+                    key={calendarPeriodKey}
+                    initial={{ x: calendarDirection >= 0 ? 14 : -14, opacity: 0 }}
+                    animate={{ x: 0, opacity: 1 }}
+                    transition={CALENDAR_SLIDE_TRANSITION}
+                    className="text-sm font-semibold text-foreground sm:text-base"
+                  >
+                    {calendarScale === "week"
+                      ? `${weekDays[0]?.shortLabel} — ${weekDays[6]?.shortLabel}`
+                      : new Intl.DateTimeFormat("en-US", {
+                          timeZone: "UTC",
+                          month: "long",
+                          year: "numeric",
+                        }).format(calendarMonth)}
+                  </motion.h3>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block size-2 rounded-xs bg-primary" /> Scheduled
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block size-2 rounded-xs bg-emerald-400" /> Posted
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block size-2 rounded-xs bg-amber-400" /> In Review
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block size-2 rounded-xs bg-rose-400" /> Failed
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="inline-block size-2 rounded-full border border-violet-400 bg-violet-400/35" />{" "}
+                    Open cadence slot
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {/* Month | Week Toggle */}
+              <div className="inline-flex rounded-lg border border-border/75 bg-background/70 p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setCalendarScale("month")}
+                  className={cn(
+                    "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                    calendarScale === "month"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  Month
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCalendarScale("week")}
+                  className={cn(
+                    "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                    calendarScale === "week"
+                      ? "bg-primary text-primary-foreground"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  Week
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  aria-label={calendarScale === "week" ? "Previous week" : "Previous month"}
+                  className={cn(
+                    edgeSwipeDirection === "prev" &&
+                      "border-primary bg-primary/25 text-violet-200 ring-2 ring-primary/50",
+                  )}
+                  onDragOver={(e) => {
+                    if (draggingCalendarPostId && canSwipePrev) {
+                      e.preventDefault();
+                      startEdgeSwipe("prev");
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      stopEdgeSwipe();
+                    }
+                  }}
+                  onClick={() => stepCalendarPeriod("prev")}
+                >
+                  <IconChevronLeft className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={calendarScale === "week" ? weekOffset === 0 : isCurrentMonth}
+                  onClick={() => {
+                    setSelectedDateStr(null);
+                    if (calendarScale === "week") {
+                      setCalendarDirection(weekOffset > 0 ? -1 : 1);
+                      setWeekOffset(0);
+                    } else {
+                      navigateCalendarMonth(
+                        todayY || new Date().getUTCFullYear(),
+                        (todayM || 1) - 1,
+                      );
+                    }
+                  }}
+                >
+                  Today
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="outline"
+                  aria-label={calendarScale === "week" ? "Next week" : "Next month"}
+                  className={cn(
+                    edgeSwipeDirection === "next" &&
+                      "border-primary bg-primary/25 text-violet-200 ring-2 ring-primary/50",
+                  )}
+                  onDragOver={(e) => {
+                    if (draggingCalendarPostId) {
+                      e.preventDefault();
+                      startEdgeSwipe("next");
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      stopEdgeSwipe();
+                    }
+                  }}
+                  onClick={() => stepCalendarPeriod("next")}
+                >
+                  <IconChevronRight className="size-4" />
+                </Button>
               </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Month | Week Toggle */}
-            <div className="inline-flex rounded-lg border border-border/75 bg-background/70 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setCalendarScale("month")}
-                className={cn(
-                  "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
-                  calendarScale === "month"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
+          {/* Active Drag Banner */}
+          <AnimatePresence initial={false}>
+            {draggingCalendarPostId ? (
+              <motion.div
+                key="drag-banner"
+                initial={{ opacity: 0, y: -6, height: 0 }}
+                animate={{ opacity: 1, y: 0, height: "auto" }}
+                exit={{ opacity: 0, y: -6, height: 0 }}
+                transition={EDGE_RAIL_SPRING}
+                className="overflow-hidden"
               >
-                Month
-              </button>
-              <button
-                type="button"
-                onClick={() => setCalendarScale("week")}
-                className={cn(
-                  "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
-                  calendarScale === "week"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                Week
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1">
-              <Button
-                size="icon-sm"
-                variant="outline"
-                aria-label={calendarScale === "week" ? "Previous week" : "Previous month"}
-                onClick={() => {
-                  setSelectedDateStr(null);
-                  if (calendarScale === "week") {
-                    setWeekOffset((w) => w - 1);
-                  } else {
-                    setCalendarMonth(new Date(Date.UTC(year, month - 1, 1, 12, 0, 0)));
-                  }
-                }}
-              >
-                <IconChevronLeft className="size-4" />
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={calendarScale === "week" ? weekOffset === 0 : isCurrentMonth}
-                onClick={() => {
-                  setSelectedDateStr(null);
-                  if (calendarScale === "week") {
-                    setWeekOffset(0);
-                  } else {
-                    setCalendarMonth(
-                      new Date(
-                        Date.UTC(
-                          todayY || new Date().getUTCFullYear(),
-                          (todayM || 1) - 1,
-                          1,
-                          12,
-                          0,
-                          0,
-                        ),
-                      ),
-                    );
-                  }
-                }}
-              >
-                Today
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="outline"
-                aria-label={calendarScale === "week" ? "Next week" : "Next month"}
-                onClick={() => {
-                  setSelectedDateStr(null);
-                  if (calendarScale === "week") {
-                    setWeekOffset((w) => w + 1);
-                  } else {
-                    setCalendarMonth(new Date(Date.UTC(year, month + 1, 1, 12, 0, 0)));
-                  }
-                }}
-              >
-                <IconChevronRight className="size-4" />
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        {calendarScale === "week" ? (
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-7">
-            {weekDays.map((day) => {
-              const dayPosts = getPostsForDate(day.dateStr);
-              const isToday = day.dateStr === todayStr;
-              const isPast = day.dateStr < todayStr;
-              const isCadenceDay = cadenceDays.includes(day.weekday);
-
-              return (
-                <div
-                  key={day.dateStr}
-                  role="gridcell"
-                  onDragOver={(e) => {
-                    if (draggingCalendarPostId && !isPast) {
-                      e.preventDefault();
-                      setDragOverDateStr(day.dateStr);
-                    }
-                  }}
-                  onDragLeave={() => {
-                    if (dragOverDateStr === day.dateStr) setDragOverDateStr(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const droppedId =
-                      draggingCalendarPostId || e.dataTransfer.getData("text/plain");
-                    setDraggingCalendarPostId(null);
-                    setDragOverDateStr(null);
-                    if (droppedId) safeDropOnDate(droppedId, day.dateStr);
-                  }}
-                  className={cn(
-                    "flex min-h-48 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
-                    dragOverDateStr === day.dateStr
-                      ? "border-primary bg-primary/20 ring-2 ring-primary/50"
-                      : isToday
-                        ? "border-primary/65 bg-primary/10"
-                        : isCadenceDay && !isPast
-                          ? "border-border/80 bg-background/60"
-                          : "border-border/55 bg-background/35",
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-1 border-b border-border/50 pb-1.5">
-                    <span
-                      className={cn(
-                        "text-xs font-semibold",
-                        isToday ? "text-violet-200" : "text-foreground/85",
-                      )}
-                    >
-                      {day.shortLabel}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/45 bg-primary/14 px-3 py-2 text-xs text-violet-100">
+                  <span className="inline-flex min-w-0 items-center gap-2">
+                    <IconGripVertical className="size-3.5 shrink-0 text-violet-300" />
+                    <span className="truncate">
+                      Moving <strong className="text-white">“{draggingPost?.title ?? "post"}”</strong>{" "}
+                      — drag to the left or right edge to switch{" "}
+                      {calendarScale === "week" ? "week" : "month"}, or drop on any future day.
                     </span>
-                    {isCadenceDay && !isPast && dayPosts.length === 0 ? (
-                      <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-200">
-                        Open
-                      </span>
-                    ) : null}
-                  </div>
+                  </span>
+                </div>
+              </motion.div>
+            ) : null}
+          </AnimatePresence>
 
-                  {dayPosts.length === 0 ? (
-                    <div className="flex flex-1 items-center justify-center text-[0.7rem] text-muted-foreground/60">
-                      {isPast ? "—" : isCadenceDay ? "Open slot" : "No drops"}
+          <div className="relative">
+            {/* Left & Right Edge-Swipe Rails (shown while dragging a post) */}
+            <AnimatePresence>
+              {draggingCalendarPostId ? (
+                <>
+                  <motion.div
+                    key="edge-rail-prev"
+                    data-testid="calendar-drag-prev-edge"
+                    aria-label={
+                      calendarScale === "week"
+                        ? "Drag here for previous week"
+                        : "Drag here for previous month"
+                    }
+                    aria-disabled={!canSwipePrev}
+                    initial={{ opacity: 0, x: -14 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: -14 }}
+                    transition={EDGE_RAIL_SPRING}
+                    onDragOver={(e) => {
+                      if (!canSwipePrev) return;
+                      e.preventDefault();
+                      startEdgeSwipe("prev");
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        stopEdgeSwipe();
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      clearCalendarDragState();
+                    }}
+                    className={cn(
+                      "absolute inset-y-0 -left-3 z-20 flex w-11 flex-col items-center justify-center gap-1 overflow-hidden rounded-l-xl border-2 border-dashed backdrop-blur-sm transition-colors sm:w-12",
+                      !canSwipePrev
+                        ? "cursor-not-allowed border-border/50 bg-background/55 text-muted-foreground/45"
+                        : edgeSwipeDirection === "prev"
+                          ? "border-primary bg-primary/20 text-violet-100 shadow-lg shadow-primary/25"
+                          : "border-primary/45 bg-background/75 text-violet-200/85 hover:border-primary/75",
+                    )}
+                  >
+                    {edgeSwipeDirection === "prev" && canSwipePrev ? (
+                      <motion.div
+                        key={`prev-charge-${edgeSwipeChargeKey}`}
+                        initial={{ scaleY: 0 }}
+                        animate={{ scaleY: 1 }}
+                        transition={{ duration: edgeSwipeDurationMs / 1000, ease: "linear" }}
+                        className="pointer-events-none absolute inset-0 origin-bottom bg-primary/30"
+                      />
+                    ) : null}
+                    <motion.span
+                      className="relative z-10"
+                      animate={
+                        edgeSwipeDirection === "prev" && canSwipePrev
+                          ? { x: [0, -3, 0] }
+                          : { x: 0 }
+                      }
+                      transition={{ duration: 0.45, repeat: Infinity, ease: "easeInOut" }}
+                    >
+                      <IconChevronLeft className="size-5" />
+                    </motion.span>
+                    <span className="relative z-10 text-[0.6rem] font-semibold uppercase tracking-wider">
+                      {!canSwipePrev ? "Past" : "Prev"}
+                    </span>
+                  </motion.div>
+
+                  <motion.div
+                    key="edge-rail-next"
+                    data-testid="calendar-drag-next-edge"
+                    aria-label={
+                      calendarScale === "week"
+                        ? "Drag here for next week"
+                        : "Drag here for next month"
+                    }
+                    initial={{ opacity: 0, x: 14 }}
+                    animate={{ opacity: 1, x: 0 }}
+                    exit={{ opacity: 0, x: 14 }}
+                    transition={EDGE_RAIL_SPRING}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      startEdgeSwipe("next");
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        stopEdgeSwipe();
+                      }
+                    }}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      clearCalendarDragState();
+                    }}
+                    className={cn(
+                      "absolute inset-y-0 -right-3 z-20 flex w-11 flex-col items-center justify-center gap-1 overflow-hidden rounded-r-xl border-2 border-dashed backdrop-blur-sm transition-colors sm:w-12",
+                      edgeSwipeDirection === "next"
+                        ? "border-primary bg-primary/20 text-violet-100 shadow-lg shadow-primary/25"
+                        : "border-primary/45 bg-background/75 text-violet-200/85 hover:border-primary/75",
+                    )}
+                  >
+                    {edgeSwipeDirection === "next" ? (
+                      <motion.div
+                        key={`next-charge-${edgeSwipeChargeKey}`}
+                        initial={{ scaleY: 0 }}
+                        animate={{ scaleY: 1 }}
+                        transition={{ duration: edgeSwipeDurationMs / 1000, ease: "linear" }}
+                        className="pointer-events-none absolute inset-0 origin-bottom bg-primary/30"
+                      />
+                    ) : null}
+                    <motion.span
+                      className="relative z-10"
+                      animate={
+                        edgeSwipeDirection === "next" ? { x: [0, 3, 0] } : { x: 0 }
+                      }
+                      transition={{ duration: 0.45, repeat: Infinity, ease: "easeInOut" }}
+                    >
+                      <IconChevronRight className="size-5" />
+                    </motion.span>
+                    <span className="relative z-10 text-[0.6rem] font-semibold uppercase tracking-wider">
+                      Next
+                    </span>
+                  </motion.div>
+                </>
+              ) : null}
+            </AnimatePresence>
+
+            <div className="overflow-hidden">
+              <AnimatePresence mode="popLayout" initial={false} custom={calendarDirection}>
+                {calendarScale === "week" ? (
+                  <motion.div
+                    key={calendarPeriodKey}
+                    custom={calendarDirection}
+                    variants={calendarGridVariants}
+                    initial="enter"
+                    animate="center"
+                    exit="exit"
+                    transition={CALENDAR_SLIDE_TRANSITION}
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-7"
+                  >
+                    {weekDays.map((day) => {
+                      const dayPosts = getPostsForDate(day.dateStr);
+                      const isToday = day.dateStr === todayStr;
+                      const isPast = day.dateStr < todayStr;
+                      const isCadenceDay = cadenceDays.includes(day.weekday);
+
+                      return (
+                        <div
+                          key={day.dateStr}
+                          role="gridcell"
+                          onDragOver={(e) => {
+                            if (draggingCalendarPostId && !isPast) {
+                              e.preventDefault();
+                              stopEdgeSwipe();
+                              setDragOverDateStr(day.dateStr);
+                            }
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverDateStr === day.dateStr) setDragOverDateStr(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const droppedId =
+                              draggingCalendarPostIdRef.current ||
+                              draggingCalendarPostId ||
+                              e.dataTransfer?.getData("text/plain");
+                            clearCalendarDragState();
+                            if (droppedId) safeDropOnDate(droppedId, day.dateStr);
+                          }}
+                          className={cn(
+                            "flex min-h-48 flex-col gap-2 rounded-lg border p-2.5 transition-colors",
+                            dragOverDateStr === day.dateStr
+                              ? "border-primary bg-primary/20 ring-2 ring-primary/50"
+                              : isToday
+                                ? "border-primary/65 bg-primary/10"
+                                : isCadenceDay && !isPast
+                                  ? "border-border/80 bg-background/60"
+                                  : "border-border/55 bg-background/35",
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-1 border-b border-border/50 pb-1.5">
+                            <span
+                              className={cn(
+                                "text-xs font-semibold",
+                                isToday ? "text-violet-200" : "text-foreground/85",
+                              )}
+                            >
+                              {day.shortLabel}
+                            </span>
+                            {isCadenceDay && !isPast && dayPosts.length === 0 ? (
+                              <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-200">
+                                Open
+                              </span>
+                            ) : null}
+                          </div>
+
+                          {dayPosts.length === 0 ? (
+                            <div className="flex flex-1 items-center justify-center text-[0.7rem] text-muted-foreground/60">
+                              {isPast ? "—" : isCadenceDay ? "Open slot" : "No drops"}
+                            </div>
+                          ) : (
+                            <div className="space-y-2">
+                              {dayPosts.map((p) => {
+                                const canDrag = p.status !== "posted";
+                                const failed = hasPostFailure(p);
+                                return (
+                                  <div
+                                    key={p.id}
+                                    draggable={canDrag}
+                                    onClick={() => openQuickEdit(p)}
+                                    onDragStart={(e) => {
+                                      if (!canDrag) return;
+                                      e.stopPropagation();
+                                      draggingCalendarPostIdRef.current = p.id;
+                                      setDraggingCalendarPostId(p.id);
+                                      if (e.dataTransfer) {
+                                        e.dataTransfer.effectAllowed = "move";
+                                        e.dataTransfer.setData("text/plain", p.id);
+                                      }
+                                    }}
+                                    onDragEnd={() => clearCalendarDragState()}
+                                    className={cn(
+                                      "group cursor-pointer overflow-hidden rounded-lg border bg-card/85 transition-all hover:border-primary/60",
+                                      canDrag && "cursor-grab active:cursor-grabbing",
+                                      draggingCalendarPostId === p.id && "opacity-45",
+                                      recentlyMovedPostId === p.id &&
+                                        "ring-2 ring-primary/80 shadow-[0_0_16px_oklch(0.6_0.25_293/0.45)]",
+                                      failed
+                                        ? "border-rose-500/55 bg-rose-500/10"
+                                        : p.status === "posted"
+                                          ? "border-emerald-500/40"
+                                          : "border-border/75",
+                                    )}
+                                  >
+                                    {p.thumbnailUrl ? (
+                                      <div className="relative aspect-[4/3] w-full overflow-hidden bg-black">
+                                        <img
+                                          src={p.thumbnailUrl}
+                                          alt={p.title}
+                                          loading="lazy"
+                                          className="size-full object-cover"
+                                        />
+                                        {failed ? (
+                                          <span className="absolute top-1 right-1 rounded bg-rose-600/90 px-1 py-0.5 text-[0.6rem] font-semibold text-white">
+                                            Failed
+                                          </span>
+                                        ) : null}
+                                      </div>
+                                    ) : null}
+                                    <div className="space-y-1 p-2">
+                                      <p className="line-clamp-2 text-[0.7rem] font-medium leading-tight text-foreground">
+                                        {p.title}
+                                      </p>
+                                      <div className="flex items-center justify-between gap-1 text-[0.65rem] text-muted-foreground">
+                                        <span className="font-mono">
+                                          {formatStudioDateTime(
+                                            getCalendarDateForPost(p),
+                                            studioTz,
+                                          )
+                                            .split(",")
+                                            .pop()
+                                            ?.trim()}
+                                        </span>
+                                        {canDrag ? (
+                                          <IconGripVertical className="size-3 opacity-50 group-hover:opacity-100" />
+                                        ) : null}
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </motion.div>
+                ) : (
+                  <motion.div
+                    key={calendarPeriodKey}
+                    custom={calendarDirection}
+                    variants={calendarGridVariants}
+                    initial="enter"
+                    animate="center"
+                    exit="exit"
+                    transition={CALENDAR_SLIDE_TRANSITION}
+                    className="space-y-2"
+                  >
+                    <div className="grid grid-cols-7 border-b border-border/60 pb-1.5 text-center text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                      {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
+                        <div key={d}>{d}</div>
+                      ))}
                     </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {dayPosts.map((p) => {
-                        const canDrag = p.status !== "posted";
-                        const failed = hasPostFailure(p);
+
+                    <div role="grid" className="grid grid-cols-7 gap-1">
+                      {calendarCells.map((cell) => {
+                        const dayPosts = getPostsForDate(cell.dateStr);
+                        const isToday = cell.dateStr === todayStr;
+                        const isPast = cell.dateStr < todayStr;
+                        const isCadenceDay = !cell.isOutsideMonth && cadenceDays.includes(cell.weekday);
+                        const isSelected = selectedDateStr === cell.dateStr;
+                        const formattedDayLabel = new Intl.DateTimeFormat("en-US", {
+                          timeZone: "UTC",
+                          weekday: "long",
+                          month: "long",
+                          day: "numeric",
+                        }).format(new Date(`${cell.dateStr}T12:00:00Z`));
+                        const dayAriaLabel = `${formattedDayLabel} — ${
+                          dayPosts.length > 0
+                            ? `${dayPosts.length} post${dayPosts.length > 1 ? "s" : ""}`
+                            : isCadenceDay && !isPast
+                              ? "open cadence slot"
+                              : "no posts"
+                        }`;
+
                         return (
                           <div
-                            key={p.id}
-                            draggable={canDrag}
-                            onClick={() => openQuickEdit(p)}
-                            onDragStart={(e) => {
-                              if (!canDrag) return;
-                              e.stopPropagation();
-                              setDraggingCalendarPostId(p.id);
-                              e.dataTransfer.setData("text/plain", p.id);
+                            key={cell.dateStr}
+                            role="gridcell"
+                            data-date={cell.dateStr}
+                            onDragOver={(e) => {
+                              if (draggingCalendarPostId && !isPast) {
+                                e.preventDefault();
+                                stopEdgeSwipe();
+                                setDragOverDateStr(cell.dateStr);
+                              }
                             }}
-                            onDragEnd={() => {
-                              setDraggingCalendarPostId(null);
-                              setDragOverDateStr(null);
+                            onDragLeave={() => {
+                              if (dragOverDateStr === cell.dateStr) setDragOverDateStr(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const droppedId =
+                                draggingCalendarPostIdRef.current ||
+                                draggingCalendarPostId ||
+                                e.dataTransfer?.getData("text/plain");
+                              clearCalendarDragState();
+                              if (droppedId) {
+                                if (cell.isOutsideMonth && !isPast) {
+                                  navigateCalendarMonth(cell.cellYear, cell.cellMonth);
+                                }
+                                safeDropOnDate(droppedId, cell.dateStr);
+                              }
                             }}
                             className={cn(
-                              "group cursor-pointer overflow-hidden rounded-lg border bg-card/85 transition-all hover:border-primary/60",
-                              canDrag && "cursor-grab active:cursor-grabbing",
-                              draggingCalendarPostId === p.id && "opacity-45",
-                              failed
-                                ? "border-rose-500/55 bg-rose-500/10"
-                                : p.status === "posted"
-                                  ? "border-emerald-500/40"
-                                  : "border-border/75",
+                              "flex min-h-14 flex-col justify-between rounded-lg border p-1.5 text-left transition-colors sm:min-h-24",
+                              dragOverDateStr === cell.dateStr
+                                ? "border-primary bg-primary/25 ring-2 ring-primary/60"
+                                : isSelected
+                                  ? "border-primary/75 bg-primary/16"
+                                  : isToday
+                                    ? "border-primary/60 bg-primary/10"
+                                    : cell.isOutsideMonth
+                                      ? "border-border/30 bg-background/15 opacity-60 hover:opacity-85"
+                                      : isCadenceDay && !isPast
+                                        ? "border-border/75 bg-background/60 hover:border-border"
+                                        : "border-border/45 bg-background/30 hover:border-border/75",
                             )}
                           >
-                            {p.thumbnailUrl ? (
-                              <div className="relative aspect-[4/3] w-full overflow-hidden bg-black">
-                                <img
-                                  src={p.thumbnailUrl}
-                                  alt={p.title}
-                                  loading="lazy"
-                                  className="size-full object-cover"
-                                />
-                                {failed ? (
-                                  <span className="absolute top-1 right-1 rounded bg-rose-600/90 px-1 py-0.5 text-[0.6rem] font-semibold text-white">
-                                    Failed
+                            <button
+                              type="button"
+                              aria-label={dayAriaLabel}
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                if (cell.isOutsideMonth) {
+                                  navigateCalendarMonth(cell.cellYear, cell.cellMonth);
+                                  setSelectedDateStr(cell.dateStr);
+                                  return;
+                                }
+                                setSelectedDateStr((prev) =>
+                                  prev === cell.dateStr ? null : cell.dateStr,
+                                );
+                              }}
+                              className="flex w-full cursor-pointer items-center justify-between gap-1 rounded focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                            >
+                              <span
+                                className={cn(
+                                  "font-mono text-xs font-semibold tabular-nums",
+                                  isToday
+                                    ? "text-violet-300"
+                                    : isPast || cell.isOutsideMonth
+                                      ? "text-muted-foreground/60"
+                                      : "text-muted-foreground",
+                                )}
+                              >
+                                {cell.outsideMonthPrefix
+                                  ? `${cell.outsideMonthPrefix} ${cell.dayNumber}`
+                                  : cell.dayNumber}
+                              </span>
+                              {isCadenceDay && !isPast && dayPosts.length === 0 ? (
+                                <>
+                                  <span
+                                    aria-hidden="true"
+                                    className="size-2 rounded-full border border-violet-400 bg-violet-400/35 sm:hidden"
+                                  />
+                                  <span className="hidden rounded border border-primary/35 bg-primary/14 px-1 text-[0.625rem] font-medium text-violet-200 sm:inline">
+                                    Open
+                                  </span>
+                                </>
+                              ) : null}
+                            </button>
+
+                            {/* Mobile compact dots */}
+                            {dayPosts.length > 0 ? (
+                              <div className="mt-1 flex flex-wrap items-center gap-1 sm:hidden">
+                                {dayPosts.slice(0, 3).map((p) => (
+                                  <span
+                                    key={p.id}
+                                    className={cn(
+                                      "size-2 rounded-full",
+                                      hasPostFailure(p)
+                                        ? "bg-rose-400"
+                                        : p.status === "posted"
+                                          ? "bg-emerald-400"
+                                          : p.reviewStatus === "approved"
+                                            ? "bg-violet-400"
+                                            : "bg-amber-400",
+                                    )}
+                                  />
+                                ))}
+                                {dayPosts.length > 3 ? (
+                                  <span className="text-[0.65rem] text-muted-foreground">
+                                    +{dayPosts.length - 3}
                                   </span>
                                 ) : null}
                               </div>
                             ) : null}
-                            <div className="space-y-1 p-2">
-                              <p className="line-clamp-2 text-[0.7rem] font-medium leading-tight text-foreground">
-                                {p.title}
-                              </p>
-                              <div className="flex items-center justify-between gap-1 text-[0.65rem] text-muted-foreground">
-                                <span className="font-mono">
-                                  {formatStudioDateTime(
-                                    getCalendarDateForPost(p),
-                                    studioTz,
-                                  ).split(",").pop()?.trim()}
-                                </span>
-                                {canDrag ? (
-                                  <IconGripVertical className="size-3 opacity-50 group-hover:opacity-100" />
-                                ) : null}
-                              </div>
+
+                            {/* Desktop / tablet title pills (valid sibling draggable divs!) */}
+                            <div className="mt-1 hidden w-full space-y-1 sm:block">
+                              {dayPosts.slice(0, 2).map((p) => {
+                                const canDrag = p.status !== "posted";
+                                const failed = hasPostFailure(p);
+                                return (
+                                  <div
+                                    key={p.id}
+                                    draggable={canDrag}
+                                    onClick={() => openQuickEdit(p)}
+                                    onDragStart={(e) => {
+                                      if (!canDrag) return;
+                                      e.stopPropagation();
+                                      draggingCalendarPostIdRef.current = p.id;
+                                      setDraggingCalendarPostId(p.id);
+                                      if (e.dataTransfer) {
+                                        e.dataTransfer.effectAllowed = "move";
+                                        e.dataTransfer.setData("text/plain", p.id);
+                                      }
+                                    }}
+                                    onDragEnd={() => clearCalendarDragState()}
+                                    title={
+                                      canDrag
+                                        ? `${p.title} (click to inspect or drag to reschedule)`
+                                        : p.title
+                                    }
+                                    className={cn(
+                                      "flex items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[0.6875rem] font-medium transition-all",
+                                      canDrag
+                                        ? "cursor-grab active:cursor-grabbing"
+                                        : "cursor-pointer",
+                                      draggingCalendarPostId === p.id && "opacity-45",
+                                      recentlyMovedPostId === p.id &&
+                                        "ring-2 ring-primary/80 shadow-[0_0_16px_oklch(0.6_0.25_293/0.45)]",
+                                      failed
+                                        ? "border-rose-500/50 bg-rose-500/18 text-rose-200"
+                                        : p.status === "posted"
+                                          ? "border-emerald-500/40 bg-emerald-500/14 text-emerald-200"
+                                          : p.reviewStatus === "approved"
+                                            ? "border-primary/45 bg-primary/18 text-foreground"
+                                            : "border-amber-500/40 bg-amber-500/14 text-amber-200",
+                                    )}
+                                  >
+                                    {canDrag ? (
+                                      <IconGripVertical className="size-2.5 shrink-0 opacity-60" />
+                                    ) : null}
+                                    <span className="truncate">{p.title}</span>
+                                  </div>
+                                );
+                              })}
+                              {dayPosts.length > 2 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedDateStr(cell.dateStr)}
+                                  className="block cursor-pointer text-[0.65rem] text-muted-foreground hover:text-foreground"
+                                >
+                                  +{dayPosts.length - 2} more
+                                </button>
+                              ) : null}
                             </div>
                           </div>
                         );
                       })}
                     </div>
-                  )}
-                </div>
-              );
-            })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
           </div>
-        ) : (
-          <>
-            <div className="grid grid-cols-7 border-b border-border/60 pb-1.5 text-center text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              {["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].map((d) => (
-                <div key={d}>{d}</div>
-              ))}
-            </div>
 
-            <div role="grid" className="grid grid-cols-7 gap-1">
-              {calendarCells.map((cell, idx) => {
-                if (!cell) {
-                  return (
-                    <div
-                      key={`e-${idx}`}
-                      className="min-h-14 rounded-lg bg-background/15 sm:min-h-24"
-                    />
-                  );
-                }
-
-                const dayPosts = getPostsForDate(cell.dateStr);
-                const isToday = cell.dateStr === todayStr;
-                const isPast = cell.dateStr < todayStr;
-                const isCadenceDay = cadenceDays.includes(cell.weekday);
-                const isSelected = selectedDateStr === cell.dateStr;
-                const formattedDayLabel = new Intl.DateTimeFormat("en-US", {
-                  timeZone: "UTC",
-                  weekday: "long",
-                  month: "long",
-                  day: "numeric",
-                }).format(new Date(`${cell.dateStr}T12:00:00Z`));
-                const dayAriaLabel = `${formattedDayLabel} — ${
-                  dayPosts.length > 0
-                    ? `${dayPosts.length} post${dayPosts.length > 1 ? "s" : ""}`
-                    : isCadenceDay && !isPast
-                      ? "open cadence slot"
-                      : "no posts"
-                }`;
-
-                return (
-                  <div
-                    key={cell.dateStr}
-                    role="gridcell"
-                    onDragOver={(e) => {
-                      if (draggingCalendarPostId && !isPast) {
-                        e.preventDefault();
-                        setDragOverDateStr(cell.dateStr);
-                      }
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverDateStr === cell.dateStr) setDragOverDateStr(null);
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const droppedId =
-                        draggingCalendarPostId || e.dataTransfer.getData("text/plain");
-                      setDraggingCalendarPostId(null);
-                      setDragOverDateStr(null);
-                      if (droppedId) {
-                        safeDropOnDate(droppedId, cell.dateStr);
-                      }
-                    }}
-                    className={cn(
-                      "flex min-h-14 flex-col justify-between rounded-lg border p-1.5 text-left transition-colors sm:min-h-24",
-                      dragOverDateStr === cell.dateStr
-                        ? "border-primary bg-primary/25 ring-2 ring-primary/60"
-                        : isSelected
-                          ? "border-primary/75 bg-primary/16"
-                          : isToday
-                            ? "border-primary/60 bg-primary/10"
-                            : isCadenceDay && !isPast
-                              ? "border-border/75 bg-background/60 hover:border-border"
-                              : "border-border/45 bg-background/30 hover:border-border/75",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      aria-label={dayAriaLabel}
-                      aria-pressed={isSelected}
-                      onClick={() =>
-                        setSelectedDateStr((prev) =>
-                          prev === cell.dateStr ? null : cell.dateStr,
-                        )
-                      }
-                      className="flex w-full cursor-pointer items-center justify-between gap-1 rounded focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                    >
-                      <span
-                        className={cn(
-                          "font-mono text-xs font-semibold tabular-nums",
-                          isToday
-                            ? "text-violet-300"
-                            : isPast
-                              ? "text-muted-foreground/60"
-                              : "text-muted-foreground",
-                        )}
-                      >
-                        {cell.dayNumber}
-                      </span>
-                      {isCadenceDay && !isPast && dayPosts.length === 0 ? (
-                        <>
-                          <span
-                            aria-hidden="true"
-                            className="size-2 rounded-full border border-violet-400 bg-violet-400/35 sm:hidden"
-                          />
-                          <span className="hidden rounded border border-primary/35 bg-primary/14 px-1 text-[0.625rem] font-medium text-violet-200 sm:inline">
-                            Open
-                          </span>
-                        </>
-                      ) : null}
-                    </button>
-
-                    {/* Mobile compact dots */}
-                    {dayPosts.length > 0 ? (
-                      <div className="mt-1 flex flex-wrap items-center gap-1 sm:hidden">
-                        {dayPosts.slice(0, 3).map((p) => (
-                          <span
-                            key={p.id}
-                            className={cn(
-                              "size-2 rounded-full",
-                              hasPostFailure(p)
-                                ? "bg-rose-400"
-                                : p.status === "posted"
-                                  ? "bg-emerald-400"
-                                  : p.reviewStatus === "approved"
-                                    ? "bg-violet-400"
-                                    : "bg-amber-400",
-                            )}
-                          />
-                        ))}
-                        {dayPosts.length > 3 ? (
-                          <span className="text-[0.65rem] text-muted-foreground">
-                            +{dayPosts.length - 3}
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {/* Desktop / tablet title pills (valid sibling draggable divs!) */}
-                    <div className="mt-1 hidden w-full space-y-1 sm:block">
-                      {dayPosts.slice(0, 2).map((p) => {
-                        const canDrag = p.status !== "posted";
-                        const failed = hasPostFailure(p);
-                        return (
-                          <div
-                            key={p.id}
-                            draggable={canDrag}
-                            onClick={() => openQuickEdit(p)}
-                            onDragStart={(e) => {
-                              if (!canDrag) return;
-                              e.stopPropagation();
-                              setDraggingCalendarPostId(p.id);
-                              e.dataTransfer.setData("text/plain", p.id);
-                            }}
-                            onDragEnd={() => {
-                              setDraggingCalendarPostId(null);
-                              setDragOverDateStr(null);
-                            }}
-                            title={
-                              canDrag
-                                ? `${p.title} (click to inspect or drag to reschedule)`
-                                : p.title
-                            }
-                            className={cn(
-                              "flex items-center gap-1 truncate rounded border px-1.5 py-0.5 text-[0.6875rem] font-medium transition-opacity",
-                              canDrag
-                                ? "cursor-grab active:cursor-grabbing"
-                                : "cursor-pointer",
-                              draggingCalendarPostId === p.id && "opacity-45",
-                              failed
-                                ? "border-rose-500/50 bg-rose-500/18 text-rose-200"
-                                : p.status === "posted"
-                                  ? "border-emerald-500/40 bg-emerald-500/14 text-emerald-200"
-                                  : p.reviewStatus === "approved"
-                                    ? "border-primary/45 bg-primary/18 text-foreground"
-                                    : "border-amber-500/40 bg-amber-500/14 text-amber-200",
-                            )}
-                          >
-                            {canDrag ? (
-                              <IconGripVertical className="size-2.5 shrink-0 opacity-60" />
-                            ) : null}
-                            <span className="truncate">{p.title}</span>
-                          </div>
-                        );
-                      })}
-                      {dayPosts.length > 2 ? (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedDateStr(cell.dateStr)}
-                          className="block cursor-pointer text-[0.65rem] text-muted-foreground hover:text-foreground"
-                        >
-                          +{dayPosts.length - 2} more
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        )}
-
-        {/* Actionable Selected Day Details Drawer (works on mobile & desktop) */}
+          {/* Actionable Selected Day Details Drawer (works on mobile & desktop) */}
         {selectedDateStr ? (
           <div className="space-y-2.5 border border-violet-400/35 bg-background/80 p-3.5">
             <div className="flex items-center justify-between gap-2">
@@ -1841,7 +2376,8 @@ export function AutopilotQueueTab({
             )}
           </div>
         ) : null}
-      </section>
+        </section>
+      </MotionConfig>
 
       {/* ====================================================================
           4. RECENTLY PUBLISHED (FULL WIDTH — WORKER JOBS MOVED TO HEADER PILL)
@@ -1981,7 +2517,7 @@ export function AutopilotQueueTab({
           <SheetHeader className="border-b border-border/70 px-5 py-4">
             <SheetTitle className="text-base font-semibold">Post Inspector</SheetTitle>
             <SheetDescription className="text-xs">
-              Edit title, caption, or hashtags inline without losing your scheduled slot. Press{" "}
+              Edit schedule, title, caption, or hashtags inline. Press{" "}
               <kbd className="rounded bg-muted px-1 py-0.5 font-mono text-[0.65rem]">⌘↵</kbd> to
               save.
             </SheetDescription>
@@ -2002,23 +2538,59 @@ export function AutopilotQueueTab({
                 </div>
               ) : null}
 
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/55 px-3 py-2 text-xs">
-                <span className="font-mono text-muted-foreground">
-                  {formatStudioDateTime(
-                    quickEditPost.scheduledFor || quickEditPost.postedAt,
-                    studioTz,
-                  )}
-                </span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => void handleShareReviewLink(quickEditPost)}
-                >
-                  <IconShare className="size-3.5" />
-                  <span>Share Review Link</span>
-                </Button>
-              </div>
+              {quickEditPost.status === "posted" ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/70 bg-background/55 px-3 py-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-emerald-300">
+                    <IconCheck className="size-3.5" />
+                    <span>
+                      Published{" "}
+                      {formatStudioDateTime(
+                        quickEditPost.postedAt || quickEditPost.scheduledFor,
+                        studioTz,
+                      )}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => void handleShareReviewLink(quickEditPost)}
+                  >
+                    <IconShare className="size-3.5" />
+                    <span>Share Review Link</span>
+                  </Button>
+                </div>
+              ) : (
+                <div className="space-y-2 rounded-lg border border-border/70 bg-background/55 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label
+                      htmlFor="inspector-date-trigger"
+                      className="text-xs font-medium text-muted-foreground"
+                    >
+                      Scheduled Date &amp; Time ({studioTz})
+                    </Label>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => void handleShareReviewLink(quickEditPost)}
+                    >
+                      <IconShare className="size-3.5" />
+                      <span>Share Review Link</span>
+                    </Button>
+                  </div>
+                  <ScheduleDatePicker
+                    idPrefix="inspector"
+                    dateStr={quickEditDateStr}
+                    timeStr={quickEditTimeStr}
+                    minDateStr={todayStr}
+                    studioTz={studioTz}
+                    onChangeDate={setQuickEditDateStr}
+                    onChangeTime={setQuickEditTimeStr}
+                    disabled={isSavingQuickEdit}
+                  />
+                </div>
+              )}
 
               <div className="space-y-1.5">
                 <Label htmlFor="inspector-title" className="text-xs text-muted-foreground">

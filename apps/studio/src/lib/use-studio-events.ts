@@ -1,4 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  getStudioBuildId,
+  isVersionSkewBuild,
+  notifyStudioUpdateAvailable,
+} from "#/lib/studio-version";
 
 export interface LiveUploadEvent {
   type: "upload.progress" | "upload.completed" | "upload.failed";
@@ -86,8 +91,23 @@ export function useStudioEvents(options: {
       return;
     }
 
-    source.addEventListener("connected", () => {
+    source.addEventListener("connected", (evt) => {
       if (!closed) setConnected(true);
+      try {
+        const rawData = (evt as MessageEvent).data;
+        if (typeof rawData === "string" && rawData) {
+          const parsed = JSON.parse(rawData) as { buildId?: unknown };
+          const serverBuildId =
+            typeof parsed.buildId === "string" && parsed.buildId.trim()
+              ? parsed.buildId.trim()
+              : null;
+          if (isVersionSkewBuild(getStudioBuildId(), serverBuildId)) {
+            notifyStudioUpdateAvailable("sse", serverBuildId);
+          }
+        }
+      } catch {
+        // Ignore malformed connected frames
+      }
     });
 
     source.addEventListener("job.progress", (evt) => {

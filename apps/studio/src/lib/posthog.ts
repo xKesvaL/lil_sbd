@@ -15,8 +15,13 @@ export interface StudioEventMap {
   studio_workspace_switched: { workspace_id: string };
   studio_workspace_created: { kind: string; default_mode: string };
   studio_pwa_installed: { outcome: string };
-  studio_pwa_update_available: { source: "service_worker" | "app_build" };
-  studio_pwa_update_applied: { source: "service_worker" | "app_build" | null };
+  studio_pwa_update_available: {
+    source: "service_worker" | "app_build" | "sse" | "server_fn";
+  };
+  studio_pwa_update_applied: {
+    source: "service_worker" | "app_build" | "sse" | "server_fn" | null;
+    automatic?: boolean;
+  };
   studio_command_palette_opened: { source: "keyboard" | "button" };
   studio_walkthrough_action: { action: "opened" | "completed" | "skipped"; step?: number };
 

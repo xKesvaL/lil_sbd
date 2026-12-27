@@ -49,6 +49,56 @@ export function isDirectlyDeliverablePlatform(
   return isPublishablePlatform(p) || p === "instagram_story";
 }
 
+function normalizeHashtagsForAppend(body: string, hashtags?: string[] | null): string {
+  const cleaned = (hashtags ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .map((t) => (t.startsWith("#") ? t : `#${t}`));
+  if (cleaned.length === 0) return "";
+  const lowerBody = body.toLowerCase();
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  for (const tag of cleaned) {
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (!new RegExp(`(?:^|\\s)${escaped}(?=$|\\s|[.,!?;:])`, "i").test(lowerBody)) {
+      missing.push(tag);
+    }
+  }
+  return missing.join(" ").trim();
+}
+
+function appendMissingHashtags(body: string, hashtags?: string[] | null): string {
+  const trimmedBody = body.trim();
+  const missingTags = normalizeHashtagsForAppend(trimmedBody, hashtags);
+  if (!trimmedBody) return missingTags;
+  if (!missingTags) return trimmedBody;
+  return `${trimmedBody}\n\n${missingTags}`;
+}
+
+function stripDuplicateLeadingTitle(description: string, title: string): string {
+  const trimmedDesc = description.trim();
+  const normalizedTitle = title
+    .replace(/\s*#shorts\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (!trimmedDesc || !normalizedTitle) return trimmedDesc;
+
+  const lines = trimmedDesc.split(/\r?\n/);
+  const firstLineNormalized = (lines[0] ?? "")
+    .replace(/\s*#shorts\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+
+  if (firstLineNormalized !== normalizedTitle) return trimmedDesc;
+  const remaining = lines.slice(1).join("\n").trim();
+  return remaining || trimmedDesc;
+}
+
 export function assemblePostCaption(post: {
   onScreenHookEn?: string | null;
   captionEn?: string | null;
@@ -58,27 +108,27 @@ export function assemblePostCaption(post: {
   const hook = post.onScreenHookEn?.trim() || "";
   const body = post.captionEn?.trim() || "";
   const cta = post.ctaEn?.trim() || "";
-  const tags = (post.hashtags ?? []).filter(Boolean).join(" ").trim();
 
   const sections: string[] = [];
-  if (hook && !body.startsWith(hook)) {
-    sections.push(hook);
-  }
   if (body) {
     sections.push(body);
+  } else if (hook) {
+    // Only fall back to the burned-in on-screen hook text if no caption was written at all
+    sections.push(hook);
   }
   if (cta && !body.includes(cta)) {
     sections.push(cta);
   }
-  if (tags) {
-    sections.push(tags);
-  }
-  return sections.join("\n\n").trim();
+  const baseText = sections.join("\n\n").trim();
+  return appendMissingHashtags(baseText, post.hashtags);
 }
 
 /**
  * Resolves platform-native title & caption/description from `post.platformCopy`,
- * falling back cleanly to the shared caption when no per-platform override is set.
+ * falling back cleanly to platform-appropriate defaults when no per-platform override is set:
+ * - YouTube Shorts: title (+ #Shorts) + shared caption (deduped against leading title & tags)
+ * - Instagram Reels: shared caption + missing hashtags (never injects hidden video hook overlay)
+ * - TikTok: concise title + hashtags (avoids dumping full multi-line descriptions)
  */
 export function assemblePlatformPostCopy(
   post: Pick<
@@ -88,7 +138,6 @@ export function assemblePlatformPostCopy(
   platform: PublishablePlatform,
 ): { title: string; caption: string } {
   const sharedCaption = assemblePostCaption(post);
-  const sharedTags = (post.hashtags ?? []).filter(Boolean).join(" ").trim();
 
   if (platform === "youtube_shorts") {
     const yt = post.platformCopy?.youtube_shorts;
@@ -101,30 +150,52 @@ export function assemblePlatformPostCopy(
     const titleWithShorts = rawTitle.toLowerCase().includes("#shorts")
       ? rawTitle.slice(0, 100)
       : `${rawTitle.slice(0, 91)} #Shorts`;
-    const description = yt?.description?.trim() || sharedCaption;
+    const description = yt?.description?.trim()
+      ? yt.description.trim()
+      : stripDuplicateLeadingTitle(sharedCaption, rawTitle);
     return { title: titleWithShorts, caption: description };
   }
 
   if (platform === "instagram_reels") {
     const ig = post.platformCopy?.instagram_reels;
     const body = ig?.caption?.trim();
-    const tags = ig?.hashtags?.length ? ig.hashtags.filter(Boolean).join(" ").trim() : sharedTags;
+    const igTagsList = ig?.hashtags?.length ? ig.hashtags : post.hashtags;
     if (body) {
-      const full = tags && !body.includes(tags) ? `${body}\n\n${tags}` : body;
-      return { title: post.title, caption: full.trim() };
+      return { title: post.title, caption: appendMissingHashtags(body, igTagsList) };
     }
-    return { title: post.title, caption: sharedCaption };
+    return {
+      title: post.title,
+      caption: ig?.hashtags?.length
+        ? appendMissingHashtags(post.captionEn?.trim() || post.onScreenHookEn?.trim() || "", igTagsList)
+        : sharedCaption,
+    };
   }
 
   // TikTok
   const tt = post.platformCopy?.tiktok;
   const body = tt?.caption?.trim();
-  const tags = tt?.hashtags?.length ? tt.hashtags.filter(Boolean).join(" ").trim() : sharedTags;
+  const ttTagsList = tt?.hashtags?.length ? tt.hashtags : post.hashtags;
   if (body) {
-    const full = tags && !body.includes(tags) ? `${body}\n\n${tags}` : body;
-    return { title: post.title, caption: full.trim().slice(0, 2200) };
+    return {
+      title: post.title,
+      caption: appendMissingHashtags(body, ttTagsList).slice(0, 2200),
+    };
   }
-  return { title: post.title, caption: sharedCaption.slice(0, 2200) };
+
+  const cleanTitle = post.title
+    .replace(/\s*#shorts\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  const firstCaptionLine =
+    (post.captionEn ?? "")
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find(Boolean) || "";
+  const tiktokBase = cleanTitle || firstCaptionLine || post.onScreenHookEn?.trim() || "";
+  return {
+    title: post.title,
+    caption: appendMissingHashtags(tiktokBase, ttTagsList).slice(0, 2200),
+  };
 }
 
 export function buildAutoFirstCommentText(params: {

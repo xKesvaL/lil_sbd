@@ -21,6 +21,7 @@ import {
   initStudioPostHog,
   trackStudioPageview,
 } from "#/lib/posthog";
+import { isLikelyVersionSkewError, isStudioVersionMismatchError } from "#/lib/studio-version";
 import appCss from "../styles.css?url";
 
 const DevtoolsOverlay = import.meta.env.DEV
@@ -86,6 +87,8 @@ function StudioNotFound() {
 
 function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
   const router = useRouter();
+  const isVersionSkew =
+    isStudioVersionMismatchError(error) || isLikelyVersionSkewError(error);
   const rawMessage =
     error instanceof Error && error.message
       ? error.message
@@ -104,11 +107,14 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
       >
         <div className="flex items-center gap-2.5 text-rose-300">
           <IconAlertTriangle className="size-5 shrink-0" />
-          <h1 className="text-lg font-semibold">Studio Failed to Load</h1>
+          <h1 className="text-lg font-semibold">
+            {isVersionSkew ? "Studio Was Updated" : "Studio Failed to Load"}
+          </h1>
         </div>
         <p className="text-sm text-muted-foreground">
-          Your session may still be active, but the backend returned an error while loading studio
-          data. Please retry or sign in again.
+          {isVersionSkew
+            ? "A newer version of Studio was deployed while this tab was open. Reload to load the latest version."
+            : "Your session may still be active, but the backend returned an error while loading studio data. Please retry or sign in again."}
         </p>
         {isDev ? (
           <pre className="max-h-36 overflow-auto rounded-md border border-border bg-background/80 p-3 font-mono text-xs whitespace-pre-wrap text-rose-200">
@@ -116,16 +122,26 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
           </pre>
         ) : null}
         <div className="flex flex-wrap gap-2 pt-1">
-          <Button
-            size="sm"
-            onClick={() => {
-              reset();
-              void router.invalidate();
-            }}
-          >
-            <IconRefresh className="size-4" />
-            <span>Retry</span>
-          </Button>
+          {isVersionSkew ? (
+            <Button
+              size="sm"
+              onClick={() => typeof window !== "undefined" && window.location.reload()}
+            >
+              <IconRefresh className="size-4" />
+              <span>Reload Studio</span>
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              onClick={() => {
+                reset();
+                void router.invalidate();
+              }}
+            >
+              <IconRefresh className="size-4" />
+              <span>Retry</span>
+            </Button>
+          )}
           <Link to="/login" className={cn(buttonVariants({ size: "sm", variant: "outline" }))}>
             <span>Back to Sign In</span>
           </Link>

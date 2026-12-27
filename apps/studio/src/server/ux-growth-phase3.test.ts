@@ -84,10 +84,12 @@ describe("Phase 3 — Realtime SSE, Notifications, Approval Links, Analytics & P
       heartbeatIntervalMs: 0,
     });
     expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("x-studio-build-id")).toBeTruthy();
     const reader = res.body!.getReader();
     const firstChunk = await reader.read();
     const text1 = new TextDecoder().decode(firstChunk.value);
     expect(text1).toContain("event: connected");
+    expect(text1).toContain('"buildId"');
 
     // 3. Creating a notification pushes over SSE & persists unread state
     const notif = await createNotification({

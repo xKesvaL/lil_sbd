@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import type {
   ArtistCatalogItemRecord,
@@ -1408,5 +1408,309 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     expect(saved.data.copyTemplates?.caption).toBe(
       "{{artist}} — {{song}} ({{bpm}} BPM) -> {{link}}",
     );
+  });
+
+  it("supports cross-month drag & drop via right/left edge rails and guards against swiping into past months", async () => {
+    mockUpdateReviewPost.mockClear();
+
+    const now = new Date();
+    const curY = now.getUTCFullYear();
+    const curM = now.getUTCMonth();
+    const daysInCurMonth = new Date(Date.UTC(curY, curM + 1, 0, 12, 0, 0)).getUTCDate();
+    const scheduledDay = Math.min(now.getUTCDate() + 1, daysInCurMonth);
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const scheduledDate = new Date(
+      Date.UTC(curY, curM, scheduledDay, 17, 0, 0),
+    );
+    const nextMonthDate = new Date(Date.UTC(curY, curM + 1, 1, 12, 0, 0));
+    const nextY = nextMonthDate.getUTCFullYear();
+    const nextM = nextMonthDate.getUTCMonth();
+    const nextMonthHeading = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      year: "numeric",
+    }).format(nextMonthDate);
+    const curMonthHeading = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      month: "long",
+      year: "numeric",
+    }).format(new Date(Date.UTC(curY, curM, 1, 12, 0, 0)));
+    const targetNextDateStr = `${nextY}-${pad2(nextM + 1)}-15`;
+
+    const approvedPost: SocialPostRecord = {
+      id: "post-cross-month-dnd",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "Cross Month Zaag Clip",
+      status: "ready",
+      reviewStatus: "approved",
+      editMode: "single_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: scheduledDate,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/cross.mp4",
+      videoFileName: "cross.mp4",
+      videoSizeBytes: 2_000_000,
+      thumbnailUrl: null,
+      autoPublish: true,
+      platformDeliveries: {},
+      editRecipe: null,
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Drop caption",
+      captionFr: "Drop caption",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempo"],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: true,
+        audioSynced: true,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: scheduledDate,
+      updatedAt: scheduledDate,
+    };
+
+    const onRefresh = vi.fn(async () => {});
+    const { container } = render(
+      <AutopilotQueueTab
+        profile={MOCK_PROFILE}
+        posts={[approvedPost]}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        recentJobs={[]}
+        onRefresh={onRefresh}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    const pill = screen.getByTitle(/Cross Month Zaag Clip/i);
+    const dataTransfer = {
+      effectAllowed: "move",
+      setData: vi.fn(),
+      getData: vi.fn(() => approvedPost.id),
+    };
+
+    fireEvent.dragStart(pill, { dataTransfer });
+
+    // Both edge rails appear; left rail is disabled on current month (previous month is in the past)
+    const prevEdge = await screen.findByTestId("calendar-drag-prev-edge");
+    const nextEdge = await screen.findByTestId("calendar-drag-next-edge");
+    expect(prevEdge.getAttribute("aria-disabled")).toBe("true");
+
+    // Hovering right edge rail flips to the next month after dwell timer
+    fireEvent.dragOver(nextEdge, { dataTransfer });
+    await waitFor(
+      () => {
+        expect(screen.getByRole("heading", { name: nextMonthHeading })).toBeTruthy();
+      },
+      { timeout: 2000 },
+    );
+
+    // Leave right edge rail and verify left edge rail is now enabled (can swipe back)
+    fireEvent.dragLeave(nextEdge, { relatedTarget: null });
+    expect(screen.getByTestId("calendar-drag-prev-edge").getAttribute("aria-disabled")).toBe(
+      "false",
+    );
+
+    // Swipe left back to current month, then right again to next month
+    fireEvent.dragOver(screen.getByTestId("calendar-drag-prev-edge"), { dataTransfer });
+    await waitFor(
+      () => {
+        expect(screen.getByRole("heading", { name: curMonthHeading })).toBeTruthy();
+      },
+      { timeout: 2000 },
+    );
+    fireEvent.dragLeave(screen.getByTestId("calendar-drag-prev-edge"), { relatedTarget: null });
+
+    fireEvent.dragOver(screen.getByTestId("calendar-drag-next-edge"), { dataTransfer });
+    await waitFor(
+      () => {
+        expect(screen.getByRole("heading", { name: nextMonthHeading })).toBeTruthy();
+      },
+      { timeout: 2000 },
+    );
+    fireEvent.dragLeave(screen.getByTestId("calendar-drag-next-edge"), { relatedTarget: null });
+
+    // Drop on day 15 of next month
+    const targetCell = container.querySelector(`[data-date="${targetNextDateStr}"]`);
+    expect(targetCell).toBeTruthy();
+    fireEvent.dragOver(targetCell!, { dataTransfer });
+    fireEvent.drop(targetCell!, { dataTransfer });
+
+    await waitFor(() => {
+      expect(mockUpdateReviewPost).toHaveBeenCalledTimes(1);
+    });
+    const payload = mockUpdateReviewPost.mock.calls[0]![0] as {
+      data: { postId: string; scheduledFor?: string };
+    };
+    expect(payload.data.postId).toBe(approvedPost.id);
+    expect(payload.data.scheduledFor?.startsWith(targetNextDateStr)).toBe(true);
+    expect(onRefresh).toHaveBeenCalled();
+  });
+
+  it("lets users manually change month, date, and time inside the Post Inspector datepicker and keeps published posts read-only", async () => {
+    mockUpdateReviewPost.mockClear();
+
+    const now = new Date();
+    const curY = now.getUTCFullYear();
+    const curM = now.getUTCMonth();
+    const daysInCurMonth = new Date(Date.UTC(curY, curM + 1, 0, 12, 0, 0)).getUTCDate();
+    const scheduledDay = Math.min(now.getUTCDate() + 1, daysInCurMonth);
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const scheduledDate = new Date(Date.UTC(curY, curM, scheduledDay, 17, 0, 0));
+    const nextMonthDate = new Date(Date.UTC(curY, curM + 1, 1, 12, 0, 0));
+    const nextY = nextMonthDate.getUTCFullYear();
+    const nextM = nextMonthDate.getUTCMonth();
+    const expectedTargetDateStr = `${nextY}-${pad2(nextM + 1)}-15`;
+
+    const scheduledPost: SocialPostRecord = {
+      id: "post-inspector-picker",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "Inspector Datepicker Clip",
+      status: "ready",
+      reviewStatus: "approved",
+      editMode: "single_take",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: scheduledDate,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/rendered/insp.mp4",
+      videoFileName: "insp.mp4",
+      videoSizeBytes: 2_000_000,
+      thumbnailUrl: null,
+      autoPublish: true,
+      platformDeliveries: {},
+      editRecipe: null,
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Original caption",
+      captionFr: "Original caption",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempo"],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: true,
+        audioSynced: true,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: scheduledDate,
+      updatedAt: scheduledDate,
+    };
+
+    const publishedPost: SocialPostRecord = {
+      ...scheduledPost,
+      id: "post-inspector-published",
+      title: "Already Live Clip",
+      status: "posted",
+      reviewStatus: "published",
+      autoPublish: false,
+      postedAt: scheduledDate,
+    };
+
+    const onRefresh = vi.fn(async () => {});
+    render(
+      <AutopilotQueueTab
+        profile={MOCK_PROFILE}
+        posts={[scheduledPost, publishedPost]}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        recentJobs={[]}
+        onRefresh={onRefresh}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    // 1. Click scheduled post pill on the calendar to open Post Inspector
+    fireEvent.click(screen.getByTitle(/Inspector Datepicker Clip/i));
+    await waitFor(() => {
+      expect(screen.getByText("Post Inspector")).toBeTruthy();
+    });
+
+    // Open the Datepicker popover, move to next month, and pick the 15th
+    const dateTrigger = screen.getByRole("button", { name: "Scheduled date" });
+    fireEvent.click(dateTrigger);
+
+    const nextMonthBtn = await screen.findByRole("button", { name: /Go to the Next Month/i });
+    fireEvent.click(nextMonthBtn);
+
+    const day15Button = screen
+      .getAllByRole("button")
+      .find((btn) => btn.textContent?.trim() === "15" && btn.getAttribute("data-day"));
+    expect(day15Button).toBeTruthy();
+    fireEvent.click(day15Button!);
+
+    // Adjust time in studioTz
+    const timeInput = screen.getByLabelText("Scheduled time") as HTMLInputElement;
+    fireEvent.change(timeInput, { target: { value: "20:15" } });
+
+    // Save changes -> must pass real updateReviewPostInputSchema
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/i }));
+
+    await waitFor(() => {
+      expect(mockUpdateReviewPost).toHaveBeenCalledTimes(1);
+    });
+    const callData = mockUpdateReviewPost.mock.calls[0]![0] as {
+      data: { postId: string; scheduledFor?: string };
+    };
+    expect(callData.data.postId).toBe(scheduledPost.id);
+    expect(callData.data.scheduledFor).toBeTruthy();
+    expect(callData.data.scheduledFor!.startsWith(expectedTargetDateStr)).toBe(true);
+    expect(onRefresh).toHaveBeenCalled();
+
+    // 2. Opening a published post shows read-only Published date (no editable datepicker)
+    fireEvent.click(screen.getByTitle("Already Live Clip"));
+    await waitFor(() => {
+      expect(screen.getByText("Post Inspector")).toBeTruthy();
+    });
+    const inspectorDialog = screen.getByRole("dialog");
+    expect(within(inspectorDialog).queryByRole("button", { name: "Scheduled date" })).toBeNull();
+    expect(within(inspectorDialog).getByText(/Published /i)).toBeTruthy();
   });
 });

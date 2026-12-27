@@ -11,6 +11,7 @@ import {
 import { buildDeterministicDirectionFallback } from "./gemini-director.server";
 import {
   assemblePlatformPostCopy,
+  assemblePostCaption,
   buildAutoFirstCommentText,
   postInstagramFirstComment,
   postYouTubeFirstComment,
@@ -92,6 +93,72 @@ describe("Phase 4 — Per-Platform Copy, Auto First Comment, Runway/Digest Alert
     );
     expect(igResolved.caption).toContain("Custom IG caption for PHONKYZAAG.");
     expect(igResolved.caption).toContain("#zaagkick #lilsbd");
+  });
+
+  it("never injects hidden onScreenHook into captions, avoids YT title duplication, keeps TikTok concise (title + tags), and dedupes hashtags", () => {
+    const sharedPost = {
+      title: "LIL SBD - DON'T CARE (200 BPM)",
+      onScreenHookEn: "DON'T CARE — drop",
+      captionEn:
+        "LIL SBD - DON'T CARE (200 BPM)\nOut now on all platforms — https://lilsbd.com/listen/dont-care\nStream & download links in bio.\n\n#uptempohardcore",
+      ctaEn: "",
+      hashtags: ["#uptempohardcore", "#zaagkick", "#lilsbd"],
+      platformCopy: {},
+    };
+
+    // Instagram Reels: never prepends hidden onScreenHookEn ("DON'T CARE — drop"), dedupes existing #uptempohardcore
+    const ig = assemblePlatformPostCopy(sharedPost, "instagram_reels");
+    expect(ig.caption).not.toContain("DON'T CARE — drop");
+    expect(ig.caption).toContain("Out now on all platforms");
+    expect(ig.caption.match(/#uptempohardcore/gi)).toHaveLength(1);
+    expect(ig.caption).toContain("#zaagkick #lilsbd");
+
+    // YouTube Shorts: keeps #Shorts on title, strips duplicate leading title line from description, never prepends onScreenHookEn
+    const yt = assemblePlatformPostCopy(sharedPost, "youtube_shorts");
+    expect(yt.title).toBe("LIL SBD - DON'T CARE (200 BPM) #Shorts");
+    expect(yt.caption).not.toContain("DON'T CARE — drop");
+    expect(yt.caption.startsWith("Out now on all platforms")).toBe(true);
+    expect(yt.caption.match(/#uptempohardcore/gi)).toHaveLength(1);
+
+    // TikTok (no override): uses concise Title + hashtags instead of dumping multi-line description
+    const ttDefault = assemblePlatformPostCopy(sharedPost, "tiktok");
+    expect(ttDefault.caption).toBe(
+      "LIL SBD - DON'T CARE (200 BPM)\n\n#uptempohardcore #zaagkick #lilsbd",
+    );
+    expect(ttDefault.caption).not.toContain("Out now on all platforms");
+    expect(ttDefault.caption).not.toContain("DON'T CARE — drop");
+
+    // TikTok (strips #Shorts if present in shared title)
+    const ttNoShortsLeak = assemblePlatformPostCopy(
+      { ...sharedPost, title: "LIL SBD - DON'T CARE #Shorts" },
+      "tiktok",
+    );
+    expect(ttNoShortsLeak.caption).not.toContain("#Shorts");
+
+    // TikTok (with explicit override): uses override caption verbatim + missing tags
+    const ttCustom = assemblePlatformPostCopy(
+      {
+        ...sharedPost,
+        platformCopy: {
+          tiktok: {
+            caption: "Full kick switch on DON'T CARE #zaagkick",
+            hashtags: ["#zaagkick", "#lilsbd"],
+          },
+        },
+      },
+      "tiktok",
+    );
+    expect(ttCustom.caption).toBe("Full kick switch on DON'T CARE #zaagkick\n\n#lilsbd");
+
+    // Fallback: assemblePostCaption falls back to onScreenHookEn only when captionEn is completely empty
+    expect(
+      assemblePostCaption({
+        onScreenHookEn: "DON'T CARE · 200 BPM",
+        captionEn: "",
+        ctaEn: "",
+        hashtags: ["#lilsbd"],
+      }),
+    ).toBe("DON'T CARE · 200 BPM\n\n#lilsbd");
   });
 
   it("builds auto first comment text and posts to YouTube commentThreads & Instagram comments APIs", async () => {
