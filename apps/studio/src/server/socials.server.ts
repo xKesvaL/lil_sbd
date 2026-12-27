@@ -11,6 +11,7 @@ import {
   type ColorGradePreset,
   type ContentMode,
   type ContentPillar,
+  type CopyTemplatesConfig,
   type EditPreset,
   hashtagPresets,
   type IdeaCategory,
@@ -64,16 +65,17 @@ import {
   sendWeeklyDigestForUser,
 } from "./discord-alerts.server";
 import {
+  buildTemplatePostCopy,
   generateCreatorBrandCopyWithGemini,
   rerollCopyWithGemini,
   resolveGeminiConfig,
 } from "./gemini-director.server";
+import { normalizeCopyTemplatesConfig } from "../lib/copy-templates";
 import {
   assertMonthlyQuota,
   clampStorageCapToPlan,
   isModelAllowedForPlan,
   recordAuditLog,
-  recordUsageEvent,
 } from "./entitlements.server";
 import {
   getWorkspaceAnalyticsSummary,
@@ -634,6 +636,7 @@ export async function updateArtistProfileImpl(data: {
   storageCapGb?: number;
   geminiModel?: string;
   discordWebhookUrl?: string;
+  copyTemplates?: CopyTemplatesConfig;
 }) {
   const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
 
@@ -704,6 +707,9 @@ export async function updateArtistProfileImpl(data: {
         ...(data.geminiModel !== undefined ? { geminiModel: trimmedModel } : {}),
         ...(data.discordWebhookUrl !== undefined
           ? { discordWebhookUrl: data.discordWebhookUrl.trim() }
+          : {}),
+        ...(data.copyTemplates !== undefined
+          ? { copyTemplates: normalizeCopyTemplatesConfig(data.copyTemplates) }
           : {}),
         updatedAt: now,
       })
@@ -781,7 +787,7 @@ export async function createAutopilotDraftImpl(data: {
   platforms?: PublishablePlatform[];
   editMode?: "single_take" | "multi_take" | "manual";
 }) {
-  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
   const workspaceId = workspace.id;
 
@@ -856,53 +862,24 @@ export async function createAutopilotDraftImpl(data: {
   let platformCopy: PlatformCopyVariants = {};
 
   if (contentMode === "creator_brand" && data.useAiCopy !== false && !data.caption?.trim()) {
-    try {
-      await assertMonthlyQuota({
-        organizationId: organization.id,
-        planTier: organization.planTier,
-        eventType: "ai_direct",
-        requestedQty: 1,
-      });
-      const aiCopy = await generateCreatorBrandCopyWithGemini({
-        stageName: profile?.stageName || workspace.name,
-        genre: profile?.genre || workspace.primaryGenre,
-        tagline: profile?.tagline,
-        brandVoice: profile?.brandVoice || workspace.brandVoice,
-        defaultBioLink: profile?.defaultBioLink,
-        topicOrTitle: resolvedTitle,
-        notes: data.creatorNotes,
-        profileGeminiModel: profile?.geminiModel,
-        telemetryContext: {
-          userId,
-          workspaceId,
-        },
-      });
-      resolvedTitle = aiCopy.copy.title || resolvedTitle;
-      defaultCaption = aiCopy.copy.caption || defaultCaption;
-      onScreenHook = aiCopy.copy.hookOverlayText || "";
-      if (!data.hashtags?.length && aiCopy.copy.hashtags.length > 0) {
-        defaultHashtags = aiCopy.copy.hashtags;
-      }
-      if (aiCopy.copy.platformCopy) {
-        platformCopy = aiCopy.copy.platformCopy;
-      }
-      if (aiCopy.source === "gemini") {
-        await recordUsageEvent({
-          organizationId: organization.id,
-          workspaceId,
-          userId,
-          eventType: "ai_direct",
-          quantity: 1,
-          unit: "calls",
-          metadata: {
-            mode: "creator_brand",
-            model: aiCopy.model,
-            totalTokens: aiCopy.tokenUsage?.totalTokens ?? 0,
-          },
-        });
-      }
-    } catch {
-      // Fallback gracefully to deterministic copy if quota reached or AI unavailable
+    const templateCopy = await generateCreatorBrandCopyWithGemini({
+      stageName: profile?.stageName || workspace.name,
+      genre: profile?.genre || workspace.primaryGenre,
+      tagline: profile?.tagline,
+      brandVoice: profile?.brandVoice || workspace.brandVoice,
+      defaultBioLink: profile?.defaultBioLink,
+      topicOrTitle: resolvedTitle,
+      notes: data.creatorNotes,
+      copyTemplates: profile?.copyTemplates,
+    });
+    resolvedTitle = templateCopy.copy.title || resolvedTitle;
+    defaultCaption = templateCopy.copy.caption || defaultCaption;
+    onScreenHook = templateCopy.copy.hookOverlayText || "";
+    if (!data.hashtags?.length && templateCopy.copy.hashtags.length > 0) {
+      defaultHashtags = templateCopy.copy.hashtags;
+    }
+    if (templateCopy.copy.platformCopy) {
+      platformCopy = templateCopy.copy.platformCopy;
     }
   }
 
@@ -1250,7 +1227,26 @@ export async function createAutoEditPostImpl(data: {
     ? existingPosts.find((p) => p.id === data.existingPostId)
     : undefined;
   const postId = existingPost ? existingPost.id : `post-${userId}-${Date.now()}`;
-  const defaultCaption = `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+  const initialTemplateCopy = buildTemplatePostCopy({
+    title: track.title,
+    slug: track.slug,
+    bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 128),
+    albumOrChapter: track.albumOrChapter,
+    releaseDate: track.releaseDate,
+    scheduledFor: nextSlot,
+    stageName: profile?.stageName || workspace.name,
+    genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+    tagline: profile?.tagline,
+    brandVoice: profile?.brandVoice || workspace.brandVoice,
+    defaultBioLink: profile?.defaultBioLink || "",
+    streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+    smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
+    downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
+    artists: track.artists ?? [],
+    collaboratorHandles: track.collaboratorHandles ?? [],
+    isFreeDownload: isFreeDownloadBootleg(track),
+    copyTemplates: profile?.copyTemplates,
+  });
 
   if (existingPost) {
     await db
@@ -1274,9 +1270,7 @@ export async function createAutoEditPostImpl(data: {
       workspaceId,
       contentMode: "music",
       catalogItemId: track.id,
-      title: isMultiTake
-        ? `${track.title} — ${clipsToAttach.length}-Angle Mashup`
-        : `${track.title} — Drop Clip`,
+      title: initialTemplateCopy.title,
       status: "editing",
       reviewStatus: "processing",
       editMode: isMultiTake ? "multi_take" : "single_take",
@@ -1288,13 +1282,14 @@ export async function createAutoEditPostImpl(data: {
       scheduledFor: nextSlot,
       autoPublish: false,
       platformDeliveries: {},
-      onScreenHookEn: data.hookOverlayText?.trim() || "",
-      onScreenHookFr: data.hookOverlayText?.trim() || "",
-      captionEn: defaultCaption,
-      captionFr: defaultCaption,
+      onScreenHookEn: data.hookOverlayText?.trim() || initialTemplateCopy.hookOverlayText,
+      onScreenHookFr: data.hookOverlayText?.trim() || initialTemplateCopy.hookOverlayText,
+      captionEn: initialTemplateCopy.caption,
+      captionFr: initialTemplateCopy.caption,
+      platformCopy: initialTemplateCopy.platformCopy ?? {},
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#newmusic", "#musicproducer"],
+      hashtags: initialTemplateCopy.hashtags,
       shotList: [],
     });
   }
@@ -1462,7 +1457,6 @@ export async function createContentPackImpl(data: {
 
   const accumulatedPosts = [...existingPosts];
   const createdPostIds: string[] = [];
-  const defaultCaption = `${track.title} (${track.bpm ?? 128} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
   const baseStamp = Date.now();
 
   for (let i = 0; i < packCount; i++) {
@@ -1475,7 +1469,26 @@ export async function createContentPackImpl(data: {
 
     const postId = `post-${userId}-${baseStamp}-p${i + 1}-${Math.random().toString(36).slice(2, 5)}`;
     const sectionLabel = win?.label ?? `Cut ${i + 1}/${packCount}`;
-    const postTitle = `${track.title} — ${sectionLabel}`;
+    const packTemplateCopy = buildTemplatePostCopy({
+      title: track.title,
+      slug: track.slug,
+      bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 128),
+      albumOrChapter: track.albumOrChapter,
+      releaseDate: track.releaseDate,
+      scheduledFor: nextSlot,
+      stageName: profile?.stageName || workspace.name,
+      genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+      tagline: profile?.tagline,
+      brandVoice: profile?.brandVoice || workspace.brandVoice,
+      defaultBioLink: profile?.defaultBioLink || "",
+      streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+      smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
+      downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
+      artists: track.artists ?? [],
+      collaboratorHandles: track.collaboratorHandles ?? [],
+      isFreeDownload: isFreeDownloadBootleg(track),
+      copyTemplates: profile?.copyTemplates,
+    });
 
     await db.insert(socialPosts).values({
       id: postId,
@@ -1483,7 +1496,7 @@ export async function createContentPackImpl(data: {
       workspaceId,
       contentMode: "music",
       catalogItemId: track.id,
-      title: postTitle,
+      title: packTemplateCopy.title || `${track.title} — ${sectionLabel}`,
       status: "editing",
       reviewStatus: "processing",
       editMode: isMultiTake ? "multi_take" : "single_take",
@@ -1492,13 +1505,14 @@ export async function createContentPackImpl(data: {
       scheduledFor: nextSlot,
       autoPublish: false,
       platformDeliveries: {},
-      onScreenHookEn: data.hookOverlayText?.trim() || "",
-      onScreenHookFr: data.hookOverlayText?.trim() || "",
-      captionEn: defaultCaption,
-      captionFr: defaultCaption,
+      onScreenHookEn: data.hookOverlayText?.trim() || packTemplateCopy.hookOverlayText,
+      onScreenHookFr: data.hookOverlayText?.trim() || packTemplateCopy.hookOverlayText,
+      captionEn: packTemplateCopy.caption,
+      captionFr: packTemplateCopy.caption,
+      platformCopy: packTemplateCopy.platformCopy ?? {},
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#newmusic", "#musicproducer"],
+      hashtags: packTemplateCopy.hashtags,
       shotList: [],
     });
 
@@ -1827,16 +1841,9 @@ export async function rerenderPostImpl(data: {
 }
 
 export async function rerollPostCopyImpl(data: { postId: string }) {
-  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
   const workspaceId = workspace.id;
-
-  await assertMonthlyQuota({
-    organizationId: organization.id,
-    planTier: organization.planTier,
-    eventType: "ai_direct",
-    requestedQty: 1,
-  });
 
   const [postRows, profileRows] = await Promise.all([
     db
@@ -1875,12 +1882,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
           defaultBioLink: profile?.defaultBioLink,
           topicOrTitle: post.title,
           notes: post.captionEn,
-          profileGeminiModel: profile?.geminiModel,
-          telemetryContext: {
-            userId,
-            workspaceId,
-            postId: post.id,
-          },
+          copyTemplates: profile?.copyTemplates,
         })
       : await rerollCopyWithGemini({
           trackContext: {
@@ -1905,29 +1907,11 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
             artists: track?.artists ?? [],
             collaboratorHandles: track?.collaboratorHandles ?? [],
             isFreeDownload: track ? isFreeDownloadBootleg(track) : false,
+            copyTemplates: profile?.copyTemplates,
           },
           sceneSummary: post.editRecipe?.aiDirector?.sceneSummary,
           previousCaption: post.captionEn,
-          profileGeminiModel: profile?.geminiModel,
-          variationSeed: Math.floor(Date.now() / 1000) % 997,
-          telemetryContext: {
-            userId,
-            workspaceId,
-            postId: post.id,
-          },
         });
-
-  if (result.source === "gemini") {
-    await recordUsageEvent({
-      organizationId: organization.id,
-      workspaceId,
-      userId,
-      eventType: "ai_copy_reroll",
-      quantity: 1,
-      unit: "calls",
-      metadata: { postId: post.id, model: result.model },
-    });
-  }
 
   await db
     .update(socialPosts)
@@ -1938,7 +1922,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
       onScreenHookEn: result.copy.hookOverlayText,
       onScreenHookFr: result.copy.hookOverlayText,
       hashtags: result.copy.hashtags,
-      ...(result.copy.platformCopy ? { platformCopy: result.copy.platformCopy } : {}),
+      platformCopy: {},
       updatedAt: new Date(),
     })
     .where(eq(socialPosts.id, post.id));
@@ -1948,7 +1932,6 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
     source: result.source,
     model: result.model,
     copy: result.copy,
-    ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
   };
 }
 
@@ -3752,7 +3735,26 @@ export async function generateVaultFillBatchImpl(data: {
     const track = trackMap.get(item.catalogItemId)!;
     const isMultiTake = item.clips.length > 1;
     const postId = `post-${userId}-${baseStamp}-vault-${i}`;
-    const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+    const vaultTemplateCopy = buildTemplatePostCopy({
+      title: track.title,
+      slug: track.slug,
+      bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 200),
+      albumOrChapter: track.albumOrChapter,
+      releaseDate: track.releaseDate,
+      scheduledFor: item.scheduledFor,
+      stageName: profile?.stageName || workspace.name,
+      genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+      tagline: profile?.tagline,
+      brandVoice: profile?.brandVoice || workspace.brandVoice,
+      defaultBioLink: profile?.defaultBioLink || "",
+      streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+      smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
+      downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
+      artists: track.artists ?? [],
+      collaboratorHandles: track.collaboratorHandles ?? [],
+      isFreeDownload: isFreeDownloadBootleg(track),
+      copyTemplates: profile?.copyTemplates,
+    });
 
     await db.insert(socialPosts).values({
       id: postId,
@@ -3760,7 +3762,7 @@ export async function generateVaultFillBatchImpl(data: {
       workspaceId,
       contentMode: "music",
       catalogItemId: track.id,
-      title: `${track.title} — ${item.dropLabel}`,
+      title: vaultTemplateCopy.title,
       status: "editing",
       reviewStatus: "processing",
       editMode: isMultiTake ? "multi_take" : "single_take",
@@ -3769,13 +3771,14 @@ export async function generateVaultFillBatchImpl(data: {
       scheduledFor: item.scheduledFor,
       autoPublish: false,
       platformDeliveries: {},
-      onScreenHookEn: "",
-      onScreenHookFr: "",
-      captionEn: defaultCaption,
-      captionFr: defaultCaption,
+      onScreenHookEn: vaultTemplateCopy.hookOverlayText,
+      onScreenHookFr: vaultTemplateCopy.hookOverlayText,
+      captionEn: vaultTemplateCopy.caption,
+      captionFr: vaultTemplateCopy.caption,
+      platformCopy: vaultTemplateCopy.platformCopy ?? {},
       ctaEn: "",
       ctaFr: "",
-      hashtags: ["#newmusic", "#musicproducer"],
+      hashtags: vaultTemplateCopy.hashtags,
       shotList: [],
     });
 
@@ -4021,13 +4024,32 @@ export async function recycleEvergreenPostImpl(data: {
   const now = new Date();
   const postId = `post-${userId}-${baseStamp}-recycle`;
   const isMultiTake = clipPlacements.length > 1;
-  const defaultCaption = `${track.title} (${track.bpm ?? 200} BPM). ${isFreeDownloadBootleg(track) ? "Free WAV & MP3 download" : "Listen everywhere"} — ${resolvePrimaryTrackLink(track, profile?.defaultBioLink)}`;
+  const recycleTemplateCopy = buildTemplatePostCopy({
+    title: track.title,
+    slug: track.slug,
+    bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 200),
+    albumOrChapter: track.albumOrChapter,
+    releaseDate: track.releaseDate,
+    scheduledFor: nextSlot,
+    stageName: profile?.stageName || "Artist",
+    genre: track.genreTag || profile?.genre || "Electronic / Pop",
+    tagline: profile?.tagline,
+    brandVoice: profile?.brandVoice,
+    defaultBioLink: profile?.defaultBioLink || "",
+    streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+    smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
+    downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
+    artists: track.artists ?? [],
+    collaboratorHandles: track.collaboratorHandles ?? [],
+    isFreeDownload: isFreeDownloadBootleg(track),
+    copyTemplates: profile?.copyTemplates,
+  });
 
   await db.insert(socialPosts).values({
     id: postId,
     userId,
     catalogItemId: track.id,
-    title: `${track.title} — ${chosenDrop.label} (Fresh Cut)`,
+    title: recycleTemplateCopy.title,
     status: "editing",
     reviewStatus: "processing",
     editMode: isMultiTake ? "multi_take" : "single_take",
@@ -4036,13 +4058,14 @@ export async function recycleEvergreenPostImpl(data: {
     scheduledFor: nextSlot,
     autoPublish: false,
     platformDeliveries: {},
-    onScreenHookEn: "",
-    onScreenHookFr: "",
-    captionEn: defaultCaption,
-    captionFr: defaultCaption,
+    onScreenHookEn: recycleTemplateCopy.hookOverlayText,
+    onScreenHookFr: recycleTemplateCopy.hookOverlayText,
+    captionEn: recycleTemplateCopy.caption,
+    captionFr: recycleTemplateCopy.caption,
+    platformCopy: recycleTemplateCopy.platformCopy ?? {},
     ctaEn: "",
     ctaFr: "",
-    hashtags: ["#uptempohardcore", "#zaagkick", "#harddance", "#lilsbd"],
+    hashtags: recycleTemplateCopy.hashtags,
     shotList: [],
   });
 

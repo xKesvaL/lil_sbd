@@ -186,3 +186,38 @@ export const setPostCoverFrameInputSchema = z.object({
   offsetSec: z.number().min(0),
   titleText: z.string().max(80).optional(),
 });
+
+export const copyTemplatesConfigSchema = z.object({
+  title: z.string().max(200).optional(),
+  caption: z.string().max(1000).optional(),
+  hookOverlay: z.string().max(160).optional(),
+  hashtags: z.string().max(300).optional(),
+});
+
+export const updateArtistProfileInputSchema = z.object({
+  stageName: z.string().min(1),
+  genre: z.string().min(1),
+  tagline: z.string(),
+  brandVoice: z.string().max(500).optional(),
+  defaultContentMode: z.enum(["music", "creator_brand"]).optional(),
+  primaryLanguage: z.enum(["en", "fr", "bilingual"]),
+  defaultBioLink: z.string(),
+  weeklyPostTarget: z.number().int().min(1).max(21),
+  targetPlatforms: z.array(publishablePlatformSchema).optional(),
+  timezone: z.string().optional(),
+  cadenceDays: z.array(z.number().int().min(0).max(6)).optional(),
+  cadenceTime: z.string().optional(),
+  avoidConsecutiveTrack: z.boolean().optional(),
+  fullAutopilot: z.boolean().optional(),
+  defaultEditPreset: editPresetSchema.optional(),
+  defaultColorGrade: colorGradePresetSchema.optional(),
+  burnHookOverlay: z.boolean().optional(),
+  autoFirstComment: z.boolean().optional(),
+  audioHeadroomDb: z.number().min(-6).max(0).optional(),
+  rawRetentionDays: z.number().int().min(1).max(90).optional(),
+  renderedRetentionDays: z.number().int().min(7).max(3650).optional(),
+  storageCapGb: z.number().int().min(1).max(2000).optional(),
+  geminiModel: z.string().optional(),
+  discordWebhookUrl: z.string().optional(),
+  copyTemplates: copyTemplatesConfigSchema.optional(),
+});

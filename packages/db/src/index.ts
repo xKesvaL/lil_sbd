@@ -380,6 +380,7 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "rendered_retention_days"
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "storage_cap_gb" integer DEFAULT 8 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "gemini_model" text DEFAULT '' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "discord_webhook_url" text DEFAULT '' NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "copy_templates" jsonb DEFAULT '{}'::jsonb NOT NULL;
 
 ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "master_audio_path" text;
 ALTER TABLE "artist_catalog_items" ADD COLUMN IF NOT EXISTS "audio_analysis" jsonb;

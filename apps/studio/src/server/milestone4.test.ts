@@ -142,11 +142,6 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
                         sceneSummary: "Dark purple studio lighting, tight camera framing",
                         directorNotes:
                           "Trimmed 2.5s camera walk-up to open directly into the buildup.",
-                        title: "INDUZAAG (200 BPM) — Studio Drop Cut",
-                        caption:
-                          "Sharp zaag kicks over a real melodic backbone. INDUZAAG is streaming everywhere.",
-                        hookOverlayText: "200 BPM zaag pressure",
-                        hashtags: ["UptempoHardcore", "#zaagkick", "lilsbd"],
                       }),
                     },
                   ],
@@ -175,7 +170,13 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
           title: "INDUZAAG",
           bpm: 200,
           stageName: "LIL SBD",
+          genre: "Uptempo Hardcore",
           defaultBioLink: "https://lilsbd.com",
+          copyTemplates: {
+            title: "{{artist}} - {{song}} ({{bpm}} BPM)",
+            caption: "{{song}} ({{bpm}} BPM) — {{link}}",
+            hashtags: "#{{genre_tag}} #zaagkick #{{artist_tag}}",
+          },
         },
       });
 
@@ -193,26 +194,36 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
       // Strictly respects activeDancingStartSec (38 + 2.5 = 40.5) & activeDancingEndSec (38 + 13 = 51.0)
       expect(directed.direction.recommendedMasterStartSec).toBe(40.5);
       expect(directed.direction.recommendedDurationSec).toBe(10.5);
+      // Copy always comes from Settings templates (not Gemini)
+      expect(directed.direction.title).toBe("LIL SBD - INDUZAAG (200 BPM)");
+      expect(directed.direction.caption).toBe("INDUZAAG (200 BPM) — https://lilsbd.com");
       expect(directed.direction.hashtags).toEqual(["#uptempohardcore", "#zaagkick", "#lilsbd"]);
 
-      // Test copy-only fast re-roll
+      // Applying copy template NEVER calls Gemini (mockFetch call count stays 1)
       const rerolled = await rerollCopyWithGemini({
         trackContext: {
           title: "INDUZAAG",
           bpm: 200,
           stageName: "LIL SBD",
+          genre: "Uptempo Hardcore",
           defaultBioLink: "https://lilsbd.com",
+          copyTemplates: {
+            title: "DROP: {{song}} ({{bpm}} BPM)",
+            caption: "Listen to {{song}} by {{artist}} -> {{link}}",
+          },
         },
         sceneSummary: directed.direction.sceneSummary,
       });
-      expect(rerolled.source).toBe("gemini");
-      expect(rerolled.copy.title).toContain("INDUZAAG");
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(rerolled.source).toBe("template");
+      expect(rerolled.copy.title).toBe("DROP: INDUZAAG (200 BPM)");
+      expect(rerolled.copy.caption).toBe("Listen to INDUZAAG by LIL SBD -> https://lilsbd.com");
     } finally {
       if (existsSync(rawPath)) unlinkSync(rawPath);
     }
   });
 
-  it("falls back seamlessly to deterministic DSP direction when GEMINI_API_KEY is unset or rate-limited", async () => {
+  it("falls back seamlessly to deterministic DSP direction and template copy when GEMINI_API_KEY is unset", async () => {
     delete process.env.GEMINI_API_KEY;
     delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
 
@@ -236,7 +247,7 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
     expect(res.direction.recommendedDurationSec).toBeGreaterThanOrEqual(4);
     expect(res.direction.caption).toContain("INDUZAAG");
 
-    const v0 = buildDeterministicDirectionFallback({
+    const customDir = buildDeterministicDirectionFallback({
       clipDurationSec: 18,
       detectedOffsetSec: 38,
       trackAnalysis: SAMPLE_ANALYSIS,
@@ -245,41 +256,18 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
         bpm: 200,
         stageName: "LIL SBD",
         defaultBioLink: "https://lilsbd.com",
+        copyTemplates: {
+          caption: "{{artist}} · {{song}} · {{bpm}} BPM · {{link}}",
+        },
       },
-      variationIndex: 0,
     });
-    const v1 = buildDeterministicDirectionFallback({
-      clipDurationSec: 18,
-      detectedOffsetSec: 38,
-      trackAnalysis: SAMPLE_ANALYSIS,
-      trackContext: {
-        title: "INDUZAAG",
-        bpm: 200,
-        stageName: "LIL SBD",
-        defaultBioLink: "https://lilsbd.com",
-      },
-      variationIndex: 1,
-    });
-    expect(v0.caption).not.toBe(v1.caption);
+    expect(customDir.caption).toBe("LIL SBD · INDUZAAG · 200 BPM · https://lilsbd.com");
 
-    // Copy re-roll surfaces the real Gemini API error reason instead of swallowing it silently
+    // Copy template application never touches network / Gemini even if GEMINI_API_KEY is set
     process.env.GEMINI_API_KEY = "test-blocked-key";
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              message:
-                "The Gemini API free tier is not available for this project. Please set up billing to upgrade to the paid tier.",
-              status: "PERMISSION_DENIED",
-            },
-          }),
-          { status: 403, headers: { "Content-Type": "application/json" } },
-        ),
-      ),
-    );
-    const blockedReroll = await rerollCopyWithGemini({
+    const neverCalledFetch = vi.fn(async () => new Response("should not be called", { status: 500 }));
+    vi.stubGlobal("fetch", neverCalledFetch);
+    const templated = await rerollCopyWithGemini({
       trackContext: {
         title: "INDUZAAG",
         bpm: 200,
@@ -287,8 +275,8 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
         defaultBioLink: "https://lilsbd.com",
       },
     });
-    expect(blockedReroll.source).toBe("deterministic_fallback");
-    expect(blockedReroll.fallbackReason).toContain("HTTP 403");
-    expect(blockedReroll.fallbackReason).toContain("free tier is not available");
+    expect(neverCalledFetch).not.toHaveBeenCalled();
+    expect(templated.source).toBe("template");
+    expect(templated.copy.title).toContain("INDUZAAG");
   });
 });

@@ -16,6 +16,7 @@ import {
   createContentPackInputSchema,
   previewSyncRawClipsInputSchema,
   rerenderPostInputSchema,
+  updateArtistProfileInputSchema,
   updateReviewPostInputSchema,
 } from "#/server/socials.schemas";
 
@@ -52,6 +53,10 @@ const mockPreviewSyncRawClips = vi.fn(async (input: { data: unknown }) => {
 });
 const mockRerenderPost = vi.fn(async (input: { data: unknown }) => {
   rerenderPostInputSchema.parse(input.data);
+  return { ok: true };
+});
+const mockUpdateArtistProfile = vi.fn(async (input: { data: unknown }) => {
+  updateArtistProfileInputSchema.parse(input.data);
   return { ok: true };
 });
 
@@ -113,7 +118,7 @@ vi.mock("#/server/socials", () => ({
   testDiscordWebhookServerFn: vi.fn(),
   testSocialConnectionServerFn: vi.fn(),
   toggleCampaignChecklistItemServerFn: vi.fn(),
-  updateArtistProfileServerFn: vi.fn(),
+  updateArtistProfileServerFn: (input: { data: unknown }) => mockUpdateArtistProfile(input),
   updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
   updateHashtagPresetServerFn: vi.fn(),
@@ -162,6 +167,7 @@ const MOCK_PROFILE: ArtistProfileRecord = {
   storageCapGb: 8,
   geminiModel: "",
   discordWebhookUrl: "",
+  copyTemplates: {},
   createdAt: NOW,
   updatedAt: NOW,
 };
@@ -1358,5 +1364,49 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     expect(payload.data.overrideOffsetSec).toBeUndefined();
     expect(payload.data.overrideMasterStartSec).toBeCloseTo(12.345, 3);
     expect(payload.data.overrideDurationSec).toBeCloseTo(17.65, 2);
+  });
+
+  it("edits Copy Templates with placeholders in Settings, updates live preview, and validates payload against updateArtistProfileInputSchema", async () => {
+    mockUpdateArtistProfile.mockClear();
+
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        storageStats={undefined}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        diagnostics={undefined}
+        setupReminders={[]}
+        activeSection="cadence"
+        onRefresh={async () => {}}
+      />,
+    );
+
+    const captionInput = screen.getByLabelText("Caption Template");
+    fireEvent.focus(captionInput);
+    fireEvent.change(captionInput, {
+      target: { value: "{{artist}} — {{song}} ({{bpm}} BPM) -> {{link}}" },
+    });
+
+    // Live preview updates immediately using MOCK_CATALOG[0] ("PHONKYZAAG")
+    expect(
+      screen.getByText(/LIL SBD — PHONKYZAAG \(200 BPM\) -> https:\/\/lilsbd\.com\/listen\/phonkyzaag/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: /Save Defaults/i }));
+
+    await waitFor(() => {
+      expect(mockUpdateArtistProfile).toHaveBeenCalledTimes(1);
+    });
+
+    const saved = mockUpdateArtistProfile.mock.calls[0]![0] as {
+      data: { copyTemplates?: { caption?: string } };
+    };
+    expect(saved.data.copyTemplates?.caption).toBe(
+      "{{artist}} — {{song}} ({{bpm}} BPM) -> {{link}}",
+    );
   });
 });

@@ -44,11 +44,18 @@ import type {
   ArtistProfileRecord,
   BackgroundJobRecord,
   ColorGradePreset,
+  CopyTemplatesConfig,
   EditPreset,
   HashtagPresetRecord,
   PublishablePlatform,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import {
+  buildCopyFromTemplates,
+  COPY_TEMPLATE_PLACEHOLDERS,
+  DEFAULT_COPY_TEMPLATES,
+  normalizeCopyTemplatesConfig,
+} from "#/lib/copy-templates";
 import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import type {
   MonthlyUsageSummary,
@@ -300,6 +307,13 @@ export function TracksSettingsTab({
   const [storageCapGb, setStorageCapGb] = useState(String(profile.storageCapGb ?? 8));
   const [geminiModel, setGeminiModel] = useState(profile.geminiModel ?? "");
   const [discordWebhookUrl, setDiscordWebhookUrl] = useState(profile.discordWebhookUrl ?? "");
+  const [copyTitleTpl, setCopyTitleTpl] = useState(profile.copyTemplates?.title ?? "");
+  const [copyCaptionTpl, setCopyCaptionTpl] = useState(profile.copyTemplates?.caption ?? "");
+  const [copyHookTpl, setCopyHookTpl] = useState(profile.copyTemplates?.hookOverlay ?? "");
+  const [copyHashtagsTpl, setCopyHashtagsTpl] = useState(profile.copyTemplates?.hashtags ?? "");
+  const [activeTemplateField, setActiveTemplateField] = useState<keyof CopyTemplatesConfig>(
+    "caption",
+  );
   const [isTestingDiscord, setIsTestingDiscord] = useState(false);
   const [isSendingDigest, setIsSendingDigest] = useState(false);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
@@ -326,6 +340,10 @@ export function TracksSettingsTab({
     setStorageCapGb(String(nextProfile.storageCapGb ?? 8));
     setGeminiModel(nextProfile.geminiModel ?? "");
     setDiscordWebhookUrl(nextProfile.discordWebhookUrl ?? "");
+    setCopyTitleTpl(nextProfile.copyTemplates?.title ?? "");
+    setCopyCaptionTpl(nextProfile.copyTemplates?.caption ?? "");
+    setCopyHookTpl(nextProfile.copyTemplates?.hookOverlay ?? "");
+    setCopyHashtagsTpl(nextProfile.copyTemplates?.hashtags ?? "");
   }, []);
 
   const profileUpdatedKey = String(profile.updatedAt ?? "");
@@ -370,7 +388,83 @@ export function TracksSettingsTab({
     renderedRetentionDays !== String(profile.renderedRetentionDays ?? 90) ||
     storageCapGb !== String(profile.storageCapGb ?? 8) ||
     geminiModel !== (profile.geminiModel ?? "") ||
-    discordWebhookUrl !== (profile.discordWebhookUrl ?? "");
+    discordWebhookUrl !== (profile.discordWebhookUrl ?? "") ||
+    copyTitleTpl !== (profile.copyTemplates?.title ?? "") ||
+    copyCaptionTpl !== (profile.copyTemplates?.caption ?? "") ||
+    copyHookTpl !== (profile.copyTemplates?.hookOverlay ?? "") ||
+    copyHashtagsTpl !== (profile.copyTemplates?.hashtags ?? "");
+
+  const insertCopyPlaceholder = (token: string) => {
+    const append = (prev: string) => {
+      if (!prev) return token;
+      const needsSpace =
+        token !== "{{collab}}" && !/\s$/.test(prev) && !/[({[#]$/.test(prev);
+      return `${prev}${needsSpace ? " " : ""}${token}`;
+    };
+    switch (activeTemplateField) {
+      case "title":
+        setCopyTitleTpl(append);
+        break;
+      case "caption":
+        setCopyCaptionTpl(append);
+        break;
+      case "hookOverlay":
+        setCopyHookTpl(append);
+        break;
+      case "hashtags":
+        setCopyHashtagsTpl(append);
+        break;
+    }
+  };
+
+  const liveCopyPreview = useMemo(() => {
+    const sampleTrack = catalog[0];
+    const sampleSlug = sampleTrack?.slug || "sample-track";
+    const baseBio = (defaultBioLink.trim() || "https://lilsbd.com").replace(/\/$/, "");
+    const isFree = Boolean(sampleTrack?.isFreeDownload);
+    const sampleLink = isFree
+      ? `${baseBio}/download/${sampleSlug}`
+      : `${baseBio}/listen/${sampleSlug}`;
+    const sampleSong = sampleTrack?.title || "INDUZAAG";
+    const sampleBpm = String(Math.round(sampleTrack?.audioAnalysis?.bpm || sampleTrack?.bpm || 200));
+    const sampleGenre = sampleTrack?.genreTag || genre.trim() || "Uptempo Hardcore";
+    const sampleArtists = sampleTrack?.artists ?? [];
+    const sampleHandles = sampleTrack?.collaboratorHandles ?? [];
+    const sampleCollab =
+      sampleHandles.length > 0
+        ? ` w/ ${sampleHandles.join(" ")}`
+        : sampleArtists.length > 1
+          ? ` w/ ${sampleArtists.slice(1).join(" & ")}`
+          : "";
+    return buildCopyFromTemplates({
+      templates: {
+        title: copyTitleTpl,
+        caption: copyCaptionTpl,
+        hookOverlay: copyHookTpl,
+        hashtags: copyHashtagsTpl,
+      },
+      values: {
+        artist: stageName.trim() || "LIL SBD",
+        song: sampleSong,
+        bpm: sampleBpm,
+        genre: sampleGenre,
+        link: sampleLink,
+        collab: sampleCollab,
+        releaseStatus: isFree ? "Free download" : "Out now",
+        cta: isFree ? `Free WAV & MP3 download — ${sampleLink}` : `Out everywhere — ${sampleLink}`,
+        isFreeDownload: isFree,
+      },
+    });
+  }, [
+    catalog,
+    stageName,
+    genre,
+    defaultBioLink,
+    copyTitleTpl,
+    copyCaptionTpl,
+    copyHookTpl,
+    copyHashtagsTpl,
+  ]);
 
   useRegisterStudioDirty("settings-cadence", isSettingsDirty, "Cadence & Defaults");
 
@@ -522,6 +616,12 @@ export function TracksSettingsTab({
     const normalizedBioLink = defaultBioLink.trim();
     const normalizedGemini = geminiModel.trim();
     const normalizedDiscord = discordWebhookUrl.trim();
+    const normalizedCopyTemplates = normalizeCopyTemplatesConfig({
+      title: copyTitleTpl,
+      caption: copyCaptionTpl,
+      hookOverlay: copyHookTpl,
+      hashtags: copyHashtagsTpl,
+    });
 
     try {
       await updateArtistProfileServerFn({
@@ -549,6 +649,7 @@ export function TracksSettingsTab({
           storageCapGb: parsedCapGb,
           geminiModel: normalizedGemini,
           discordWebhookUrl: normalizedDiscord,
+          copyTemplates: normalizedCopyTemplates,
         },
       });
       // Normalize inputs to match persisted values cleanly
@@ -562,6 +663,10 @@ export function TracksSettingsTab({
       setStorageCapGb(String(parsedCapGb));
       setGeminiModel(normalizedGemini);
       setDiscordWebhookUrl(normalizedDiscord);
+      setCopyTitleTpl(normalizedCopyTemplates.title ?? "");
+      setCopyCaptionTpl(normalizedCopyTemplates.caption ?? "");
+      setCopyHookTpl(normalizedCopyTemplates.hookOverlay ?? "");
+      setCopyHashtagsTpl(normalizedCopyTemplates.hashtags ?? "");
       await onRefresh();
       toast.success("Saved Autopilot cadence & studio defaults.");
     } catch (err) {
@@ -1727,13 +1832,168 @@ export function TracksSettingsTab({
               </CardContent>
             </Card>
 
+            {/* Card 3B: Post Copy Templates & Placeholders */}
+            <Card className="border border-border/75 bg-card/50">
+              <CardHeader className="pb-3">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-base">
+                      Shared Copy Templates &amp; Placeholders
+                    </CardTitle>
+                    <CardDescription className="text-xs">
+                      Fills the &ldquo;All (Shared)&rdquo; copy from your track metadata — no AI
+                      calls. Platform tabs stay empty and inherit this shared copy unless you
+                      customize a post individually.
+                    </CardDescription>
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      setCopyTitleTpl("");
+                      setCopyCaptionTpl("");
+                      setCopyHookTpl("");
+                      setCopyHashtagsTpl("");
+                    }}
+                  >
+                    Reset to Defaults
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardContent className="space-y-4">
+                <div className="space-y-1.5">
+                  <p className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Click a placeholder to insert into{" "}
+                    <span className="text-violet-200">{activeTemplateField}</span>
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {COPY_TEMPLATE_PLACEHOLDERS.map((ph) => (
+                      <button
+                        key={ph.key}
+                        type="button"
+                        title={`${ph.label} — ${ph.description}`}
+                        onClick={() => insertCopyPlaceholder(ph.token)}
+                        className="inline-flex cursor-pointer items-center gap-1 border border-border/80 bg-background/70 px-2 py-1 font-mono text-[0.68rem] text-violet-200 transition-colors hover:border-violet-400 hover:bg-primary/15"
+                      >
+                        <span>{ph.token}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid gap-3.5 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-copy-title-tpl`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Title Template
+                    </label>
+                    <input
+                      id={`${idPrefix}-copy-title-tpl`}
+                      type="text"
+                      value={copyTitleTpl}
+                      onFocus={() => setActiveTemplateField("title")}
+                      onChange={(e) => setCopyTitleTpl(e.target.value)}
+                      placeholder={DEFAULT_COPY_TEMPLATES.title}
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={`${idPrefix}-copy-hook-tpl`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      On-Screen Hook Template
+                    </label>
+                    <input
+                      id={`${idPrefix}-copy-hook-tpl`}
+                      type="text"
+                      value={copyHookTpl}
+                      onFocus={() => setActiveTemplateField("hookOverlay")}
+                      onChange={(e) => setCopyHookTpl(e.target.value)}
+                      placeholder={DEFAULT_COPY_TEMPLATES.hookOverlay}
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <label
+                      htmlFor={`${idPrefix}-copy-caption-tpl`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Caption Template
+                    </label>
+                    <textarea
+                      id={`${idPrefix}-copy-caption-tpl`}
+                      rows={3}
+                      value={copyCaptionTpl}
+                      onFocus={() => setActiveTemplateField("caption")}
+                      onChange={(e) => setCopyCaptionTpl(e.target.value)}
+                      placeholder={DEFAULT_COPY_TEMPLATES.caption}
+                      className="w-full resize-y border border-border/80 bg-background/85 px-3 py-2 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5 sm:col-span-2">
+                    <label
+                      htmlFor={`${idPrefix}-copy-hashtags-tpl`}
+                      className="block text-xs font-medium text-muted-foreground"
+                    >
+                      Hashtags Template
+                    </label>
+                    <input
+                      id={`${idPrefix}-copy-hashtags-tpl`}
+                      type="text"
+                      value={copyHashtagsTpl}
+                      onFocus={() => setActiveTemplateField("hashtags")}
+                      onChange={(e) => setCopyHashtagsTpl(e.target.value)}
+                      placeholder={DEFAULT_COPY_TEMPLATES.hashtags}
+                      className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* Live Rendered Preview */}
+                <div className="space-y-2 border border-violet-500/30 bg-primary/8 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[0.68rem] font-semibold uppercase tracking-wider text-violet-200">
+                      Live Preview
+                      {catalog[0] ? ` (${catalog[0].title})` : " (Sample Track)"}
+                    </span>
+                    <span className="text-[0.68rem] text-muted-foreground">
+                      Updated instantly from placeholders
+                    </span>
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <p className="font-semibold text-foreground">{liveCopyPreview.title}</p>
+                    <p className="whitespace-pre-wrap text-muted-foreground">
+                      {liveCopyPreview.caption}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-[0.7rem]">
+                      {liveCopyPreview.hookOverlayText ? (
+                        <span className="border border-border/70 bg-background/70 px-2 py-0.5 text-foreground">
+                          Hook: {liveCopyPreview.hookOverlayText}
+                        </span>
+                      ) : null}
+                      <span className="font-mono text-violet-300">
+                        {liveCopyPreview.hashtags.join(" ")}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+
             {/* Card 4: Artist Identity & Retention */}
             <div className="grid gap-5 lg:grid-cols-2">
               <Card className="border border-border/75 bg-card/50">
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">Artist Identity</CardTitle>
                   <CardDescription className="text-xs">
-                    Feeds into Smart Links, Story footers, and AI caption voice.
+                    Feeds into Smart Links, Story footers, and copy template placeholders.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="grid gap-3 sm:grid-cols-2">
@@ -1777,7 +2037,7 @@ export function TracksSettingsTab({
                       htmlFor={`${idPrefix}-genre`}
                       className="block text-xs font-medium text-muted-foreground"
                     >
-                      Primary Genre (tunes Audio Brain BPM &amp; AI Copy)
+                      Primary Genre (tunes Audio Brain BPM &amp; {"{{genre}}"} placeholder)
                     </label>
                     <input
                       id={`${idPrefix}-genre`}

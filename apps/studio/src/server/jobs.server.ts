@@ -550,7 +550,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
 
       let aiDirectionResult: Awaited<ReturnType<typeof directClipWithGemini>> | null = null;
       if (!skipAiDirector) {
-        await setProgress(48, "AI Director analyzing clip & writing copy...");
+        await setProgress(48, "AI Director analyzing clip framing & cuts...");
         const closedLoopHint =
           job.workspaceId
             ? await getWorkspaceAnalyticsSummary(job.userId, job.workspaceId)
@@ -585,6 +585,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
             artists: track.artists ?? [],
             collaboratorHandles: track.collaboratorHandles ?? [],
             isFreeDownload: isFreeDownloadBootleg(track),
+            copyTemplates: profile?.copyTemplates,
           },
           preferredPreset:
             (job.payload?.preset as EditPreset | undefined) ||

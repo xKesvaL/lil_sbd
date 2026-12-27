@@ -328,7 +328,7 @@ export async function probeGeminiAi(
       label: `AI Director (${model})`,
       status: "optional",
       summary: "GEMINI_API_KEY is not set — deterministic DSP fallback is active.",
-      actionHint: "Add GEMINI_API_KEY in .env to enable visual cut selection & per-platform AI copy.",
+      actionHint: "Add GEMINI_API_KEY in .env to enable visual clip framing & beat-synced cut selection.",
       latencyMs: elapsedMs(start),
       checkedAt: nowIso(),
     };
@@ -430,7 +430,7 @@ export async function probeGeminiAi(
       label: `AI Director (${model})`,
       status: "verified",
       summary: `Gemini API key, model & live inference verified (${json.displayName || model}).`,
-      detail: "Verified with a 1-token generateContent check — ready for clip direction & copy re-rolls.",
+      detail: "Verified with a 1-token generateContent check — ready for visual clip framing & cut selection.",
       latencyMs: elapsedMs(start),
       checkedAt: nowIso(),
     };

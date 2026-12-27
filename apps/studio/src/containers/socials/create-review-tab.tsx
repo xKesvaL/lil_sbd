@@ -762,7 +762,6 @@ function ReviewInboxCard({
       trackStudioEvent("studio_post_reroll_copy", {
         post_id: post.id,
         source: res.source,
-        ...(res.fallbackReason ? { fallback_reason: res.fallbackReason } : {}),
       });
       const undoAction = {
         label: "Undo",
@@ -782,19 +781,11 @@ function ReviewInboxCard({
           });
         },
       };
-      if (res.source === "gemini") {
-        toast.success("Generated fresh copy with AI Director", {
-          action: undoAction,
-        });
-      } else {
-        toast.warning("AI Director unavailable — used template copy", {
-          description:
-            res.fallbackReason || "Check your Gemini API key, model, and billing in Settings.",
-          action: undoAction,
-        });
-      }
+      toast.success("Applied copy template from Settings", {
+        action: undoAction,
+      });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not re-roll copy");
+      toast.error(err instanceof Error ? err.message : "Could not apply copy template");
     } finally {
       setIsRerollingCopy(false);
     }
@@ -1402,9 +1393,9 @@ function ReviewInboxCard({
                 {isRerollingCopy ? (
                   <IconLoader2 className="size-3 animate-spin" />
                 ) : (
-                  <IconSparkles className="size-3 text-violet-300" />
+                  <IconRefresh className="size-3 text-violet-300" />
                 )}
-                <span>Re-roll Copy</span>
+                <span>Apply Template</span>
               </Button>
               {isMultiTake ? (
                 <Button
@@ -2508,10 +2499,10 @@ function ReviewInboxCard({
         }
         description={
           confirmRerollAction === "copy"
-            ? "You have unsaved title, caption, or hashtag edits. Generating fresh AI copy will overwrite them (you can still Undo right after)."
+            ? "You have unsaved title, caption, or hashtag edits. Applying your copy template from Settings will overwrite them (you can still Undo right after)."
             : "Re-rolling the edit will pick a new cut and overwrite your unsaved copy or Quick Tweak changes."
         }
-        confirmLabel={confirmRerollAction === "copy" ? "Re-roll Copy" : "Re-roll Edit"}
+        confirmLabel={confirmRerollAction === "copy" ? "Apply Template" : "Re-roll Edit"}
         cancelLabel="Keep My Edits"
         variant="default"
         isPending={isRerollingCopy || isRerendering}
@@ -4245,7 +4236,7 @@ export function CreateReviewTab({
                     checked={useCreatorAiCopy}
                     onCheckedChange={(checked) => setUseCreatorAiCopy(checked)}
                   />
-                  <span>AI Brand Copy</span>
+                  <span>Template Copy</span>
                 </label>
               </div>
               <input

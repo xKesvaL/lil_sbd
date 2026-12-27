@@ -10,6 +10,7 @@ import {
   rawClipInputSchema,
   rerenderPostInputSchema,
   setPostCoverFrameInputSchema,
+  updateArtistProfileInputSchema,
   updateTrackAudioMetadataInputSchema,
 } from "./socials.schemas";
 
@@ -169,6 +170,21 @@ describe("Studio Server-Function Zod Schema Contracts (socials.schemas.ts)", () 
         addMarker: { kind: "drop", dropImpactSec: 42.5, label: "Drop 1" },
       }).bpm,
     ).toBe(200);
+
+    const parsedProfile = updateArtistProfileInputSchema.parse({
+      stageName: "LIL SBD",
+      genre: "Uptempo Hardcore",
+      tagline: "",
+      primaryLanguage: "en",
+      defaultBioLink: "https://lilsbd.com",
+      weeklyPostTarget: 4,
+      copyTemplates: {
+        title: "{{artist}} - {{song}} ({{bpm}} BPM)",
+        caption: "{{song}} out now — {{link}}",
+        hashtags: "#{{genre_tag}} #{{artist_tag}}",
+      },
+    });
+    expect(parsedProfile.copyTemplates?.title).toBe("{{artist}} - {{song}} ({{bpm}} BPM)");
   });
 
   it("Producer -> Validator contract: every alignOnsetEnvelopes / syncClipPcmToMasterPcm output (including negative pre-roll) passes pack & auto-edit schemas", () => {

@@ -53,13 +53,11 @@ describe("Phase 4 — Per-Platform Copy, Auto First Comment, Runway/Digest Alert
       },
     });
 
-    expect(dir.platformCopy?.youtube_shorts?.title).toContain("PHONKYZAAG");
-    expect((dir.platformCopy?.youtube_shorts?.title ?? "").length).toBeLessThanOrEqual(100);
-    expect(dir.platformCopy?.youtube_shorts?.description).toContain(
-      "https://lilsbd.com/listen/phonkyzaag",
-    );
-    expect(dir.platformCopy?.instagram_reels?.caption).toBeTruthy();
-    expect(dir.platformCopy?.tiktok?.caption).toContain("PHONKYZAAG");
+    // Shared template copy is populated while per-platform overrides remain un-prefilled
+    expect(dir.title).toContain("PHONKYZAAG");
+    expect(dir.title.length).toBeLessThanOrEqual(100);
+    expect(dir.caption).toContain("https://lilsbd.com/listen/phonkyzaag");
+    expect(dir.platformCopy).toEqual({});
 
     const ytResolved = assemblePlatformPostCopy(
       {

@@ -293,7 +293,8 @@ describe("Phase 1 — Multi-Tenant Workspaces, Entitlements, Multi-Genre Audio B
       });
       expect(fallbackDir.hashtags.join(" ")).not.toContain("#lilsbd");
       expect(fallbackDir.hashtags.join(" ")).not.toContain("#zaagkick");
-      expect(fallbackDir.platformCopy?.youtube_shorts?.title).toContain("Melodic Techno");
+      expect(fallbackDir.hashtags).toContain("#melodictechno");
+      expect(fallbackDir.platformCopy).toEqual({});
     } finally {
       if (prevKey !== undefined) process.env.GEMINI_API_KEY = prevKey;
     }

@@ -8,6 +8,7 @@ import {
   previewSyncRawClipsInputSchema,
   rerenderPostInputSchema,
   setPostCoverFrameInputSchema,
+  updateArtistProfileInputSchema,
   updateReviewPostInputSchema,
   updateTrackAudioMetadataInputSchema,
 } from "./socials.schemas";
@@ -106,39 +107,8 @@ export const completeOnboardingServerFn = createServerFn({ method: "POST" })
 // 3. Producer Profile, Connected Social Accounts & Catalog Mutations
 // ============================================================================
 
-const updateProfileSchema = z.object({
-  stageName: z.string().min(1),
-  genre: z.string().min(1),
-  tagline: z.string(),
-  brandVoice: z.string().max(500).optional(),
-  defaultContentMode: z.enum(["music", "creator_brand"]).optional(),
-  primaryLanguage: z.enum(["en", "fr", "bilingual"]),
-  defaultBioLink: z.string(),
-  weeklyPostTarget: z.number().int().min(1).max(21),
-  targetPlatforms: z
-    .array(z.enum(["instagram_reels", "tiktok", "youtube_shorts"]))
-    .optional(),
-  timezone: z.string().optional(),
-  cadenceDays: z.array(z.number().int().min(0).max(6)).optional(),
-  cadenceTime: z.string().optional(),
-  avoidConsecutiveTrack: z.boolean().optional(),
-  fullAutopilot: z.boolean().optional(),
-  defaultEditPreset: z.enum(["subtle", "punchy", "hard"]).optional(),
-  defaultColorGrade: z
-    .enum(["clean_natural", "midnight_purple", "club_tungsten", "raw_hard"])
-    .optional(),
-  burnHookOverlay: z.boolean().optional(),
-  autoFirstComment: z.boolean().optional(),
-  audioHeadroomDb: z.number().min(-6).max(0).optional(),
-  rawRetentionDays: z.number().int().min(1).max(90).optional(),
-  renderedRetentionDays: z.number().int().min(7).max(3650).optional(),
-  storageCapGb: z.number().int().min(1).max(2000).optional(),
-  geminiModel: z.string().optional(),
-  discordWebhookUrl: z.string().optional(),
-});
-
 export const updateArtistProfileServerFn = createServerFn({ method: "POST" })
-  .validator(updateProfileSchema)
+  .validator(updateArtistProfileInputSchema)
   .handler(async ({ data }) => {
     const { updateArtistProfileImpl } = await import("./socials.server");
     return updateArtistProfileImpl({

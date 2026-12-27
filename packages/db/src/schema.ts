@@ -301,6 +301,13 @@ export interface PlatformCopyVariants {
   };
 }
 
+export interface CopyTemplatesConfig {
+  title?: string;
+  caption?: string;
+  hookOverlay?: string;
+  hashtags?: string;
+}
+
 export type PlatformDeliveries = Partial<Record<SocialPlatform, PlatformDeliveryState>>;
 
 export interface SocialConnectionMetadata {
@@ -500,6 +507,7 @@ export const artistProfiles = pgTable("artist_profiles", {
   storageCapGb: integer("storage_cap_gb").notNull().default(2),
   geminiModel: text("gemini_model").notNull().default(""),
   discordWebhookUrl: text("discord_webhook_url").notNull().default(""),
+  copyTemplates: jsonb("copy_templates").$type<CopyTemplatesConfig>().notNull().default({}),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
