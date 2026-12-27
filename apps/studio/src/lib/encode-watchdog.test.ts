@@ -85,4 +85,72 @@ describe("encode watchdog", () => {
     vi.advanceTimersByTime(10_000);
     expect(onTooSlow).toHaveBeenCalledOnce();
   });
+
+  it("aborts a software tier mid-encode when live uplink speeds up and shrinks the backlog", () => {
+    const onTooSlow = vi.fn();
+    // 60s clip (120 MB), 90 MB backlog ahead at 4.8 Mbps (~150s backlog, 70% deadline = 105s)
+    const watchdog = createEncodeWatchdog({
+      fileSizeBytes: 120e6,
+      durationSec: 60,
+      purpose: "raw",
+      uplinkBps: 4_800_000,
+      targetVideoBitrate: 3_400_000,
+      backlogBytesAhead: 90e6,
+      deadlineBudgetRatio: 0.7,
+      maxEncodeDurationSec: 105,
+      onTooSlow,
+    });
+
+    // Encoding at 1x realtime (~60s total, ~54s remaining) -> comfortably inside 105s deadline
+    for (let sec = 0; sec <= 6; sec++) {
+      const fraction = 0.001 + sec / 60;
+      watchdog.progress(fraction, 26e6 * fraction);
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(onTooSlow).not.toHaveBeenCalled();
+
+    // User walks into 50 Mbps Wi-Fi -> backlog drops to ~14s (deadline ~10s) < 54s remaining!
+    watchdog.updateNetwork({ uplinkBps: 50_000_000, backlogBytesAhead: 85e6 });
+    expect(onTooSlow).toHaveBeenCalledOnce();
+  });
+
+  it("aborts immediately on backgrounding when abortWhenHidden is enabled", () => {
+    const onTooSlow = vi.fn();
+    const watchdog = createEncodeWatchdog({
+      fileSizeBytes: 120e6,
+      durationSec: 60,
+      purpose: "raw",
+      uplinkBps: 4_800_000,
+      abortWhenHidden: true,
+      onTooSlow,
+    });
+
+    watchdog.progress(0.05, 1e6);
+    expect(onTooSlow).not.toHaveBeenCalled();
+    watchdog.setHidden(true);
+    expect(onTooSlow).toHaveBeenCalledOnce();
+  });
+
+  it("aborts when projected software encode exceeds the thermal hard cap", () => {
+    const onTooSlow = vi.fn();
+    const watchdog = createEncodeWatchdog({
+      fileSizeBytes: 120e6,
+      durationSec: 60,
+      purpose: "raw",
+      uplinkBps: 2_000_000,
+      targetVideoBitrate: 3_400_000,
+      backlogBytesAhead: 200e6,
+      deadlineBudgetRatio: 0.7,
+      maxEncodeDurationSec: 90,
+      onTooSlow,
+    });
+
+    // Encoding at 0.3x realtime -> ~200s total > 90 * 1.15 thermal cap
+    for (let sec = 0; sec <= 6; sec++) {
+      const fraction = 0.001 + (sec * 0.3) / 60;
+      watchdog.progress(fraction, 26e6 * fraction);
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(onTooSlow).toHaveBeenCalledOnce();
+  });
 });

@@ -1,4 +1,5 @@
 import {
+  IconAdjustmentsHorizontal,
   IconAlertTriangle,
   IconArrowRight,
   IconArrowsShuffle,
@@ -7,9 +8,9 @@ import {
   IconCalendarClock,
   IconCamera,
   IconCheck,
-  IconChevronDown,
   IconDeviceFloppy,
   IconDisc,
+  IconDots,
   IconEdit,
   IconFrame,
   IconKeyboard,
@@ -20,7 +21,7 @@ import {
   IconPlus,
   IconRefresh,
   IconRocket,
-  IconShieldCheck,
+  IconSettings,
   IconSparkles,
   IconTrash,
   IconUpload,
@@ -33,6 +34,14 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@lilsbd/ui/components/dropdown-menu";
+import { Popover, PopoverContent, PopoverTrigger } from "@lilsbd/ui/components/popover";
 import { Switch } from "@lilsbd/ui/components/switch";
 import type {
   ArtistCatalogItemRecord,
@@ -306,6 +315,9 @@ function ReviewInboxCard({
   );
   const [safeZoneMode, setSafeZoneMode] = useState<SafeZoneMode>("off");
   const [showCoverPicker, setShowCoverPicker] = useState(false);
+  const [showCustomFirstComment, setShowCustomFirstComment] = useState(
+    Boolean(post.firstCommentText?.trim()),
+  );
   const [tweakOffsetSec, setTweakOffsetSec] = useState<string>(
     primaryClip?.detectedOffsetSec !== null && primaryClip?.detectedOffsetSec !== undefined
       ? primaryClip.detectedOffsetSec.toFixed(2)
@@ -956,7 +968,7 @@ function ReviewInboxCard({
       ref={cardRef}
       onClick={onFocusCard}
       className={cn(
-        "grid gap-5 border bg-card/55 p-4 backdrop-blur-md transition-colors md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]",
+        "grid gap-5 rounded-xl border bg-card/60 p-4 backdrop-blur-md transition-colors md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]",
         isActiveCard
           ? "border-violet-400/75 ring-1 ring-violet-400/35"
           : "border-border/75 hover:border-border",
@@ -964,7 +976,7 @@ function ReviewInboxCard({
     >
       {/* Left: Vertical 9:16 Video Preview + Safe-Zone Guide (locked 1:1 to exact 9:16 frame) */}
       <div className="flex flex-col gap-2">
-        <div className="relative overflow-hidden border border-border/80 bg-black">
+        <div className="relative overflow-hidden rounded-lg border border-border/80 bg-black">
           {isStoryPost && post.thumbnailUrl ? (
             <div className="relative mx-auto aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] overflow-hidden">
               <img
@@ -1161,40 +1173,56 @@ function ReviewInboxCard({
           ) : null}
         </div>
 
-        {/* Safe-Zone Guide Toggle Strip */}
+        {/* Video Preview Controls: Safe-Zone Overlay + Cover Frame */}
         {post.videoUrl && !isProcessing ? (
-          <div className="flex items-center justify-between gap-1 border border-border/60 bg-background/60 px-2 py-1">
-            <span className="inline-flex items-center gap-1 text-[0.62rem] font-semibold uppercase tracking-wider text-muted-foreground">
-              <IconFrame className="size-3 text-violet-300" />
-              <span>Safe Zone</span>
-            </span>
-            <div className="inline-flex items-center gap-0.5 text-[0.62rem]">
-              {(
-                [
-                  { id: "off", label: "Off" },
-                  { id: "instagram_reels", label: "IG" },
-                  { id: "tiktok", label: "TT" },
-                  { id: "youtube_shorts", label: "YT" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setSafeZoneMode(opt.id);
-                  }}
-                  className={cn(
-                    "cursor-pointer px-1.5 py-0.5 font-semibold transition-colors",
-                    safeZoneMode === opt.id
-                      ? "bg-primary text-primary-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {opt.label}
-                </button>
-              ))}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-1 rounded-lg border border-border/60 bg-background/60 px-2 py-1">
+              <span className="inline-flex items-center gap-1 text-[0.62rem] font-semibold uppercase tracking-wider text-muted-foreground">
+                <IconFrame className="size-3 text-violet-300" />
+                <span>Safe Zone</span>
+              </span>
+              <div className="inline-flex items-center gap-0.5 text-[0.62rem]">
+                {(
+                  [
+                    { id: "off", label: "Off" },
+                    { id: "instagram_reels", label: "IG" },
+                    { id: "tiktok", label: "TT" },
+                    { id: "youtube_shorts", label: "YT" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setSafeZoneMode(opt.id);
+                    }}
+                    className={cn(
+                      "cursor-pointer rounded px-1.5 py-0.5 font-semibold transition-colors",
+                      safeZoneMode === opt.id
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
+            <Button
+              type="button"
+              size="xs"
+              variant={showCoverPicker ? "secondary" : "outline"}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowCoverPicker((v) => !v);
+              }}
+              className="w-full justify-center"
+              title="Pick a sharp cover frame for Instagram Reels & Shorts"
+            >
+              <IconPhoto className="size-3.5 text-violet-300" />
+              <span>{showCoverPicker ? "Hide Cover Picker" : "Choose Cover Frame"}</span>
+            </Button>
           </div>
         ) : null}
 
@@ -1239,32 +1267,81 @@ function ReviewInboxCard({
               </div>
 
               <div className="flex items-center gap-1.5">
-                {post.videoUrl && !isProcessing ? (
-                  <Button
-                    size="sm"
-                    variant={showCoverPicker ? "secondary" : "ghost"}
-                    onClick={() => setShowCoverPicker((v) => !v)}
-                    title="Pick sharp cover frame for Instagram Reels & Shorts"
-                  >
-                    <IconPhoto className="size-3.5 text-violet-300" />
-                    <span>Cover</span>
-                  </Button>
-                ) : null}
-                <Button size="sm" variant="ghost" onClick={() => setShowTweak((v) => !v)}>
-                  <IconEdit className="size-3.5" />
-                  <span>{showTweak ? "Hide Tweak" : "Tweak"}</span>
-                </Button>
-                <span aria-hidden="true" className="h-4 w-px bg-border/70" />
                 <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={() => setConfirmDiscardOpen(true)}
-                  aria-label="Discard draft"
-                  title="Discard draft (Shift+D)"
-                  className="hover:bg-destructive/15"
+                  type="button"
+                  size="sm"
+                  variant={showTweak ? "secondary" : "outline"}
+                  onClick={() => setShowTweak((v) => !v)}
                 >
-                  <IconTrash className="size-4 text-destructive" />
+                  <IconEdit className="size-3.5" />
+                  <span>{showTweak ? "Close Edit & Sync" : "Edit & Sync"}</span>
                 </Button>
+
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="More draft actions"
+                        title="More actions"
+                      />
+                    }
+                  >
+                    <IconDots className="size-4" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-56">
+                    {primaryClip ? (
+                      <DropdownMenuItem
+                        disabled={isProcessing || isRerendering}
+                        onClick={handleRerollEdit}
+                      >
+                        <IconRefresh className={cn("size-4", isRerendering && "animate-spin")} />
+                        <span>Re-roll Edit</span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    {isMultiTake ? (
+                      <DropdownMenuItem
+                        disabled={isProcessing || isRerendering}
+                        onClick={() => void handleShuffleMultiTakeCuts()}
+                      >
+                        <IconArrowsShuffle className="size-4 text-violet-300" />
+                        <span>Shuffle Angle Cuts</span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    <DropdownMenuItem
+                      disabled={isProcessing || isRerollingCopy}
+                      onClick={handleRerollCopy}
+                    >
+                      <IconSparkles className="size-4 text-violet-300" />
+                      <span>Apply Copy Template</span>
+                    </DropdownMenuItem>
+                    {primaryClip ? (
+                      <DropdownMenuItem
+                        disabled={isSavingToVault || primarySavedInVault}
+                        onClick={() => void handleSavePrimaryToVault()}
+                      >
+                        {primarySavedInVault ? (
+                          <IconCheck className="size-4 text-emerald-300" />
+                        ) : (
+                          <IconBookmarkPlus className="size-4 text-violet-300" />
+                        )}
+                        <span>
+                          {primarySavedInVault ? "Saved in B-Roll Vault" : "Save Raw Clip to Vault"}
+                        </span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onClick={() => setConfirmDiscardOpen(true)}
+                    >
+                      <IconTrash className="size-4" />
+                      <span>Discard Draft</span>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
               </div>
             </div>
 
@@ -1305,146 +1382,77 @@ function ReviewInboxCard({
             ) : null}
           </div>
 
-          {/* 1-Click Preset & AI Re-Roll Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-border/55 bg-background/60 px-3 py-2 text-xs">
-            {primaryClip ? (
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
-                    <IconWand className="size-3.5 text-violet-300" />
-                    <span>Beat FX</span>
-                  </span>
-                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
-                    {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
-                      const displayedPreset =
-                        (activeJob?.payload?.preset as EditPreset | undefined) ??
-                        (isProcessing ? editPreset : (post.editRecipe?.preset ?? editPreset));
-                      const active = displayedPreset === p;
-                      return (
-                        <button
-                          key={p}
-                          type="button"
-                          disabled={isProcessing || isRerendering}
-                          onClick={() => void handleRerender(p)}
-                          title={PRESET_LABELS[p].hint}
-                          className={cn(
-                            "cursor-pointer px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                            active
-                              ? "bg-primary text-primary-foreground"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        >
-                          {PRESET_LABELS[p].label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
-                    <IconPalette className="size-3.5 text-violet-300" />
-                    <span>Look</span>
-                  </span>
-                  <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
-                    {COLOR_GRADE_LIST.map((g) => {
-                      const displayedColorGrade =
-                        (activeJob?.payload?.colorGrade as ColorGradePreset | undefined) ??
-                        (isProcessing ? colorGrade : (post.editRecipe?.colorGrade ?? colorGrade));
-                      const active = displayedColorGrade === g;
-                      return (
-                        <button
-                          key={g}
-                          type="button"
-                          disabled={isProcessing || isRerendering}
-                          onClick={() => void handleRerender(undefined, g)}
-                          title={COLOR_GRADE_META[g].hint}
-                          className={cn(
-                            "inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                            active
-                              ? "bg-primary text-primary-foreground"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        >
-                          <span
-                            className={cn("size-1.5 rounded-full", COLOR_GRADE_META[g].swatchClass)}
-                          />
-                          <span>{COLOR_GRADE_META[g].shortLabel}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
+          {/* Clean Visual Style Strip (Beat FX & Color Look only) */}
+          {primaryClip ? (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-lg border border-border/55 bg-background/60 px-3 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                  <IconWand className="size-3.5 text-violet-300" />
+                  <span>Beat FX</span>
+                </span>
+                <div className="inline-flex rounded-md border border-border/70 bg-background/70 p-0.5">
+                  {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => {
+                    const displayedPreset =
+                      (activeJob?.payload?.preset as EditPreset | undefined) ??
+                      (isProcessing ? editPreset : (post.editRecipe?.preset ?? editPreset));
+                    const active = displayedPreset === p;
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        disabled={isProcessing || isRerendering}
+                        onClick={() => void handleRerender(p)}
+                        title={PRESET_LABELS[p].hint}
+                        className={cn(
+                          "cursor-pointer rounded px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {PRESET_LABELS[p].label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            ) : (
-              <span className="text-[0.7rem] font-medium text-muted-foreground">
-                Direct Upload
-              </span>
-            )}
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={isProcessing || isRerollingCopy}
-                onClick={() => void handleRerollCopy()}
-              >
-                {isRerollingCopy ? (
-                  <IconLoader2 className="size-3 animate-spin" />
-                ) : (
-                  <IconRefresh className="size-3 text-violet-300" />
-                )}
-                <span>Apply Template</span>
-              </Button>
-              {isMultiTake ? (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={isProcessing || isRerendering}
-                  onClick={() => void handleShuffleMultiTakeCuts()}
-                >
-                  <IconArrowsShuffle className="size-3 text-violet-300" />
-                  <span>Shuffle Cuts</span>
-                </Button>
-              ) : null}
-              {primaryClip ? (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={isProcessing || isRerendering}
-                  onClick={() => void handleRerollEdit()}
-                >
-                  <IconRefresh className={cn("size-3", isRerendering && "animate-spin")} />
-                  <span>Re-roll Edit</span>
-                </Button>
-              ) : null}
-              {primaryClip && !primarySavedInVault ? (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  disabled={isSavingToVault}
-                  onClick={() => void handleSavePrimaryToVault()}
-                  title="Promote this raw take into your reusable B-Roll Vault (exempt from retention cleanup)"
-                >
-                  {isSavingToVault ? (
-                    <IconLoader2 className="size-3 animate-spin" />
-                  ) : (
-                    <IconBookmarkPlus className="size-3 text-violet-300" />
-                  )}
-                  <span>Save to Vault</span>
-                </Button>
-              ) : primaryClip && primarySavedInVault ? (
-                <span className="inline-flex items-center gap-1 border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[0.66rem] font-medium text-emerald-300">
-                  <IconCheck className="size-3" />
-                  <span>In Vault</span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[0.7rem] font-semibold text-muted-foreground">
+                  <IconPalette className="size-3.5 text-violet-300" />
+                  <span>Look</span>
                 </span>
-              ) : null}
+                <div className="inline-flex rounded-md border border-border/70 bg-background/70 p-0.5">
+                  {COLOR_GRADE_LIST.map((g) => {
+                    const displayedColorGrade =
+                      (activeJob?.payload?.colorGrade as ColorGradePreset | undefined) ??
+                      (isProcessing ? colorGrade : (post.editRecipe?.colorGrade ?? colorGrade));
+                    const active = displayedColorGrade === g;
+                    return (
+                      <button
+                        key={g}
+                        type="button"
+                        disabled={isProcessing || isRerendering}
+                        onClick={() => void handleRerender(undefined, g)}
+                        title={COLOR_GRADE_META[g].hint}
+                        className={cn(
+                          "inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[0.7rem] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                          active
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        <span
+                          className={cn("size-1.5 rounded-full", COLOR_GRADE_META[g].swatchClass)}
+                        />
+                        <span>{COLOR_GRADE_META[g].shortLabel}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {isMultiTake && postRawClips.length > 1 ? (
             <div className="flex flex-wrap items-center gap-1.5 text-[0.68rem]">
@@ -1500,7 +1508,7 @@ function ReviewInboxCard({
           {/* Optional Per-Platform Copy Tabs (All / YT / IG / TikTok) */}
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex border border-border/75 bg-background/60 p-0.5 text-[0.68rem]">
+              <div className="inline-flex rounded-lg border border-border/75 bg-background/60 p-0.5 text-[0.68rem]">
                 {(
                   [
                     { id: "all", label: "All (Shared)" },
@@ -1530,7 +1538,7 @@ function ReviewInboxCard({
                       type="button"
                       onClick={() => setCopyTab(tab.id)}
                       className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1 font-semibold transition-colors",
+                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition-colors",
                         active
                           ? "bg-primary/25 text-violet-100"
                           : "text-muted-foreground hover:text-foreground",
@@ -1835,32 +1843,45 @@ function ReviewInboxCard({
             )}
           </div>
 
-          {/* Auto First Comment Toggle (YT Shorts & IG Reels) */}
+          {/* Compact Auto First Comment Row (expands custom text only on demand) */}
           <div
             className={cn(
-              "flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-background/55 px-2.5 py-2 text-xs",
+              "space-y-2 rounded-lg border border-border/60 bg-background/55 px-3 py-2 text-xs",
               onlyTikTokSelected && "opacity-65",
             )}
           >
-            <label
-              htmlFor={`${idPrefix}-first-comment`}
-              className="inline-flex cursor-pointer items-center gap-2 text-foreground"
-            >
-              <Switch
-                id={`${idPrefix}-first-comment`}
-                size="sm"
-                checked={autoFirstComment}
-                onCheckedChange={setAutoFirstComment}
-              />
-              <span className="font-medium">Auto First Comment</span>
-              <span className="text-xs text-muted-foreground">
-                {onlyTikTokSelected
-                  ? "(Skipped — only TikTok selected)"
-                  : "(YT Shorts & IG Reels — Track ID + link)"}
-              </span>
-            </label>
-            {autoFirstComment && !onlyTikTokSelected ? (
-              <div className="flex min-w-52 flex-1 items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor={`${idPrefix}-first-comment`}
+                className="inline-flex cursor-pointer items-center gap-2 text-foreground"
+              >
+                <Switch
+                  id={`${idPrefix}-first-comment`}
+                  size="sm"
+                  checked={autoFirstComment}
+                  onCheckedChange={setAutoFirstComment}
+                />
+                <span className="font-medium">Auto First Comment</span>
+                <span className="text-xs text-muted-foreground">
+                  {onlyTikTokSelected
+                    ? "(Skipped — TikTok only)"
+                    : firstCommentText.trim()
+                      ? "(Custom)"
+                      : "(Track ID + link on YT & IG)"}
+                </span>
+              </label>
+              {autoFirstComment && !onlyTikTokSelected ? (
+                <button
+                  type="button"
+                  onClick={() => setShowCustomFirstComment((v) => !v)}
+                  className="cursor-pointer text-xs font-medium text-violet-300 hover:text-violet-200 hover:underline"
+                >
+                  {showCustomFirstComment ? "Hide" : "Customize"}
+                </button>
+              ) : null}
+            </div>
+            {autoFirstComment && !onlyTikTokSelected && showCustomFirstComment ? (
+              <div className="flex items-center gap-2">
                 <input
                   type="text"
                   aria-label="Custom Auto First Comment"
@@ -1872,7 +1893,7 @@ function ReviewInboxCard({
                       : "Auto: Track ID + smart link (optional custom override)"
                   }
                   maxLength={400}
-                  className="h-8 flex-1 border border-border/70 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                  className="h-8 flex-1 rounded-md border border-border/70 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                 />
                 <span className="shrink-0 font-mono text-xs text-muted-foreground">
                   {firstCommentText.length}/400
@@ -1920,7 +1941,7 @@ function ReviewInboxCard({
                             : `${meta.label} — Not connected yet (link in Settings)`
                     }
                     className={cn(
-                      "inline-flex h-8 cursor-pointer items-center gap-1.5 border px-2.5 text-xs font-medium transition-colors",
+                      "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors",
                       active
                         ? meta.badgeClass
                         : "border-border/65 bg-background/50 text-muted-foreground hover:border-border hover:text-foreground",
@@ -1972,7 +1993,7 @@ function ReviewInboxCard({
               {hashtags.map((tag) => (
                 <span
                   key={tag}
-                  className="inline-flex items-center gap-1 border border-border/65 bg-background/65 px-2 py-0.5 text-xs text-muted-foreground"
+                  className="inline-flex items-center gap-1 rounded-md border border-border/65 bg-background/65 px-2 py-0.5 text-xs text-muted-foreground"
                 >
                   <span>{tag}</span>
                   <button
@@ -2583,7 +2604,7 @@ export function CreateReviewTab({
   hashtagPresets,
   recentJobs,
   nextAvailableSlot,
-  geminiStatus,
+  geminiStatus: _geminiStatus,
   initialQuickAction,
   onClearQuickAction,
   onRefresh,
@@ -2619,7 +2640,9 @@ export function CreateReviewTab({
     profile.defaultEditPreset || "punchy",
   );
   const [fullAutopilot, setFullAutopilot] = useState<boolean>(Boolean(profile.fullAutopilot));
-  const [verifySyncBeforeEdit, setVerifySyncBeforeEdit] = useState<boolean>(false);
+  const [verifySyncBeforeEdit, setVerifySyncBeforeEdit] = useState<boolean>(
+    Boolean(profile.alwaysPreviewSync),
+  );
   const [stagedSyncSession, setStagedSyncSession] = useState<{
     track: ArtistCatalogItemRecord;
     trackAnalysis: TrackAudioAnalysis;
@@ -2636,7 +2659,7 @@ export function CreateReviewTab({
     return fromProfile.length > 0 ? fromProfile : ["youtube_shorts", "instagram_reels", "tiktok"];
   });
 
-  const [showMobileOptions, setShowMobileOptions] = useState(false);
+  const [uploadOptionsOpen, setUploadOptionsOpen] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadCountText, setUploadCountText] = useState("");
@@ -2696,7 +2719,25 @@ export function CreateReviewTab({
     });
   }, []);
 
-  // Hydrate saved drop zone preferences FIRST, then apply ?quick=record|upload without overwriting it
+  // Sync workspace defaults whenever Settings are updated
+  const profileUpdatedKey = String(profile.updatedAt ?? "");
+  const lastProfileSyncRef = useRef(profileUpdatedKey);
+  useEffect(() => {
+    if (profileUpdatedKey === lastProfileSyncRef.current) return;
+    lastProfileSyncRef.current = profileUpdatedKey;
+    const nextContentMode =
+      profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music";
+    setContentMode(nextContentMode);
+    if (nextContentMode === "creator_brand" && ingestMode === "auto_edit") {
+      setIngestMode("direct_upload");
+    }
+    setSelectedPreset(profile.defaultEditPreset || "punchy");
+    setFullAutopilot(Boolean(profile.fullAutopilot));
+    setVerifySyncBeforeEdit(Boolean(profile.alwaysPreviewSync));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileUpdatedKey]);
+
+  // Hydrate saved session preferences FIRST, then apply ?quick=record|upload without overwriting it
   useEffect(() => {
     const saved = loadSavedDropPrefs();
     let resolvedTrackId = selectedTrackId;
@@ -2706,6 +2747,7 @@ export function CreateReviewTab({
     }
     if (
       !initialQuickAction &&
+      profile.defaultContentMode !== "creator_brand" &&
       (saved.ingestMode === "auto_edit" ||
         saved.ingestMode === "record" ||
         saved.ingestMode === "direct_upload")
@@ -2727,19 +2769,6 @@ export function CreateReviewTab({
       saved.packCount === 8
     ) {
       setPackCount(saved.packCount);
-    }
-    if (
-      saved.selectedPreset === "subtle" ||
-      saved.selectedPreset === "punchy" ||
-      saved.selectedPreset === "hard"
-    ) {
-      setSelectedPreset(saved.selectedPreset);
-    }
-    if (typeof saved.fullAutopilot === "boolean") {
-      setFullAutopilot(saved.fullAutopilot);
-    }
-    if (typeof saved.verifySyncBeforeEdit === "boolean") {
-      setVerifySyncBeforeEdit(saved.verifySyncBeforeEdit);
     }
     const savedPlatforms = saved.selectedPlatforms?.filter((p): p is PublishablePlatform =>
       PUBLISHABLE_PLATFORMS.includes(p),
@@ -2791,7 +2820,7 @@ export function CreateReviewTab({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialQuickAction, catalog]);
 
-  // Persist Drop Zone preferences after initial client hydration
+  // Persist transient Drop Zone session preferences (workspace defaults live in Settings)
   useEffect(() => {
     if (!prefsHydratedRef.current || typeof window === "undefined") return;
     try {
@@ -2803,11 +2832,8 @@ export function CreateReviewTab({
         ingestMode,
         multiFileBehavior,
         packCount,
-        selectedPreset,
         selectedPlatforms,
         knownConnectedPlatforms,
-        fullAutopilot,
-        verifySyncBeforeEdit,
       };
       window.localStorage.setItem(DROP_PREFS_STORAGE_KEY, JSON.stringify(prefs));
     } catch {
@@ -2818,11 +2844,8 @@ export function CreateReviewTab({
     ingestMode,
     multiFileBehavior,
     packCount,
-    selectedPreset,
     selectedPlatforms,
     connections,
-    fullAutopilot,
-    verifySyncBeforeEdit,
   ]);
 
   const reviewPosts = posts.filter(
@@ -3813,500 +3836,324 @@ export function CreateReviewTab({
     }
   };
 
+  const defaultContentModeFromProfile: "music" | "creator_brand" =
+    profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music";
+  const defaultPresetFromProfile: EditPreset = profile.defaultEditPreset || "punchy";
+  const defaultAutopilotFromProfile = Boolean(profile.fullAutopilot);
+  const defaultSyncCheckFromProfile = Boolean(profile.alwaysPreviewSync);
+
+  const hasCustomUploadOverrides =
+    contentMode !== defaultContentModeFromProfile ||
+    (needsMasterAudio && selectedPreset !== defaultPresetFromProfile) ||
+    (needsMasterAudio && fullAutopilot !== defaultAutopilotFromProfile) ||
+    (ingestMode === "auto_edit" && verifySyncBeforeEdit !== defaultSyncCheckFromProfile);
+
+  const resetUploadOptionsToDefaults = () => {
+    setContentMode(defaultContentModeFromProfile);
+    if (defaultContentModeFromProfile === "creator_brand" && ingestMode === "auto_edit") {
+      setIngestMode("direct_upload");
+    }
+    setSelectedPreset(defaultPresetFromProfile);
+    setFullAutopilot(defaultAutopilotFromProfile);
+    setVerifySyncBeforeEdit(defaultSyncCheckFromProfile);
+    const connected = connections
+      .map((c) => c.platform)
+      .filter((p): p is PublishablePlatform => PUBLISHABLE_PLATFORMS.includes(p));
+    if (connected.length > 0) {
+      setSelectedPlatforms(connected);
+    } else {
+      const fromProfile = (profile.targetPlatforms ?? []).filter((p): p is PublishablePlatform =>
+        PUBLISHABLE_PLATFORMS.includes(p as PublishablePlatform),
+      );
+      setSelectedPlatforms(
+        fromProfile.length > 0 ? fromProfile : ["youtube_shorts", "instagram_reels", "tiktok"],
+      );
+    }
+  };
+
+  const selectedChannelsSummary = selectedPlatforms
+    .map((p) => PLATFORM_META[p].shortLabel)
+    .join(", ");
+  const hasUnlinkedSelectedChannel = selectedPlatforms.some(
+    (p) => !connections.some((c) => c.platform === p),
+  );
+
   return (
     <div className="space-y-6">
       {/* ====================================================================
-          1. FAST DROP ZONE (AUTO-EDIT OR DIRECT UPLOAD)
+          1. FAST DROP ZONE (AUTO-EDIT, RECORD, OR DIRECT UPLOAD)
           ==================================================================== */}
-      <section className="space-y-4 border border-border/80 bg-card/55 p-4 backdrop-blur-md sm:p-5">
-        {/* Header Row: Context + Distinct Mode Controls */}
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+      <section className="space-y-4 rounded-xl border border-border/80 bg-card/60 p-4 backdrop-blur-md sm:p-5">
+        {/* Header Row: Clean Title + Single Upload Mode Switcher */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 font-medium">
                 <IconCalendarClock className="size-3.5 text-violet-300" />
                 <span>Next slot:</span>
-                <strong className="text-foreground">
+                <strong className="font-semibold text-foreground">
                   {formatSlot(nextAvailableSlot, studioTz)}
                 </strong>
               </span>
-              {geminiStatus ? (
-                <>
-                  <span className="text-border">•</span>
-                  <span
-                    title={
-                      geminiStatus.configured
-                        ? `Active AI model: ${geminiStatus.model}`
-                        : "Set GEMINI_API_KEY in .env to enable AI Director"
-                    }
-                    className={cn(
-                      "inline-flex items-center gap-1.5 text-[0.7rem] font-medium",
-                      geminiStatus.configured ? "text-emerald-300" : "text-muted-foreground",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        "size-1.5 rounded-full",
-                        geminiStatus.configured ? "bg-emerald-400" : "bg-slate-500",
-                      )}
-                    />
-                    <span>{geminiStatus.configured ? "AI Director Ready" : "DSP Mode"}</span>
-                  </span>
-                </>
+              {isCreatorBrandMode ? (
+                <Badge
+                  variant="outline"
+                  className="border-primary/40 bg-primary/12 text-[0.68rem] text-violet-200"
+                >
+                  Creator Mode
+                </Badge>
               ) : null}
             </div>
 
             <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
               {ingestMode === "record"
-                ? "Record Synced Clip In-App"
+                ? isCreatorBrandMode
+                  ? "Record Video Clip"
+                  : "Record Synced Clips"
                 : ingestMode === "auto_edit"
-                  ? "Auto-Sync & Edit Raw Clips"
-                  : "Direct Upload Edited Clips"}
+                  ? "Auto-Edit Raw Clips"
+                  : isCreatorBrandMode
+                    ? "Upload Video Clip"
+                    : "Direct Upload"}
             </h2>
             <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
               {ingestMode === "record"
-                ? "Plays your track directly at full speaker loudness while capturing video-only takes with exact clock-locked sync — no room-mic detection errors."
+                ? isCreatorBrandMode
+                  ? "Record talking-head or studio clips directly with your camera and mic."
+                  : "Plays your track aloud while capturing clock-synced angles straight into Auto-Edit."
                 : ingestMode === "auto_edit"
-                  ? `Matches room audio to your master track, swaps clean audio (${profile.audioHeadroomDb ?? -1.5} dB trim), and renders beat-synced zooms & shakes.`
-                  : "Uploads your finished vertical videos directly into Review Inbox without re-encoding."}
+                  ? `Matches room audio to your master track, swaps in clean audio (${profile.audioHeadroomDb ?? -1.5} dB), and cuts zooms & shakes to the beat.`
+                  : "Uploads finished, talking-head, or BTS videos directly to Review Inbox without re-editing."}
             </p>
           </div>
 
-          {/* Right Controls: Explicit Music vs Creator Brand Switcher + Ingest Mode + Auto-Approve */}
-          <div className="flex w-full flex-wrap items-center gap-2.5 lg:w-auto">
-            <div
-              role="group"
-              aria-label="Content mode"
-              className="inline-flex rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs"
-            >
+          {/* Single Primary Mode Switcher */}
+          <div
+            role="group"
+            aria-label="Upload mode"
+            className="flex w-full shrink-0 items-center rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
+          >
+            {!isCreatorBrandMode ? (
               <button
                 type="button"
-                aria-pressed={contentMode === "music"}
-                onClick={() => {
-                  setContentMode("music");
-                  if (ingestMode === "direct_upload" && catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)) {
-                    setIngestMode("auto_edit");
-                  }
-                }}
+                aria-pressed={ingestMode === "auto_edit"}
+                onClick={() => setIngestMode("auto_edit")}
                 className={cn(
-                  "inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors",
-                  contentMode === "music"
-                    ? "bg-primary text-primary-foreground"
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                  ingestMode === "auto_edit"
+                    ? "bg-primary text-primary-foreground shadow-sm"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <IconMusic className="size-3.5" />
-                <span>Music Mode</span>
+                <IconWand className="size-3.5" />
+                <span>Auto-Edit</span>
               </button>
-              <button
-                type="button"
-                aria-pressed={contentMode === "creator_brand"}
-                onClick={() => {
-                  setContentMode("creator_brand");
-                  if (ingestMode === "auto_edit") {
-                    setIngestMode("direct_upload");
-                  }
-                }}
-                className={cn(
-                  "inline-flex min-h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 font-medium transition-colors",
-                  contentMode === "creator_brand"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconVideo className="size-3.5" />
-                <span>Creator Brand</span>
-              </button>
-            </div>
-
-            <div
-              role="group"
-              aria-label="Upload mode"
-              className="flex w-full flex-wrap items-center rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
-            >
-              {!isCreatorBrandMode ? (
-                <button
-                  type="button"
-                  aria-pressed={ingestMode === "auto_edit"}
-                  onClick={() => setIngestMode("auto_edit")}
-                  className={cn(
-                    "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
-                    ingestMode === "auto_edit"
-                      ? "bg-primary text-primary-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  <IconWand className="size-3.5" />
-                  <span>Auto-Edit</span>
-                </button>
-              ) : null}
-              <button
-                type="button"
-                aria-pressed={ingestMode === "record"}
-                onClick={() => setIngestMode("record")}
-                className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
-                  ingestMode === "record"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconCamera className="size-3.5" />
-                <span>{isCreatorBrandMode ? "Record Mic" : "Record"}</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={ingestMode === "direct_upload"}
-                onClick={() => setIngestMode("direct_upload")}
-                title="Upload talking-head, studio BTS, tour vlog, or pre-edited clips without needing a master track"
-                className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2.5 font-semibold transition-colors sm:flex-none sm:px-3",
-                  ingestMode === "direct_upload"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconVideo className="size-3.5" />
-                <span>{isCreatorBrandMode ? "Upload Clip" : "Direct Upload"}</span>
-              </button>
-            </div>
-
-            {ingestMode === "auto_edit" ? (
-              <label
-                htmlFor={`${dropZoneId}-sync-first`}
-                title="Always open the interactive Pre-Edit Sync Studio after uploading (it also opens automatically whenever any angle has low/quiet music audio)"
-                className={cn(
-                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
-                  verifySyncBeforeEdit
-                    ? "border-violet-400/55 bg-primary/18 text-violet-100"
-                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconWaveSine
-                  className={cn(
-                    "size-3.5",
-                    verifySyncBeforeEdit ? "text-violet-300" : "text-muted-foreground",
-                  )}
-                />
-                <span>Sync First</span>
-                <Switch
-                  id={`${dropZoneId}-sync-first`}
-                  size="sm"
-                  checked={verifySyncBeforeEdit}
-                  onCheckedChange={(checked) => setVerifySyncBeforeEdit(checked)}
-                />
-              </label>
             ) : null}
-
-            {needsMasterAudio ? (
-              <label
-                htmlFor={`${dropZoneId}-autopilot`}
-                title={
-                  fullAutopilot
-                    ? "Auto-Approve ON: skips Review and auto-schedules when sync ≥ 35% and AI succeeds; holds in Review otherwise"
-                    : "Review First: every rendered edit lands in Review Inbox for approval"
-                }
-                className={cn(
-                  "inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-xs font-medium transition-colors select-none",
-                  fullAutopilot
-                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
-                    : "border-border/80 bg-background/70 text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {fullAutopilot ? (
-                  <IconRocket className="size-3.5 text-emerald-300" />
-                ) : (
-                  <IconShieldCheck className="size-3.5 text-muted-foreground" />
-                )}
-                <span>{fullAutopilot ? "Full Autopilot" : "Review First"}</span>
-                <Switch
-                  id={`${dropZoneId}-autopilot`}
-                  size="sm"
-                  checked={fullAutopilot}
-                  onCheckedChange={(checked) => setFullAutopilot(checked)}
-                />
-              </label>
-            ) : null}
+            <button
+              type="button"
+              aria-pressed={ingestMode === "record"}
+              onClick={() => setIngestMode("record")}
+              className={cn(
+                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                ingestMode === "record"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <IconCamera className="size-3.5" />
+              <span>{isCreatorBrandMode ? "Record Mic" : "Record"}</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={ingestMode === "direct_upload"}
+              onClick={() => setIngestMode("direct_upload")}
+              title="Upload finished vertical videos, talking-head, or BTS clips without re-editing"
+              className={cn(
+                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                ingestMode === "direct_upload"
+                  ? "bg-primary text-primary-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <IconVideo className="size-3.5" />
+              <span>{isCreatorBrandMode ? "Upload Clip" : "Direct Upload"}</span>
+            </button>
           </div>
         </div>
 
-        {/* Track + FX Preset + Multi-Clip + Channels Row (Uniform h-9 Baseline) */}
-        <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-2 lg:flex lg:flex-wrap lg:items-end">
-          {/* Track Selector */}
-          <div className="min-w-[220px] flex-1 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
+        {/* Focused Primary Controls: Only what actually changes per upload */}
+        <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+          {/* Track Selector (Music Mode) OR Topic Notes (Creator Mode) */}
+          {!isCreatorBrandMode ? (
+            <div className="min-w-0 space-y-1.5">
               <label
                 htmlFor={`${dropZoneId}-track`}
-                className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
               >
-                Track / Demo {needsMasterAudio ? "(Required)" : "(Optional)"}
+                Track / Demo {needsMasterAudio ? "" : "(Optional)"}
               </label>
-              {needsMasterAudio ? (
-                <button
-                  type="button"
-                  aria-expanded={showMobileOptions}
-                  aria-controls={`${dropZoneId}-mobile-options`}
-                  onClick={() => setShowMobileOptions((v) => !v)}
-                  className="inline-flex min-h-7 cursor-pointer items-center gap-1 text-xs font-semibold text-violet-300 hover:underline sm:hidden"
+              <div className="flex items-center gap-2">
+                <StudioSelect
+                  id={`${dropZoneId}-track`}
+                  value={selectedTrackId}
+                  onChange={(e) => setSelectedTrackId(e.target.value)}
+                  className="font-semibold"
                 >
-                  <span>
-                    {showMobileOptions
-                      ? "Hide FX options"
-                      : `${PRESET_LABELS[selectedPreset].label} · ${multiFileBehavior === "pack" ? "Pack" : multiFileBehavior === "separate" ? "Separate" : "1 Edit"}`}
-                  </span>
-                  <IconChevronDown
-                    className={cn("size-3.5 transition-transform", showMobileOptions && "rotate-180")}
-                  />
-                </button>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-2">
-              <StudioSelect
-                id={`${dropZoneId}-track`}
-                value={selectedTrackId}
-                onChange={(e) => setSelectedTrackId(e.target.value)}
-                className="font-semibold"
-              >
-                <option value="">No track linked</option>
-                {catalog.map((item) => {
-                  const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
-                  return (
-                    <option key={item.id} value={item.id}>
-                      {item.title} ({item.bpm ?? 200} BPM)
-                      {item.audioAnalysis
-                        ? " — Analyzed"
-                        : !hasAudio
-                          ? " — No audio"
-                          : ""}
-                    </option>
-                  );
-                })}
-              </StudioSelect>
-              {catalog.length === 0 ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => onNavigateTab("releases", "tracks")}
-                >
-                  Sync Tracks
-                </Button>
-              ) : null}
-            </div>
-          </div>
-
-          {needsMasterAudio ? (
-            <div
-              id={`${dropZoneId}-mobile-options`}
-              className={cn(
-                "flex-wrap items-end gap-3 sm:col-span-2 sm:flex lg:col-span-1",
-                showMobileOptions ? "flex" : "hidden sm:flex",
-              )}
-            >
-              {/* Beat FX Preset */}
-              <div className="space-y-1.5">
-                <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Beat FX Preset
-                </span>
-                <div
-                  role="group"
-                  aria-label="Beat FX Preset"
-                  className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
-                >
-                  {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => (
-                    <button
-                      key={p}
-                      type="button"
-                      aria-pressed={selectedPreset === p}
-                      title={PRESET_LABELS[p].hint}
-                      onClick={() => setSelectedPreset(p)}
-                      className={cn(
-                        "h-full cursor-pointer px-3 text-xs font-semibold transition-colors",
-                        selectedPreset === p
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {PRESET_LABELS[p].label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Output Mode (Single Edit / Content Pack / Separate) */}
-              <div className="space-y-1.5">
-                <span
-                  className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
-                  title="Choose 1 edit/mashup, a multi-video Content Pack across drops & highlights, or separate posts per clip"
-                >
-                  Output Mode
-                </span>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <div
-                    role="group"
-                    aria-label="Output mode"
-                    className="inline-flex h-9 items-center border border-border/80 bg-background/80 p-0.5"
+                  <option value="">No track linked</option>
+                  {catalog.map((item) => {
+                    const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
+                    return (
+                      <option key={item.id} value={item.id}>
+                        {item.title} ({item.bpm ?? 200} BPM)
+                        {item.audioAnalysis
+                          ? " — Analyzed"
+                          : !hasAudio
+                            ? " — No audio"
+                            : ""}
+                      </option>
+                    );
+                  })}
+                </StudioSelect>
+                {catalog.length === 0 ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onNavigateTab("releases", "tracks")}
                   >
-                    <button
-                      type="button"
-                      aria-pressed={multiFileBehavior === "mashup"}
-                      onClick={() => setMultiFileBehavior("mashup")}
-                      title="1 clip = Single-Take edit; 2–6 clips = 1 Beat-Cut Mashup video"
-                      className={cn(
-                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
-                        multiFileBehavior === "mashup"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      1 Edit / Mashup
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={multiFileBehavior === "pack"}
-                      onClick={() => setMultiFileBehavior("pack")}
-                      title="Mine 1–6 full-song takes into multiple distinct videos across drops & kick switches"
-                      className={cn(
-                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
-                        multiFileBehavior === "pack"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Content Pack
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={multiFileBehavior === "separate"}
-                      onClick={() => setMultiFileBehavior("separate")}
-                      title="Create one separate single-take post per uploaded video"
-                      className={cn(
-                        "h-full cursor-pointer px-2.5 text-xs font-semibold transition-colors",
-                        multiFileBehavior === "separate"
-                          ? "bg-primary text-primary-foreground"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Separate
-                    </button>
-                  </div>
-
-                  {multiFileBehavior === "pack" ? (
-                    <div
-                      role="group"
-                      aria-label="Content Pack video count"
-                      className="inline-flex h-9 items-center border border-violet-400/50 bg-background/80 p-0.5"
-                    >
-                      {PACK_COUNT_OPTIONS.map((cnt) => (
-                        <button
-                          key={String(cnt)}
-                          type="button"
-                          aria-pressed={packCount === cnt}
-                          onClick={() => setPackCount(cnt)}
-                          title={
-                            cnt === "auto"
-                              ? "Auto-pick count from detected drops & highlights (2–8 videos)"
-                              : `Generate ${cnt} distinct videos`
-                          }
-                          className={cn(
-                            "h-full cursor-pointer px-2 text-xs font-semibold transition-colors",
-                            packCount === cnt
-                              ? "bg-primary text-primary-foreground"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
-                        >
-                          {cnt === "auto" ? "Auto" : cnt}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                </div>
+                    Sync Tracks
+                  </Button>
+                ) : null}
               </div>
             </div>
           ) : null}
 
-          {/* Creator Brand Notes (shown in Creator / Direct mode when no track is required) */}
-          {ingestMode === "direct_upload" ? (
-            <div className="min-w-[240px] flex-1 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor={`${dropZoneId}-creator-notes`}
-                  className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+          {/* Output Mode (only when Auto-Editing / Recording with a Track) */}
+          {needsMasterAudio ? (
+            <div className="space-y-1.5">
+              <span
+                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                title="Choose 1 edit/mashup, a multi-video Content Pack across drops & highlights, or separate posts per clip"
+              >
+                Output
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="Output mode"
+                  className="inline-flex h-9 items-center rounded-lg border border-border/80 bg-background/80 p-0.5"
                 >
-                  Topic / Creator Notes (Optional)
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[0.68rem] text-violet-200 select-none">
-                  <Switch
-                    size="sm"
-                    checked={useCreatorAiCopy}
-                    onCheckedChange={(checked) => setUseCreatorAiCopy(checked)}
-                  />
-                  <span>Template Copy</span>
-                </label>
+                  <button
+                    type="button"
+                    aria-pressed={multiFileBehavior === "mashup"}
+                    onClick={() => setMultiFileBehavior("mashup")}
+                    title="1 clip = single edit; 2–6 clips = 1 beat-cut mashup video"
+                    className={cn(
+                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      multiFileBehavior === "mashup"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    1 Edit / Mashup
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={multiFileBehavior === "pack"}
+                    onClick={() => setMultiFileBehavior("pack")}
+                    title="Turn 1–6 takes into multiple distinct videos across drops & highlights"
+                    className={cn(
+                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      multiFileBehavior === "pack"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Content Pack
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={multiFileBehavior === "separate"}
+                    onClick={() => setMultiFileBehavior("separate")}
+                    title="Create one separate post per uploaded clip"
+                    className={cn(
+                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      multiFileBehavior === "separate"
+                        ? "bg-primary text-primary-foreground"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    Separate
+                  </button>
+                </div>
+
+                {multiFileBehavior === "pack" ? (
+                  <div
+                    role="group"
+                    aria-label="Content Pack video count"
+                    className="inline-flex h-9 items-center rounded-lg border border-violet-400/50 bg-background/80 p-0.5"
+                  >
+                    {PACK_COUNT_OPTIONS.map((cnt) => (
+                      <button
+                        key={String(cnt)}
+                        type="button"
+                        aria-pressed={packCount === cnt}
+                        onClick={() => setPackCount(cnt)}
+                        title={
+                          cnt === "auto"
+                            ? "Auto-pick count from detected drops & highlights (2–8 videos)"
+                            : `Generate ${cnt} distinct videos`
+                        }
+                        className={cn(
+                          "h-full cursor-pointer rounded-md px-2 text-xs font-semibold transition-colors",
+                          packCount === cnt
+                            ? "bg-primary text-primary-foreground"
+                            : "text-muted-foreground hover:text-foreground",
+                        )}
+                      >
+                        {cnt === "auto" ? "Auto" : cnt}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
               </div>
+            </div>
+          ) : null}
+
+          {/* Topic / Notes (Direct Upload or Creator Brand Record) */}
+          {ingestMode === "direct_upload" || isCreatorBrandMode ? (
+            <div
+              className={cn(
+                "min-w-0 space-y-1.5",
+                isCreatorBrandMode && "sm:col-span-2",
+              )}
+            >
+              <label
+                htmlFor={`${dropZoneId}-creator-notes`}
+                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+              >
+                Topic / Notes (Optional)
+              </label>
               <input
                 id={`${dropZoneId}-creator-notes`}
                 type="text"
                 value={creatorTopicNote}
                 onChange={(e) => setCreatorTopicNote(e.target.value)}
-                placeholder="e.g. Studio BTS talking about mixing the new single, tour recap..."
-                className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                placeholder="e.g. Studio BTS talking about the new kick, tour recap..."
+                className="h-9 w-full rounded-md border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
               />
             </div>
           ) : null}
-
-          {/* Target Channels (Always Visible on Mobile & Desktop) */}
-          <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
-            <span className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
-              Target Channels
-            </span>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {PUBLISHABLE_PLATFORMS.map((p) => {
-                const meta = PLATFORM_META[p];
-                const active = selectedPlatforms.includes(p);
-                const isLinked = connections.some((c) => c.platform === p);
-                return (
-                  <button
-                    key={p}
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => togglePlatform(p)}
-                    title={
-                      isLinked
-                        ? `${meta.label} (${active ? "Selected" : "Click to include"} • Connected)`
-                        : `${meta.label} (${active ? "Selected" : "Click to include"} • Not connected yet)`
-                    }
-                    className={cn(
-                      "inline-flex h-9 cursor-pointer items-center gap-1.5 border px-3 text-xs font-semibold transition-colors",
-                      active
-                        ? meta.badgeClass
-                        : "border-border/75 bg-background/60 text-muted-foreground hover:border-border hover:text-foreground",
-                    )}
-                  >
-                    {active ? <IconCheck className="size-3.5 shrink-0" /> : null}
-                    <meta.Icon className="size-3.5 shrink-0" />
-                    <span>{meta.shortLabel}</span>
-                    {!isLinked ? (
-                      <span
-                        className="size-1.5 shrink-0 rounded-full bg-amber-400"
-                        title="Not connected in Channels settings"
-                      />
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
         </div>
 
         {/* Inline Warning when Auto-Edit / Record lacks master audio */}
         {autoEditBlockedByTrack ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
             <div className="flex items-center gap-2">
               <IconAlertTriangle className="size-4 shrink-0 text-amber-300" />
               <span>
                 {ingestMode === "record"
-                  ? "In-App Recording needs a track with master audio so you can dance along in sync."
-                  : "Auto-Edit needs a track with master audio for acoustic sync."}
+                  ? "Synced recording needs a track with master audio so you can film along to it."
+                  : "Auto-Edit needs a track with master audio to sync your footage."}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -4329,7 +4176,7 @@ export function CreateReviewTab({
         ) : null}
 
         {ingestMode === "record" ? (
-          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
+          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
             {uploadSnapshot ? (
               <UploadPipelinePanel
                 snapshot={uploadSnapshot}
@@ -4350,26 +4197,29 @@ export function CreateReviewTab({
               </div>
             ) : (
               <>
-                <div className="flex size-12 items-center justify-center border border-rose-500/45 bg-rose-500/15 text-rose-300">
+                <div className="flex size-12 items-center justify-center rounded-xl border border-rose-500/45 bg-rose-500/15 text-rose-300">
                   <IconCamera className="size-6" />
                 </div>
                 <div className="space-y-1">
                   <p className="text-sm font-bold text-foreground">
-                    {selectedTrack && trackHasMasterAudio
-                      ? `Ready to film with ${selectedTrack.title}`
-                      : "Select a track with audio above to start filming"}
+                    {isCreatorBrandMode
+                      ? "Ready to record with camera & mic"
+                      : selectedTrack && trackHasMasterAudio
+                        ? `Ready to film with ${selectedTrack.title}`
+                        : "Select a track with audio above to start filming"}
                   </p>
                   <p className="max-w-lg text-xs text-muted-foreground">
-                    Pick any drop or timestamp on the waveform, set a countdown with 2s music
-                    lead-in, and capture 1–6 synced angles straight into Auto-Edit.
+                    {isCreatorBrandMode
+                      ? "Capture talking-head or behind-the-scenes clips and send them straight to your Review Inbox."
+                      : "Pick any drop or timestamp on the waveform, set a countdown with lead-in audio, and film 1–6 synced angles."}
                   </p>
                 </div>
                 <Button
                   type="button"
                   size="lg"
-                  disabled={!selectedTrack || !trackHasMasterAudio}
+                  disabled={!isCreatorBrandMode && (!selectedTrack || !trackHasMasterAudio)}
                   onClick={() => setCameraStudioOpen(true)}
-                  className="mt-1 bg-rose-600 px-6 font-bold text-white hover:bg-rose-500 border-rose-500"
+                  className="mt-1 border-rose-500 bg-rose-600 px-6 font-bold text-white hover:bg-rose-500"
                 >
                   <IconCamera className="size-4.5" />
                   <span>Open Camera Studio</span>
@@ -4416,7 +4266,7 @@ export function CreateReviewTab({
                 }
               }}
               className={cn(
-                "flex flex-col items-center justify-center gap-2 border border-dashed px-4 py-8 text-center transition-all focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none",
+                "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-9 text-center transition-all focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none",
                 autoEditBlockedByTrack
                   ? "cursor-not-allowed border-border/50 bg-background/35 opacity-60"
                   : isDragging
@@ -4446,7 +4296,7 @@ export function CreateReviewTab({
                 </div>
               ) : (
                 <>
-                  <div className="flex size-11 items-center justify-center border border-violet-400/35 bg-primary/18 text-violet-200">
+                  <div className="flex size-11 items-center justify-center rounded-xl border border-violet-400/35 bg-primary/18 text-violet-200">
                     <IconUpload className="size-5" />
                   </div>
                   <p className="text-sm font-semibold text-foreground">
@@ -4454,25 +4304,361 @@ export function CreateReviewTab({
                       ? "Select a track with master audio above first"
                       : ingestMode === "auto_edit"
                         ? "Drop raw clip(s) here or click to browse"
-                        : "Drop edited vertical video(s) here or click to browse"}
+                        : "Drop video clip(s) here or click to browse"}
                   </p>
                   <p className="max-w-lg text-xs text-muted-foreground">
-                    MP4 / MOV / WebM up to {MAX_VIDEO_DURATION_SEC / 60} min (auto-optimized) •{" "}
+                    MP4, MOV, or WebM up to {MAX_VIDEO_DURATION_SEC / 60} min ·{" "}
                     {ingestMode === "auto_edit"
                       ? selectedTrack && trackHasMasterAudio
                         ? multiFileBehavior === "pack"
-                          ? `Drop 1–6 takes of ${selectedTrack.title} to generate ${packCount === "auto" ? "an Auto Content Pack (2–8 videos)" : `${packCount} distinct videos`} across drops & kick switches`
+                          ? `1–6 takes of ${selectedTrack.title} → ${packCount === "auto" ? "2–8 distinct videos" : `${packCount} distinct videos`} across drops & highlights`
                           : multiFileBehavior === "mashup"
                             ? `1 clip for Single-Take, or 2–6 takes of ${selectedTrack.title} for a Beat-Cut Mashup`
-                            : `Auto-syncs each clip to ${selectedTrack.title} as separate posts`
+                            : `Each clip becomes its own synced post for ${selectedTrack.title}`
                         : "Pick a track with audio above or switch to Direct Upload"
-                      : "Adds directly to Review Inbox without re-encoding"}
+                      : "Adds straight to Review Inbox without re-encoding"}
                   </p>
                 </>
               )}
             </div>
           </>
         )}
+
+        {/* Quiet Active-Defaults Summary + Upload Options Popover */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
+            {needsMasterAudio ? (
+              <>
+                <span>
+                  <strong className="font-medium text-foreground/90">
+                    {PRESET_LABELS[selectedPreset].label}
+                  </strong>{" "}
+                  Beat FX
+                </span>
+                <span aria-hidden="true" className="text-border">
+                  ·
+                </span>
+              </>
+            ) : null}
+            <span className="inline-flex items-center gap-1.5">
+              <span>{selectedChannelsSummary}</span>
+              {hasUnlinkedSelectedChannel ? (
+                <span
+                  className="size-1.5 rounded-full bg-amber-400"
+                  title="One or more selected channels are not connected yet"
+                />
+              ) : null}
+            </span>
+            {needsMasterAudio ? (
+              <>
+                <span aria-hidden="true" className="text-border">
+                  ·
+                </span>
+                {fullAutopilot ? (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 text-[0.7rem] font-medium text-emerald-200">
+                    <IconRocket className="size-3" />
+                    <span>Full Autopilot</span>
+                  </span>
+                ) : (
+                  <span>Lands in Review Inbox</span>
+                )}
+              </>
+            ) : null}
+            {ingestMode === "auto_edit" && verifySyncBeforeEdit ? (
+              <>
+                <span aria-hidden="true" className="text-border">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-md border border-violet-400/45 bg-primary/15 px-1.5 py-0.5 text-[0.7rem] font-medium text-violet-200">
+                  <IconWaveSine className="size-3" />
+                  <span>Check audio sync before editing</span>
+                </span>
+              </>
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <Popover open={uploadOptionsOpen} onOpenChange={setUploadOptionsOpen}>
+              <PopoverTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    className="gap-1.5"
+                    aria-label="Upload options"
+                  />
+                }
+              >
+                <IconAdjustmentsHorizontal className="size-3.5 text-violet-300" />
+                <span>Options</span>
+                {hasCustomUploadOverrides ? (
+                  <span
+                    aria-hidden="true"
+                    className="size-1.5 rounded-full bg-violet-400"
+                  />
+                ) : null}
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-[min(24rem,calc(100vw-2rem))] space-y-4 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-semibold text-foreground">Upload Options</p>
+                    <p className="text-xs text-muted-foreground">
+                      Fine-tune this upload without changing your workspace defaults.
+                    </p>
+                  </div>
+                  {hasCustomUploadOverrides ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={resetUploadOptionsToDefaults}
+                      className="text-violet-300 hover:text-violet-200"
+                    >
+                      Reset
+                    </Button>
+                  ) : null}
+                </div>
+
+                {/* Beat FX Intensity (Music Auto-Edit / Record) */}
+                {needsMasterAudio ? (
+                  <div className="space-y-1.5">
+                    <span className="block text-xs font-semibold text-foreground">
+                      Beat FX Intensity
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Beat FX Preset"
+                      className="grid grid-cols-3 rounded-lg border border-border/80 bg-background/80 p-0.5"
+                    >
+                      {(["subtle", "punchy", "hard"] as EditPreset[]).map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          aria-pressed={selectedPreset === p}
+                          onClick={() => setSelectedPreset(p)}
+                          className={cn(
+                            "h-8 cursor-pointer rounded-md text-xs font-semibold transition-colors",
+                            selectedPreset === p
+                              ? "bg-primary text-primary-foreground"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          {PRESET_LABELS[p].label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[0.7rem] text-muted-foreground">
+                      {PRESET_LABELS[selectedPreset].hint}
+                    </p>
+                  </div>
+                ) : null}
+
+                {/* Target Channels */}
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-semibold text-foreground">
+                    Target Channels
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {PUBLISHABLE_PLATFORMS.map((p) => {
+                      const meta = PLATFORM_META[p];
+                      const active = selectedPlatforms.includes(p);
+                      const isLinked = connections.some((c) => c.platform === p);
+                      return (
+                        <button
+                          key={p}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => togglePlatform(p)}
+                          title={
+                            isLinked
+                              ? `${meta.label} (${active ? "Selected" : "Click to include"} • Connected)`
+                              : `${meta.label} (${active ? "Selected" : "Click to include"} • Not connected yet)`
+                          }
+                          className={cn(
+                            "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold transition-colors",
+                            active
+                              ? meta.badgeClass
+                              : "border-border/75 bg-background/60 text-muted-foreground hover:border-border hover:text-foreground",
+                          )}
+                        >
+                          {active ? <IconCheck className="size-3.5 shrink-0" /> : null}
+                          <meta.Icon className="size-3.5 shrink-0" />
+                          <span>{meta.shortLabel}</span>
+                          {!isLinked ? (
+                            <span
+                              className="size-1.5 shrink-0 rounded-full bg-amber-400"
+                              title="Not connected in Channels settings"
+                            />
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Sync & Autopilot Toggles with plain-English explanations */}
+                {needsMasterAudio ? (
+                  <div className="divide-y divide-border/60 rounded-lg border border-border/70 bg-background/60">
+                    {ingestMode === "auto_edit" ? (
+                      <label
+                        htmlFor={`${dropZoneId}-sync-first`}
+                        className="flex cursor-pointer items-start justify-between gap-3 p-3"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <span className="block text-xs font-semibold text-foreground">
+                            Check Audio Sync Before Editing
+                          </span>
+                          <span className="block text-[0.7rem] leading-relaxed text-muted-foreground">
+                            Pause after upload to preview and adjust clip-to-track alignment before
+                            rendering. Opens automatically if room audio is quiet.
+                          </span>
+                        </div>
+                        <Switch
+                          id={`${dropZoneId}-sync-first`}
+                          size="sm"
+                          checked={verifySyncBeforeEdit}
+                          onCheckedChange={(checked) => setVerifySyncBeforeEdit(checked)}
+                        />
+                      </label>
+                    ) : null}
+
+                    <label
+                      htmlFor={`${dropZoneId}-autopilot`}
+                      className="flex cursor-pointer items-start justify-between gap-3 p-3"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <span className="block text-xs font-semibold text-foreground">
+                          Skip Review (Full Autopilot)
+                        </span>
+                        <span className="block text-[0.7rem] leading-relaxed text-muted-foreground">
+                          Auto-schedule edits straight into Autopilot Queue when audio sync is
+                          confident; hold in Review Inbox otherwise.
+                        </span>
+                      </div>
+                      <Switch
+                        id={`${dropZoneId}-autopilot`}
+                        size="sm"
+                        checked={fullAutopilot}
+                        onCheckedChange={(checked) => setFullAutopilot(checked)}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <label
+                    htmlFor={`${dropZoneId}-template-copy`}
+                    className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-border/70 bg-background/60 p-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <span className="block text-xs font-semibold text-foreground">
+                        Auto-Fill Copy Template
+                      </span>
+                      <span className="block text-[0.7rem] leading-relaxed text-muted-foreground">
+                        Generate initial title, caption, and hashtags from your Settings template.
+                      </span>
+                    </div>
+                    <Switch
+                      id={`${dropZoneId}-template-copy`}
+                      size="sm"
+                      checked={useCreatorAiCopy}
+                      onCheckedChange={(checked) => setUseCreatorAiCopy(checked)}
+                    />
+                  </label>
+                )}
+
+                {/* Workflow Mode (Music vs Creator Brand) */}
+                <div className="space-y-1.5 border-t border-border/60 pt-3">
+                  <span className="block text-xs font-semibold text-foreground">
+                    Workflow Mode
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Content mode"
+                    className="grid grid-cols-2 rounded-lg border border-border/80 bg-background/80 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={contentMode === "music"}
+                      onClick={() => {
+                        setContentMode("music");
+                        if (
+                          ingestMode === "direct_upload" &&
+                          catalog.some((c) => c.masterAudioPath || c.audioPreviewUrl)
+                        ) {
+                          setIngestMode("auto_edit");
+                        }
+                      }}
+                      className={cn(
+                        "inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition-colors",
+                        contentMode === "music"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <IconMusic className="size-3.5" />
+                      <span>Music Mode</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={contentMode === "creator_brand"}
+                      onClick={() => {
+                        setContentMode("creator_brand");
+                        if (ingestMode === "auto_edit") {
+                          setIngestMode("direct_upload");
+                        }
+                      }}
+                      className={cn(
+                        "inline-flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-md text-xs font-semibold transition-colors",
+                        contentMode === "creator_brand"
+                          ? "bg-primary text-primary-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <IconVideo className="size-3.5" />
+                      <span>Creator Brand</span>
+                    </button>
+                  </div>
+                  <p className="text-[0.7rem] text-muted-foreground">
+                    {contentMode === "music"
+                      ? "Syncs clips to your master tracks and edits to drops & beats."
+                      : "Skips track selection for talking-head, BTS, or vlog clips."}
+                  </p>
+                </div>
+
+                {/* Link to Settings for persistent defaults */}
+                <div className="flex items-center justify-between border-t border-border/60 pt-3">
+                  <span className="text-[0.7rem] text-muted-foreground">
+                    Want to save permanently?
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => {
+                      setUploadOptionsOpen(false);
+                      onNavigateTab("settings", "cadence");
+                    }}
+                    className="gap-1 text-violet-300 hover:text-violet-200"
+                  >
+                    <IconSettings className="size-3.5" />
+                    <span>Studio Defaults</span>
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={() => onNavigateTab("settings", "cadence")}
+              className="hidden gap-1 text-muted-foreground hover:text-foreground sm:inline-flex"
+            >
+              <IconSettings className="size-3.5" />
+              <span>Defaults</span>
+            </Button>
+          </div>
+        </div>
       </section>
 
       {stagedSyncSession ? (
@@ -4514,7 +4700,7 @@ export function CreateReviewTab({
             {reviewPosts.length > 0 ? (
               <span
                 title="Keyboard shortcuts for the highlighted Review card"
-                className="hidden items-center gap-1.5 border border-border/65 bg-background/60 px-2.5 py-1 text-[0.66rem] text-muted-foreground xl:inline-flex"
+                className="hidden items-center gap-1.5 rounded-lg border border-border/65 bg-background/60 px-2.5 py-1 text-[0.66rem] text-muted-foreground xl:inline-flex"
               >
                 <IconKeyboard className="size-3.5 text-violet-300" />
                 <span>Space Play · A Approve · R Copy · E Edit · Shift+D Discard · J/K Nav</span>

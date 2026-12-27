@@ -1,4 +1,12 @@
 import {
+  ALREADY_COMPACT_MAX_SIZE_RATIO,
+  type AdaptiveCompressionCodec,
+  type AdaptiveCompressionTier,
+  buildFastHardwarePlan,
+  type CompressionPlan,
+  shouldReencodeAlreadyCompactClip,
+} from "#/lib/adaptive-compression";
+import {
   createEncodeWatchdog,
   type EncodeWatchdog,
   estimateSavedUploadSec,
@@ -40,6 +48,15 @@ export interface ClientOptimizationOutcome {
   finalSizeBytes: number;
   durationSec: number | null;
   reason: ClientOptimizationReason;
+  codec?: AdaptiveCompressionCodec;
+  tier?: AdaptiveCompressionTier;
+  planLabel?: string;
+}
+
+export interface OptimizeProgressInfo {
+  codec?: AdaptiveCompressionCodec;
+  tier?: AdaptiveCompressionTier;
+  planLabel?: string;
 }
 
 /** Receives the compressed file while it is being encoded. */
@@ -73,6 +90,12 @@ let cachedThroughputBps: number | null = null;
 function isMobileUserAgent(): boolean {
   if (typeof navigator === "undefined") return false;
   return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || "");
+}
+
+export function getDeviceMemoryGb(): number | null {
+  if (typeof navigator === "undefined") return null;
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return typeof mem === "number" && Number.isFinite(mem) && mem > 0 ? mem : null;
 }
 
 /**
@@ -323,23 +346,40 @@ export function shouldOptimizeVideoInBrowser(
   fileSizeBytes: number,
   purpose: VideoUploadPurpose,
   estimatedUplinkBps?: number | null,
+  plans?: CompressionPlan[],
 ): boolean {
   const unknownLargeClip =
     meta.durationSec === null &&
     meta.width === null &&
     fileSizeBytes >= UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES;
-  if (
-    !unknownLargeClip &&
-    getVideoNormalizationReasons(meta, fileSizeBytes, purpose).length === 0
-  ) {
-    return false;
+  const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
+
+  if (!unknownLargeClip && reasons.length === 0) {
+    if (!plans || plans.length === 0) {
+      return false;
+    }
+    return plans.some((plan) =>
+      shouldReencodeAlreadyCompactClip({
+        plan,
+        fileSizeBytes,
+        durationSec: meta.durationSec,
+        purpose,
+        uplinkBps: estimatedUplinkBps,
+      }),
+    );
   }
 
+  const bestTargetBitrate =
+    plans && plans.length > 0
+      ? Math.min(...plans.map((p) => p.targetVideoBitrate))
+      : undefined;
   const savedUploadSec = estimateSavedUploadSec(
     fileSizeBytes,
     meta.durationSec,
     purpose,
     estimatedUplinkBps,
+    0,
+    bestTargetBitrate,
   );
   return savedUploadSec === null || savedUploadSec > MIN_SAVED_UPLOAD_SEC;
 }
@@ -370,7 +410,12 @@ export async function optimizeVideoInBrowser(
   options?: {
     signal?: AbortSignal;
     uplinkBps?: number | null;
-    onProgress?: (pct: number) => void;
+    backlogBytesAhead?: number;
+    plans?: CompressionPlan[];
+    subscribeNetworkUpdate?: (
+      listener: (update: { uplinkBps: number | null; backlogBytesAhead: number }) => void,
+    ) => () => void;
+    onProgress?: (pct: number, info?: OptimizeProgressInfo) => void;
     /** Streams the output here while encoding. Ignored without Web Worker support. */
     sink?: OptimizedOutputSink;
   },
@@ -396,9 +441,11 @@ export async function optimizeVideoInBrowser(
     return new Promise<ClientOptimizationOutcome>((resolve, reject) => {
       let settled = false;
       let stopForwardingVisibility: (() => void) | null = null;
+      let stopNetworkSub: (() => void) | null = null;
 
       const cleanup = () => {
         stopForwardingVisibility?.();
+        stopNetworkSub?.();
         worker.removeEventListener("message", onMessage);
         worker.removeEventListener("error", onError);
         options?.signal?.removeEventListener("abort", onAbort);
@@ -424,7 +471,11 @@ export async function optimizeVideoInBrowser(
         const data = ev.data;
         if (!data || data.id !== id) return;
         if (data.type === "progress") {
-          options?.onProgress?.(data.pct);
+          options?.onProgress?.(data.pct, {
+            codec: data.codec,
+            tier: data.tier,
+            planLabel: data.planLabel,
+          });
           return;
         }
         if (data.type === "duration_exceeded") {
@@ -458,6 +509,9 @@ export async function optimizeVideoInBrowser(
             finalSizeBytes: optimizedFile.size,
             durationSec: data.durationSec,
             reason: "optimized",
+            codec: data.codec,
+            tier: data.tier,
+            planLabel: data.planLabel,
           });
         }
       };
@@ -475,12 +529,24 @@ export async function optimizeVideoInBrowser(
       stopForwardingVisibility = forwardPageVisibility((hidden) => {
         worker.postMessage({ type: "visibility", hidden } satisfies OptimizerWorkerRequest);
       });
+      if (options?.subscribeNetworkUpdate) {
+        stopNetworkSub = options.subscribeNetworkUpdate((update) => {
+          worker.postMessage({
+            type: "network_update",
+            id,
+            uplinkBps: update.uplinkBps,
+            backlogBytesAhead: update.backlogBytesAhead,
+          } satisfies OptimizerWorkerRequest);
+        });
+      }
       worker.postMessage({
         type: "optimize",
         id,
         file,
         purpose,
         uplinkBps: options?.uplinkBps,
+        backlogBytesAhead: options?.backlogBytesAhead,
+        plans: options?.plans,
         stream: Boolean(options?.sink),
       } satisfies OptimizerWorkerRequest);
     });
@@ -488,12 +554,22 @@ export async function optimizeVideoInBrowser(
 
   // Main-thread fallback (environments without Worker support)
   const profile = VIDEO_PROFILES[purpose];
+  const candidatePlans =
+    options?.plans && options.plans.length > 0 ? options.plans : [buildFastHardwarePlan(purpose)];
   let input: import("mediabunny").Input | null = null;
-  let conversion: import("mediabunny").Conversion | null = null;
+  let activeConversion: import("mediabunny").Conversion | null = null;
   let removeAbortListener: (() => void) | null = null;
   let stopForwardingVisibility: (() => void) | null = null;
+  let stopNetworkSub: (() => void) | null = null;
   let watchdog: EncodeWatchdog | null = null;
-  let abortedTooSlow = false;
+  const stopWatchdog = () => {
+    watchdog?.stop();
+    watchdog = null;
+  };
+  let liveUplinkBps: number | null = options?.uplinkBps ?? null;
+  let liveBacklogBytesAhead = Math.max(0, options?.backlogBytesAhead ?? 0);
+  let pageHidden =
+    typeof document !== "undefined" && document.visibilityState === "hidden";
 
   try {
     const mb = await import("mediabunny");
@@ -547,7 +623,20 @@ export async function optimizeVideoInBrowser(
       purpose,
     );
 
-    if (reasons.length === 0) {
+    const eligiblePlans =
+      reasons.length > 0
+        ? candidatePlans
+        : candidatePlans.filter((plan) =>
+            shouldReencodeAlreadyCompactClip({
+              plan,
+              fileSizeBytes: file.size,
+              durationSec,
+              purpose,
+              uplinkBps: liveUplinkBps,
+            }),
+          );
+
+    if (eligiblePlans.length === 0) {
       return { ...base, durationSec, reason: "already_compact" };
     }
 
@@ -557,24 +646,6 @@ export async function optimizeVideoInBrowser(
     }
 
     const targetDims = computeTargetDimensions(displayWidth, displayHeight, profile);
-    const videoQuality = new mb.Quality({
-      bitrate: profile.targetVideoBitrate,
-      bitrateMode: "variable",
-    });
-
-    const canEncodeHw = await mb
-      .canEncodeVideo("avc", {
-        width: targetDims.width,
-        height: targetDims.height,
-        quality: videoQuality,
-        hardwareAcceleration: "prefer-hardware",
-      })
-      .catch(() => false);
-
-    if (!canEncodeHw) {
-      return { ...base, durationSec, reason: "unsupported" };
-    }
-
     const audioTrack = await input.getPrimaryAudioTrack();
     let audioOptions: import("mediabunny").ConversionAudioOptions | undefined;
     if (audioTrack) {
@@ -605,129 +676,266 @@ export async function optimizeVideoInBrowser(
       }
     }
 
-    const target = new mb.BufferTarget();
-    let writtenBytes = 0;
-    target.on("write", ({ end }) => {
-      writtenBytes = Math.max(writtenBytes, end);
-    });
-    const output = new mb.Output({
-      format: new mb.Mp4OutputFormat({
-        fastStart: purpose === "direct" ? "reserve" : false,
-      }),
-      target,
-    });
-
-    const needsResize = targetDims.width !== displayWidth || targetDims.height !== displayHeight;
-    const needsFpsCap = fps !== null && fps > profile.maxFps;
-
-    conversion = await mb.Conversion.init({
-      input,
-      output,
-      tracks: "primary",
-      showWarnings: false,
-      video: {
-        codec: "avc",
-        quality: videoQuality,
-        hardwareAcceleration: "prefer-hardware",
-        ...(needsResize ? { width: targetDims.width, height: targetDims.height, fit: "fill" } : {}),
-        ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
-        forceTranscode: true,
-      },
-      ...(audioOptions ? { audio: audioOptions } : {}),
-    });
-
-    if (!conversion.isValid) {
-      return { ...base, durationSec, reason: "unsupported" };
-    }
-
     if (options?.signal) {
       const onAbort = () => {
-        void conversion?.cancel().catch(() => {});
+        void activeConversion?.cancel().catch(() => {});
       };
       if (options.signal.aborted) {
-        await conversion.cancel().catch(() => {});
         return { ...base, durationSec, reason: "skipped" };
       }
       options.signal.addEventListener("abort", onAbort, { once: true });
       removeAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
     }
 
-    let lastPct = -1;
-    watchdog = createEncodeWatchdog({
-      fileSizeBytes: file.size,
-      durationSec,
-      purpose,
-      uplinkBps: options?.uplinkBps,
-      onTooSlow: () => {
-        abortedTooSlow = true;
-        void conversion?.cancel().catch(() => {});
-      },
+    stopForwardingVisibility = forwardPageVisibility((hidden) => {
+      pageHidden = hidden;
+      watchdog?.setHidden(hidden);
     });
-    stopForwardingVisibility = forwardPageVisibility((hidden) => watchdog?.setHidden(hidden));
-
-    conversion.onProgress = (progress) => {
-      const clamped = Math.max(0, Math.min(1, progress));
-      const pct = Math.max(0, Math.min(99, Math.round(clamped * 100)));
-      if (pct !== lastPct) {
-        lastPct = pct;
-        options?.onProgress?.(pct);
-      }
-      watchdog?.progress(clamped, writtenBytes);
-    };
-
-    await conversion.execute();
-
-    if (abortedTooSlow) {
-      return { ...base, durationSec, reason: "too_slow" };
+    if (options?.subscribeNetworkUpdate) {
+      stopNetworkSub = options.subscribeNetworkUpdate((update) => {
+        liveUplinkBps = update.uplinkBps;
+        liveBacklogBytesAhead = Math.max(0, update.backlogBytesAhead);
+        watchdog?.updateNetwork(update);
+      });
     }
 
-    if (options?.signal?.aborted) {
-      return { ...base, durationSec, reason: "skipped" };
-    }
-
-    const buffer = target.buffer;
-    if (!buffer || buffer.byteLength === 0) {
-      return { ...base, durationSec, reason: "fallback" };
-    }
-
+    const needsResize = targetDims.width !== displayWidth || targetDims.height !== displayHeight;
+    const needsFpsCap = fps !== null && fps > profile.maxFps;
     const structuralChange =
       reasons.includes("resolution") || reasons.includes("frame_rate") || reasons.includes("codec");
-    const sizeAccepted = structuralChange
-      ? buffer.byteLength <= file.size * 1.15
-      : buffer.byteLength < file.size * 0.92;
 
-    if (!sizeAccepted) {
-      return { ...base, durationSec, reason: "not_smaller" };
+    let anySupported = false;
+    let anyTooSlow = false;
+    let steppedDownFromTooSlow = false;
+
+    for (const plan of eligiblePlans) {
+      if (options?.signal?.aborted) {
+        return { ...base, durationSec, reason: "skipped" };
+      }
+      if (plan.abortWhenHidden && pageHidden) continue;
+      if (steppedDownFromTooSlow) {
+        if (plan.tier === "deep_sw") continue;
+        if (
+          reasons.length === 0 &&
+          !shouldReencodeAlreadyCompactClip({
+            plan,
+            fileSizeBytes: file.size,
+            durationSec,
+            purpose,
+            uplinkBps: liveUplinkBps,
+          })
+        ) {
+          continue;
+        }
+        const savedSec = estimateSavedUploadSec(
+          file.size,
+          durationSec,
+          purpose,
+          liveUplinkBps,
+          0,
+          plan.targetVideoBitrate,
+        );
+        if (savedSec !== null && savedSec <= MIN_SAVED_UPLOAD_SEC) break;
+      }
+
+      const videoQuality =
+        plan.qualitativeQuality !== null
+          ? new mb.Quality(plan.qualitativeQuality)
+          : plan.quantizer !== null
+            ? new mb.Quality({
+                quantizer: plan.quantizer,
+                bitrate: plan.targetVideoBitrate,
+                bitrateMode: "variable",
+              })
+            : new mb.Quality({
+                bitrate: plan.targetVideoBitrate,
+                bitrateMode: "variable",
+              });
+
+      const canEncodePlan = await mb
+        .canEncodeVideo(plan.codec, {
+          width: targetDims.width,
+          height: targetDims.height,
+          quality: videoQuality,
+          hardwareAcceleration: plan.hardwareAcceleration,
+        })
+        .catch(() => false);
+      if (!canEncodePlan) continue;
+
+      anySupported = true;
+      let abortedTooSlow = false;
+      const target = new mb.BufferTarget();
+      let writtenBytes = 0;
+      target.on("write", ({ end }) => {
+        writtenBytes = Math.max(writtenBytes, end);
+      });
+      const output = new mb.Output({
+        format: new mb.Mp4OutputFormat({
+          fastStart: purpose === "direct" ? "reserve" : false,
+        }),
+        target,
+      });
+
+      const conversion = await mb.Conversion.init({
+        input,
+        output,
+        tracks: "primary",
+        showWarnings: false,
+        video: {
+          codec: plan.codec,
+          quality: videoQuality,
+          hardwareAcceleration: plan.hardwareAcceleration,
+          ...(needsResize
+            ? { width: targetDims.width, height: targetDims.height, fit: "fill" }
+            : {}),
+          ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
+          forceTranscode: true,
+        },
+        ...(audioOptions ? { audio: audioOptions } : {}),
+      });
+      activeConversion = conversion;
+
+      if (!conversion.isValid) {
+        activeConversion = null;
+        continue;
+      }
+      if (options?.signal?.aborted) {
+        await conversion.cancel().catch(() => {});
+        activeConversion = null;
+        return { ...base, durationSec, reason: "skipped" };
+      }
+
+      let lastPct = -1;
+      stopWatchdog();
+      watchdog = createEncodeWatchdog({
+        fileSizeBytes: file.size,
+        durationSec,
+        purpose,
+        uplinkBps: liveUplinkBps,
+        targetVideoBitrate: plan.targetVideoBitrate,
+        backlogBytesAhead: liveBacklogBytesAhead,
+        deadlineBudgetRatio: plan.deadlineBudgetRatio,
+        maxEncodeDurationSec: plan.maxEncodeDurationSec,
+        abortWhenHidden: plan.abortWhenHidden,
+        hidden: pageHidden,
+        onTooSlow: () => {
+          abortedTooSlow = true;
+          void conversion.cancel().catch(() => {});
+        },
+      });
+
+      options?.onProgress?.(0, {
+        codec: plan.codec,
+        tier: plan.tier,
+        planLabel: plan.label,
+      });
+
+      conversion.onProgress = (progress) => {
+        const clamped = Math.max(0, Math.min(1, progress));
+        const pct = Math.max(0, Math.min(99, Math.round(clamped * 100)));
+        if (pct !== lastPct) {
+          lastPct = pct;
+          options?.onProgress?.(pct, {
+            codec: plan.codec,
+            tier: plan.tier,
+            planLabel: plan.label,
+          });
+        }
+        watchdog?.progress(clamped, writtenBytes);
+      };
+
+      try {
+        await conversion.execute();
+      } catch {
+        stopWatchdog();
+        activeConversion = null;
+        if (options?.signal?.aborted) return { ...base, durationSec, reason: "skipped" };
+        if (abortedTooSlow) {
+          anyTooSlow = true;
+          steppedDownFromTooSlow = true;
+          continue;
+        }
+        continue;
+      }
+
+      stopWatchdog();
+      activeConversion = null;
+
+      if (abortedTooSlow) {
+        anyTooSlow = true;
+        steppedDownFromTooSlow = true;
+        continue;
+      }
+      if (options?.signal?.aborted) {
+        return { ...base, durationSec, reason: "skipped" };
+      }
+
+      const buffer = target.buffer;
+      if (!buffer || buffer.byteLength === 0) {
+        continue;
+      }
+
+      const maxRatio = reasons.length === 0 ? ALREADY_COMPACT_MAX_SIZE_RATIO : plan.maxSizeRatio;
+      const sizeAccepted = structuralChange
+        ? buffer.byteLength <= file.size * 1.15
+        : buffer.byteLength < file.size * maxRatio;
+
+      if (!sizeAccepted) {
+        return {
+          ...base,
+          durationSec,
+          reason: reasons.length === 0 ? "already_compact" : "not_smaller",
+        };
+      }
+
+      options?.onProgress?.(100, {
+        codec: plan.codec,
+        tier: plan.tier,
+        planLabel: plan.label,
+      });
+      const optimizedFile = new File([buffer], replaceExtension(file.name, ".mp4"), {
+        type: "video/mp4",
+        lastModified: file.lastModified,
+      });
+
+      return {
+        file: optimizedFile,
+        optimized: true,
+        originalSizeBytes: file.size,
+        finalSizeBytes: optimizedFile.size,
+        durationSec,
+        reason: "optimized",
+        codec: plan.codec,
+        tier: plan.tier,
+        planLabel: plan.label,
+      };
     }
 
-    options?.onProgress?.(100);
-    const optimizedFile = new File([buffer], replaceExtension(file.name, ".mp4"), {
-      type: "video/mp4",
-      lastModified: file.lastModified,
-    });
-
     return {
-      file: optimizedFile,
-      optimized: true,
-      originalSizeBytes: file.size,
-      finalSizeBytes: optimizedFile.size,
+      ...base,
       durationSec,
-      reason: "optimized",
+      reason: options?.signal?.aborted
+        ? "skipped"
+        : anyTooSlow
+          ? "too_slow"
+          : !anySupported
+            ? "unsupported"
+            : reasons.length === 0
+              ? "already_compact"
+              : "fallback",
     };
   } catch (err) {
     if (err instanceof VideoDurationExceededError) {
       throw err;
-    }
-    if (abortedTooSlow) {
-      return { ...base, reason: "too_slow" };
     }
     if (options?.signal?.aborted) {
       return { ...base, reason: "skipped" };
     }
     return { ...base, reason: "fallback" };
   } finally {
-    watchdog?.stop();
+    stopWatchdog();
     stopForwardingVisibility?.();
+    stopNetworkSub?.();
     removeAbortListener?.();
     try {
       input?.dispose();

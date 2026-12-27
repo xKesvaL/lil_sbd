@@ -9,7 +9,19 @@
  * the original and the server compresses it in the background.
  */
 
-import { createEncodeWatchdog, type EncodeWatchdog } from "#/lib/encode-watchdog";
+import {
+  ALREADY_COMPACT_MAX_SIZE_RATIO,
+  type AdaptiveCompressionCodec,
+  type AdaptiveCompressionTier,
+  buildFastHardwarePlan,
+  type CompressionPlan,
+  shouldReencodeAlreadyCompactClip,
+} from "#/lib/adaptive-compression";
+import {
+  createEncodeWatchdog,
+  type EncodeWatchdog,
+  estimateSavedUploadSec,
+} from "#/lib/encode-watchdog";
 import {
   computeTargetDimensions,
   getVideoNormalizationReasons,
@@ -17,6 +29,8 @@ import {
   VIDEO_PROFILES,
   type VideoUploadPurpose,
 } from "#/lib/upload-policy";
+
+const MIN_STEPDOWN_SAVED_SEC = 5;
 
 export type OptimizerWorkerRequest =
   | {
@@ -31,8 +45,18 @@ export type OptimizerWorkerRequest =
       purpose: VideoUploadPurpose;
       /** Current upload speed, used to work out the compression break-even. */
       uplinkBps?: number | null;
+      /** Remaining upload bytes for clips ahead of this clip in a batch. */
+      backlogBytesAhead?: number;
+      /** Ordered adaptive compression candidate plans (defaults to single fast HW H.264 plan). */
+      plans?: CompressionPlan[];
       /** Post the output as `chunk` messages while encoding instead of one buffer at the end. */
       stream?: boolean;
+    }
+  | {
+      type: "network_update";
+      id: string;
+      uplinkBps: number | null;
+      backlogBytesAhead: number;
     }
   | {
       type: "cancel";
@@ -60,6 +84,9 @@ export type OptimizerWorkerResponse =
       type: "progress";
       id: string;
       pct: number;
+      codec?: AdaptiveCompressionCodec;
+      tier?: AdaptiveCompressionTier;
+      planLabel?: string;
     }
   | {
       type: "chunk";
@@ -81,6 +108,9 @@ export type OptimizerWorkerResponse =
       durationSec: number | null;
       totalSize?: number;
       buffer?: ArrayBuffer;
+      codec?: AdaptiveCompressionCodec;
+      tier?: AdaptiveCompressionTier;
+      planLabel?: string;
     }
   | {
       type: "duration_exceeded";
@@ -89,6 +119,10 @@ export type OptimizerWorkerResponse =
     };
 
 const activeCancels = new Map<string, () => void>();
+const activeNetworkUpdaters = new Map<
+  string,
+  (update: { uplinkBps: number | null; backlogBytesAhead: number }) => void
+>();
 const activeWatchdogs = new Set<EncodeWatchdog>();
 let pageHidden = false;
 
@@ -162,29 +196,59 @@ async function handleProbe(id: string, file: File): Promise<void> {
   }
 }
 
+function buildMediabunnyQuality(
+  mb: typeof import("mediabunny"),
+  plan: CompressionPlan,
+): import("mediabunny").Quality {
+  if (plan.qualitativeQuality !== null) {
+    return new mb.Quality(plan.qualitativeQuality);
+  }
+  if (plan.quantizer !== null) {
+    return new mb.Quality({
+      quantizer: plan.quantizer,
+      bitrate: plan.targetVideoBitrate,
+      bitrateMode: "variable",
+    });
+  }
+  return new mb.Quality({
+    bitrate: plan.targetVideoBitrate,
+    bitrateMode: "variable",
+  });
+}
+
 async function handleOptimize(
   id: string,
   file: File,
   purpose: VideoUploadPurpose,
   uplinkBps?: number | null,
   stream = false,
+  plans?: CompressionPlan[],
+  backlogBytesAhead = 0,
 ): Promise<void> {
   let cancelled = false;
-  let abortedTooSlow = false;
+  let liveUplinkBps: number | null = uplinkBps ?? null;
+  let liveBacklogBytesAhead = Math.max(0, backlogBytesAhead);
   let input: import("mediabunny").Input | null = null;
-  let conversion: import("mediabunny").Conversion | null = null;
+  let activeConversion: import("mediabunny").Conversion | null = null;
   let watchdog: EncodeWatchdog | null = null;
 
   const stopWatchdog = () => {
     if (!watchdog) return;
     watchdog.stop();
     activeWatchdogs.delete(watchdog);
+    watchdog = null;
   };
 
   activeCancels.set(id, () => {
     cancelled = true;
     stopWatchdog();
-    void conversion?.cancel().catch(() => {});
+    void activeConversion?.cancel().catch(() => {});
+  });
+
+  activeNetworkUpdaters.set(id, (update) => {
+    liveUplinkBps = update.uplinkBps;
+    liveBacklogBytesAhead = Math.max(0, update.backlogBytesAhead);
+    watchdog?.updateNetwork(update);
   });
 
   try {
@@ -195,6 +259,9 @@ async function handleOptimize(
     }
 
     const profile = VIDEO_PROFILES[purpose];
+    const candidatePlans =
+      !stream && plans && plans.length > 0 ? plans : [buildFastHardwarePlan(purpose)];
+
     input = new mb.Input({
       formats: mb.ALL_FORMATS,
       source: new mb.BlobSource(file),
@@ -243,7 +310,20 @@ async function handleOptimize(
       purpose,
     );
 
-    if (reasons.length === 0) {
+    const eligiblePlans =
+      reasons.length > 0
+        ? candidatePlans
+        : candidatePlans.filter((plan) =>
+            shouldReencodeAlreadyCompactClip({
+              plan,
+              fileSizeBytes: file.size,
+              durationSec,
+              purpose,
+              uplinkBps: liveUplinkBps,
+            }),
+          );
+
+    if (eligiblePlans.length === 0) {
       post({ type: "done", id, reason: "already_compact", durationSec });
       return;
     }
@@ -255,27 +335,6 @@ async function handleOptimize(
     }
 
     const targetDims = computeTargetDimensions(displayWidth, displayHeight, profile);
-    const videoQuality = new mb.Quality({
-      bitrate: profile.targetVideoBitrate,
-      bitrateMode: "variable",
-    });
-
-    // Strictly require GPU hardware acceleration (NVENC / VideoToolbox / MediaCodec / QSV).
-    // Never fall back to browser CPU software H.264 — raw parallel upload + server FFmpeg is 10x faster.
-    const canEncodeHw = await mb
-      .canEncodeVideo("avc", {
-        width: targetDims.width,
-        height: targetDims.height,
-        quality: videoQuality,
-        hardwareAcceleration: "prefer-hardware",
-      })
-      .catch(() => false);
-
-    if (!canEncodeHw) {
-      post({ type: "done", id, reason: "unsupported", durationSec });
-      return;
-    }
-
     const audioTrack = await input.getPrimaryAudioTrack();
     let audioOptions: import("mediabunny").ConversionAudioOptions | undefined;
     if (audioTrack) {
@@ -309,132 +368,285 @@ async function handleOptimize(
 
     const needsResize = targetDims.width !== displayWidth || targetDims.height !== displayHeight;
     const needsFpsCap = fps !== null && fps > profile.maxFps;
-
-    const bufferTarget = stream ? null : new mb.BufferTarget();
-    const target =
-      bufferTarget ??
-      new mb.StreamTarget(
-        new WritableStream<import("mediabunny").StreamTargetChunk>({
-          write: ({ data, position }) => {
-            const buffer =
-              data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer;
-            post({ type: "chunk", id, position, data: buffer }, [buffer]);
-          },
-        }),
-      );
-    const output = new mb.Output({
-      // `raw` & `vault` skip expensive in-memory moov rewrite; `direct` reserves moov space in one pass
-      format: new mb.Mp4OutputFormat({
-        fastStart: purpose === "direct" ? "reserve" : false,
-      }),
-      target,
-    });
-
-    conversion = await mb.Conversion.init({
-      input,
-      output,
-      tracks: "primary",
-      showWarnings: false,
-      video: {
-        codec: "avc",
-        quality: videoQuality,
-        hardwareAcceleration: "prefer-hardware",
-        ...(needsResize ? { width: targetDims.width, height: targetDims.height, fit: "fill" } : {}),
-        ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
-        forceTranscode: true,
-      },
-      ...(audioOptions ? { audio: audioOptions } : {}),
-    });
-
-    if (!conversion.isValid) {
-      post({ type: "done", id, reason: "unsupported", durationSec });
-      return;
-    }
-
-    if (cancelled) {
-      await conversion.cancel().catch(() => {});
-      post({ type: "done", id, reason: "skipped", durationSec });
-      return;
-    }
-
-    let lastPct = -1;
-    let writtenBytes = 0;
-    target.on("write", ({ end }) => {
-      writtenBytes = Math.max(writtenBytes, end);
-    });
-
-    watchdog = createEncodeWatchdog({
-      fileSizeBytes: file.size,
-      durationSec,
-      purpose,
-      uplinkBps,
-      hidden: pageHidden,
-      overlapped: stream,
-      onTooSlow: () => {
-        if (cancelled) return;
-        abortedTooSlow = true;
-        void conversion?.cancel().catch(() => {});
-      },
-    });
-    activeWatchdogs.add(watchdog);
-
-    conversion.onProgress = (progress) => {
-      const fraction = Math.max(0, Math.min(1, progress));
-      const pct = Math.max(0, Math.min(99, Math.round(fraction * 100)));
-      if (pct !== lastPct) {
-        lastPct = pct;
-        post({ type: "progress", id, pct });
-      }
-      watchdog?.progress(fraction, writtenBytes);
-    };
-
-    await conversion.execute();
-    stopWatchdog();
-
-    if (abortedTooSlow) {
-      post({ type: "done", id, reason: "too_slow", durationSec });
-      return;
-    }
-
-    if (cancelled) {
-      post({ type: "done", id, reason: "skipped", durationSec });
-      return;
-    }
-
-    const buffer = bufferTarget?.buffer ?? undefined;
-    const totalSize = bufferTarget ? (buffer?.byteLength ?? 0) : writtenBytes;
-    if (totalSize === 0) {
-      post({ type: "done", id, reason: "fallback", durationSec });
-      return;
-    }
-
     const structuralChange =
       reasons.includes("resolution") || reasons.includes("frame_rate") || reasons.includes("codec");
-    // A streamed output is mostly uploaded already, so any saving is worth keeping.
-    const sizeAccepted = structuralChange
-      ? totalSize <= file.size * 1.15
-      : totalSize < file.size * (stream ? 1 : 0.92);
 
-    if (!sizeAccepted) {
-      post({ type: "done", id, reason: "not_smaller", durationSec });
+    let anySupported = false;
+    let anyTooSlow = false;
+    let steppedDownFromTooSlow = false;
+
+    for (const plan of eligiblePlans) {
+      if (cancelled) {
+        post({ type: "done", id, reason: "skipped", durationSec });
+        return;
+      }
+
+      if (plan.abortWhenHidden && pageHidden) {
+        continue;
+      }
+
+      // After a slow tier aborts (e.g. network sped up to 5G/Wi-Fi), only step down to a faster
+      // hardware tier if it still saves meaningful upload time at the current live uplink speed.
+      if (steppedDownFromTooSlow) {
+        if (plan.tier === "deep_sw") {
+          continue;
+        }
+        if (
+          reasons.length === 0 &&
+          !shouldReencodeAlreadyCompactClip({
+            plan,
+            fileSizeBytes: file.size,
+            durationSec,
+            purpose,
+            uplinkBps: liveUplinkBps,
+          })
+        ) {
+          continue;
+        }
+        const savedSec = estimateSavedUploadSec(
+          file.size,
+          durationSec,
+          purpose,
+          liveUplinkBps,
+          0,
+          plan.targetVideoBitrate,
+        );
+        if (savedSec !== null && savedSec <= MIN_STEPDOWN_SAVED_SEC) {
+          break;
+        }
+      }
+
+      const videoQuality = buildMediabunnyQuality(mb, plan);
+      const canEncodePlan = await mb
+        .canEncodeVideo(plan.codec, {
+          width: targetDims.width,
+          height: targetDims.height,
+          quality: videoQuality,
+          hardwareAcceleration: plan.hardwareAcceleration,
+        })
+        .catch(() => false);
+
+      if (!canEncodePlan) {
+        continue;
+      }
+
+      anySupported = true;
+      let abortedTooSlow = false;
+      const bufferTarget = stream ? null : new mb.BufferTarget();
+      const target =
+        bufferTarget ??
+        new mb.StreamTarget(
+          new WritableStream<import("mediabunny").StreamTargetChunk>({
+            write: ({ data, position }) => {
+              const buffer =
+                data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer;
+              post({ type: "chunk", id, position, data: buffer }, [buffer]);
+            },
+          }),
+        );
+      const output = new mb.Output({
+        // `raw` & `vault` skip expensive in-memory moov rewrite; `direct` reserves moov space in one pass
+        format: new mb.Mp4OutputFormat({
+          fastStart: purpose === "direct" ? "reserve" : false,
+        }),
+        target,
+      });
+
+      const conversion = await mb.Conversion.init({
+        input,
+        output,
+        tracks: "primary",
+        showWarnings: false,
+        video: {
+          codec: plan.codec,
+          quality: videoQuality,
+          hardwareAcceleration: plan.hardwareAcceleration,
+          ...(needsResize
+            ? { width: targetDims.width, height: targetDims.height, fit: "fill" }
+            : {}),
+          ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
+          forceTranscode: true,
+        },
+        ...(audioOptions ? { audio: audioOptions } : {}),
+      });
+      activeConversion = conversion;
+
+      if (!conversion.isValid) {
+        activeConversion = null;
+        continue;
+      }
+
+      if (cancelled) {
+        await conversion.cancel().catch(() => {});
+        activeConversion = null;
+        post({ type: "done", id, reason: "skipped", durationSec });
+        return;
+      }
+
+      let lastPct = -1;
+      let writtenBytes = 0;
+      target.on("write", ({ end }) => {
+        writtenBytes = Math.max(writtenBytes, end);
+      });
+
+      watchdog = createEncodeWatchdog({
+        fileSizeBytes: file.size,
+        durationSec,
+        purpose,
+        uplinkBps: liveUplinkBps,
+        targetVideoBitrate: plan.targetVideoBitrate,
+        backlogBytesAhead: liveBacklogBytesAhead,
+        deadlineBudgetRatio: plan.deadlineBudgetRatio,
+        maxEncodeDurationSec: plan.maxEncodeDurationSec,
+        abortWhenHidden: plan.abortWhenHidden,
+        hidden: pageHidden,
+        overlapped: stream,
+        onTooSlow: () => {
+          if (cancelled) return;
+          abortedTooSlow = true;
+          void conversion.cancel().catch(() => {});
+        },
+      });
+      activeWatchdogs.add(watchdog);
+
+      post({
+        type: "progress",
+        id,
+        pct: 0,
+        codec: plan.codec,
+        tier: plan.tier,
+        planLabel: plan.label,
+      });
+
+      conversion.onProgress = (progress) => {
+        const fraction = Math.max(0, Math.min(1, progress));
+        const pct = Math.max(0, Math.min(99, Math.round(fraction * 100)));
+        if (pct !== lastPct) {
+          lastPct = pct;
+          post({
+            type: "progress",
+            id,
+            pct,
+            codec: plan.codec,
+            tier: plan.tier,
+            planLabel: plan.label,
+          });
+        }
+        watchdog?.progress(fraction, writtenBytes);
+      };
+
+      try {
+        await conversion.execute();
+      } catch {
+        stopWatchdog();
+        activeConversion = null;
+        if (cancelled) {
+          post({ type: "done", id, reason: "skipped", durationSec });
+          return;
+        }
+        if (abortedTooSlow) {
+          anyTooSlow = true;
+          steppedDownFromTooSlow = true;
+          if (!stream) continue;
+          post({ type: "done", id, reason: "too_slow", durationSec });
+          return;
+        }
+        // Try next candidate plan if this codec failed at runtime (e.g. mobile driver quirk)
+        if (!stream) continue;
+        post({ type: "done", id, reason: "fallback", durationSec });
+        return;
+      }
+
+      stopWatchdog();
+      activeConversion = null;
+
+      if (abortedTooSlow) {
+        anyTooSlow = true;
+        steppedDownFromTooSlow = true;
+        if (!stream) continue;
+        post({ type: "done", id, reason: "too_slow", durationSec });
+        return;
+      }
+
+      if (cancelled) {
+        post({ type: "done", id, reason: "skipped", durationSec });
+        return;
+      }
+
+      const buffer = bufferTarget?.buffer ?? undefined;
+      const totalSize = bufferTarget ? (buffer?.byteLength ?? 0) : writtenBytes;
+      if (totalSize === 0) {
+        if (!stream) continue;
+        post({ type: "done", id, reason: "fallback", durationSec });
+        return;
+      }
+
+      const maxRatio = reasons.length === 0 ? ALREADY_COMPACT_MAX_SIZE_RATIO : plan.maxSizeRatio;
+      // A streamed output is mostly uploaded already, so any saving is worth keeping.
+      const sizeAccepted = structuralChange
+        ? totalSize <= file.size * 1.15
+        : totalSize < file.size * (stream ? 1 : maxRatio);
+
+      if (!sizeAccepted) {
+        post({
+          type: "done",
+          id,
+          reason: reasons.length === 0 ? "already_compact" : "not_smaller",
+          durationSec,
+        });
+        return;
+      }
+
+      post({
+        type: "progress",
+        id,
+        pct: 100,
+        codec: plan.codec,
+        tier: plan.tier,
+        planLabel: plan.label,
+      });
+      post(
+        {
+          type: "done",
+          id,
+          reason: "optimized",
+          durationSec,
+          totalSize,
+          buffer,
+          codec: plan.codec,
+          tier: plan.tier,
+          planLabel: plan.label,
+        },
+        buffer ? [buffer] : undefined,
+      );
       return;
     }
 
-    post({ type: "progress", id, pct: 100 });
-    post(
-      { type: "done", id, reason: "optimized", durationSec, totalSize, buffer },
-      buffer ? [buffer] : undefined,
-    );
+    post({
+      type: "done",
+      id,
+      reason: cancelled
+        ? "skipped"
+        : anyTooSlow
+          ? "too_slow"
+          : !anySupported
+            ? "unsupported"
+            : reasons.length === 0
+              ? "already_compact"
+              : "fallback",
+      durationSec,
+    });
   } catch {
     post({
       type: "done",
       id,
-      reason: abortedTooSlow ? "too_slow" : cancelled ? "skipped" : "fallback",
+      reason: cancelled ? "skipped" : "fallback",
       durationSec: null,
     });
   } finally {
     stopWatchdog();
     activeCancels.delete(id);
+    activeNetworkUpdaters.delete(id);
     try {
       input?.dispose();
     } catch {
@@ -450,6 +662,13 @@ self.onmessage = (event: MessageEvent<OptimizerWorkerRequest>) => {
     activeCancels.get(msg.id)?.();
     return;
   }
+  if (msg.type === "network_update") {
+    activeNetworkUpdaters.get(msg.id)?.({
+      uplinkBps: msg.uplinkBps,
+      backlogBytesAhead: msg.backlogBytesAhead,
+    });
+    return;
+  }
   if (msg.type === "visibility") {
     pageHidden = msg.hidden;
     for (const watchdog of activeWatchdogs) watchdog.setHidden(msg.hidden);
@@ -460,6 +679,14 @@ self.onmessage = (event: MessageEvent<OptimizerWorkerRequest>) => {
     return;
   }
   if (msg.type === "optimize") {
-    void handleOptimize(msg.id, msg.file, msg.purpose, msg.uplinkBps, msg.stream);
+    void handleOptimize(
+      msg.id,
+      msg.file,
+      msg.purpose,
+      msg.uplinkBps,
+      msg.stream,
+      msg.plans,
+      msg.backlogBytesAhead,
+    );
   }
 };

@@ -22,12 +22,17 @@ export function estimateSavedUploadSec(
   purpose: VideoUploadPurpose,
   uplinkBps: number | null | undefined,
   projectedBytes = 0,
+  targetVideoBitrateOverride?: number | null,
 ): number | null {
   if (!uplinkBps || uplinkBps <= 0) return null;
   const profile = VIDEO_PROFILES[purpose];
+  const videoBitrate =
+    targetVideoBitrateOverride && targetVideoBitrateOverride > 0
+      ? targetVideoBitrateOverride
+      : profile.targetVideoBitrate;
   const targetBytes =
     durationSec && durationSec > 0
-      ? ((profile.targetVideoBitrate + profile.audioBitrate) / 8) * durationSec
+      ? ((videoBitrate + profile.audioBitrate) / 8) * durationSec
       : 0;
   return ((fileSizeBytes - Math.max(targetBytes, projectedBytes)) * 8) / uplinkBps;
 }
@@ -35,22 +40,32 @@ export function estimateSavedUploadSec(
 export interface EncodeWatchdog {
   /** Report progress from 0 to 1 and the output bytes written so far. */
   progress(fraction: number, writtenBytes: number): void;
-  /** Time spent hidden is never counted against the encoder. */
+  /** Time spent hidden is never counted against the encoder (or aborts if `abortWhenHidden`). */
   setHidden(hidden: boolean): void;
+  /** Updates live uplink speed and remaining queue backlog ahead during an active encode. */
+  updateNetwork(update: { uplinkBps?: number | null; backlogBytesAhead?: number }): void;
   stop(): void;
 }
 
 /**
- * Calls `onTooSlow` once when compressing no longer pays off, or when the encoder
- * stops making progress. Encoding first and uploading after, it pays off while the
- * remaining work is shorter than the upload time it saves. `overlapped` with the
- * upload, the encoder only has to finish before the original could have.
+ * Calls `onTooSlow` once when compressing no longer pays off, exceeds its live upload-backlog
+ * deadline / thermal wall-clock cap, or when the encoder stops making progress.
  */
 export function createEncodeWatchdog(options: {
   fileSizeBytes: number;
   durationSec: number | null;
   purpose: VideoUploadPurpose;
   uplinkBps: number | null | undefined;
+  /** Optional target video bitrate override for tighter codecs (HEVC/VP9/AV1). */
+  targetVideoBitrate?: number | null;
+  /** Remaining upload bytes for clips ahead of this clip in the batch. */
+  backlogBytesAhead?: number;
+  /** Max fraction of remaining backlog time this encode may consume (e.g. 0.7 for software tiers). */
+  deadlineBudgetRatio?: number | null;
+  /** Hard active wall-clock cap in seconds (thermal/battery guardrail for software tiers). */
+  maxEncodeDurationSec?: number | null;
+  /** Immediately abort when the page becomes hidden (e.g. mobile software tier). */
+  abortWhenHidden?: boolean;
   hidden?: boolean;
   overlapped?: boolean;
   onTooSlow: () => void;
@@ -58,72 +73,158 @@ export function createEncodeWatchdog(options: {
   let hidden = false;
   let stopped = false;
   let latest = 0;
+  let latestWrittenBytes = 0;
+  let lastProgressAtMs = 0;
+  let liveUplinkBps = options.uplinkBps ?? null;
+  let liveBacklogBytesAhead = Math.max(0, options.backlogBytesAhead ?? 0);
+  let activeEncodeMs = 0;
+  let activeSinceMs: number | null = Date.now();
   let baseline: { atMs: number; fraction: number } | null = null;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  let capTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const clearStallTimer = () => {
+  const clearTimers = () => {
     if (stallTimer !== null) clearTimeout(stallTimer);
+    if (capTimer !== null) clearTimeout(capTimer);
     stallTimer = null;
+    capTimer = null;
   };
 
   const stop = () => {
     stopped = true;
-    clearStallTimer();
+    clearTimers();
   };
 
   const abort = () => {
+    if (stopped) return;
     stop();
     options.onTooSlow();
   };
 
+  const getElapsedActiveMs = (now: number) =>
+    activeEncodeMs + (activeSinceMs !== null ? Math.max(0, now - activeSinceMs) : 0);
+
   const armStallTimer = () => {
-    clearStallTimer();
+    if (stallTimer !== null) clearTimeout(stallTimer);
     stallTimer = setTimeout(abort, STALL_TIMEOUT_MS);
+  };
+
+  const armCapTimer = () => {
+    if (capTimer !== null) clearTimeout(capTimer);
+    capTimer = null;
+    const maxSec = options.maxEncodeDurationSec;
+    if (!maxSec || !Number.isFinite(maxSec) || maxSec <= 0 || hidden) return;
+    const remainingCapMs = maxSec * 1000 - getElapsedActiveMs(Date.now());
+    if (remainingCapMs <= 0) {
+      abort();
+      return;
+    }
+    capTimer = setTimeout(abort, remainingCapMs);
+  };
+
+  const evaluateDeadline = (now: number) => {
+    if (stopped || hidden || !baseline) return;
+    const elapsedMs = Math.max(0, lastProgressAtMs - baseline.atMs);
+    if (elapsedMs < SAMPLE_WINDOW_MS) return;
+    const progressDelta = latest - baseline.fraction;
+    if (progressDelta <= 0) return;
+
+    const remainingSec = (elapsedMs / 1000) * ((1 - latest) / progressDelta);
+
+    // Hard thermal/battery cap for software tiers (abort early if clearly going to blow past cap).
+    const maxSec = options.maxEncodeDurationSec;
+    if (maxSec && Number.isFinite(maxSec) && maxSec > 0) {
+      const projectedTotalSec = getElapsedActiveMs(now) / 1000 + remainingSec;
+      if (projectedTotalSec > maxSec * 1.15) {
+        abort();
+        return;
+      }
+    }
+
+    if (!liveUplinkBps || liveUplinkBps <= 0) return;
+
+    const savedUploadSec = estimateSavedUploadSec(
+      options.fileSizeBytes,
+      options.durationSec,
+      options.purpose,
+      liveUplinkBps,
+      latest > 0 ? latestWrittenBytes / latest : 0,
+      options.targetVideoBitrate,
+    );
+    if (savedUploadSec === null) return;
+
+    if (options.deadlineBudgetRatio && options.deadlineBudgetRatio > 0) {
+      // Software tier: must save real upload time AND finish within the live upload backlog
+      // window so it never delays the upload slot when the network speeds up or backlog drains.
+      const backlogSec = (liveBacklogBytesAhead * 8) / liveUplinkBps;
+      const deadlineSec = backlogSec * options.deadlineBudgetRatio;
+      if (savedUploadSec <= 0 || remainingSec > deadlineSec || remainingSec > savedUploadSec) {
+        abort();
+        return;
+      }
+      return;
+    }
+
+    const tooSlow = options.overlapped
+      ? savedUploadSec <= 0 || remainingSec > (options.fileSizeBytes * 8) / liveUplinkBps
+      : remainingSec > savedUploadSec;
+    if (tooSlow) abort();
   };
 
   const setHidden = (next: boolean) => {
     if (stopped || next === hidden) return;
+    if (next && options.abortWhenHidden) {
+      abort();
+      return;
+    }
+    const now = Date.now();
+    if (next && activeSinceMs !== null) {
+      activeEncodeMs += Math.max(0, now - activeSinceMs);
+      activeSinceMs = null;
+    } else if (!next && activeSinceMs === null) {
+      activeSinceMs = now;
+    }
     hidden = next;
     baseline = null;
-    if (hidden) clearStallTimer();
-    else armStallTimer();
+    if (hidden) {
+      clearTimers();
+    } else {
+      armStallTimer();
+      armCapTimer();
+    }
   };
 
   armStallTimer();
+  armCapTimer();
   setHidden(options.hidden ?? false);
 
   return {
     progress(fraction, writtenBytes) {
       if (stopped || hidden || fraction <= latest) return;
       latest = fraction;
+      latestWrittenBytes = writtenBytes;
       armStallTimer();
 
       const now = Date.now();
+      lastProgressAtMs = now;
       // The first report starts the clock, so encoder start-up is not counted.
       if (!baseline) {
         baseline = { atMs: now, fraction };
         return;
       }
-      const elapsedMs = now - baseline.atMs;
-      if (elapsedMs < SAMPLE_WINDOW_MS) return;
-      const savedUploadSec = estimateSavedUploadSec(
-        options.fileSizeBytes,
-        options.durationSec,
-        options.purpose,
-        options.uplinkBps,
-        writtenBytes / fraction,
-      );
-      // Time already spent is gone either way; only the remaining work is compared.
-      const remainingSec =
-        (elapsedMs / 1000) * ((1 - fraction) / (fraction - baseline.fraction));
-      if (savedUploadSec === null) return;
-      const tooSlow = options.overlapped
-        ? savedUploadSec <= 0 ||
-          remainingSec > (options.fileSizeBytes * 8) / options.uplinkBps!
-        : remainingSec > savedUploadSec;
-      if (tooSlow) abort();
+      evaluateDeadline(now);
     },
     setHidden,
+    updateNetwork(update) {
+      if (stopped) return;
+      if (update.uplinkBps !== undefined) {
+        liveUplinkBps = update.uplinkBps;
+      }
+      if (update.backlogBytesAhead !== undefined) {
+        liveBacklogBytesAhead = Math.max(0, update.backlogBytesAhead);
+      }
+      evaluateDeadline(Date.now());
+    },
     stop,
   };
 }

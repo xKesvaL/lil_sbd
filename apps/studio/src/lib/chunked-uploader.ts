@@ -1,4 +1,11 @@
 import {
+  ALREADY_COMPACT_MIN_BITRATE_BPS,
+  type AdaptiveCompressionCodec,
+  type AdaptiveCompressionTier,
+  buildCompressionCandidatePlans,
+  type CompressionPlan,
+} from "#/lib/adaptive-compression";
+import {
   acquireUploadWakeLock,
   type BackgroundUploadJobSnapshot,
   canHandOffToBackgroundFetch,
@@ -12,6 +19,7 @@ import {
 import { LocalFileReadError, readChunkBlobSafely } from "#/lib/file-staging";
 import {
   type ClientOptimizationOutcome,
+  getDeviceMemoryGb,
   getEstimatedUplinkBps,
   isWebCodecsSupported,
   optimizeVideoInBrowser,
@@ -27,6 +35,7 @@ import { type ChunkSource, fileChunkSource, StreamingOutput } from "#/lib/stream
 import {
   DEFAULT_PROXY_CHUNK_CONCURRENCY,
   DEFAULT_S3_CHUNK_CONCURRENCY,
+  estimateTotalBitrate,
   formatUploadBytes,
   getMaxUploadBytes,
   hasAllowedExtension,
@@ -68,6 +77,10 @@ export interface UploadProgressEvent {
   phaseDetail?: string | null;
   /** Active network transport used for this upload. */
   transport?: UploadTransportKind;
+  /** Active adaptive compression tier during/after on-device optimization. */
+  compressionTier?: AdaptiveCompressionTier;
+  /** Active adaptive compression codec during/after on-device optimization. */
+  compressionCodec?: AdaptiveCompressionCodec;
   /** True while the user can skip on-device transcoding and upload the raw file. */
   canSkipDeviceOptimization: boolean;
   /** Live smoothed upload transfer speed in bytes/sec (when uploading). */
@@ -90,6 +103,16 @@ export interface UploadMediaOptions {
   clientDurationSec?: number;
   /** Lets a batch run one on-device encode at a time. Resolves to the release function. */
   acquireEncodeSlot?: () => Promise<() => void>;
+  /** 0-based index of this file in a batch (0 = Clip #1 fast path; >= 1 enables adaptive compression). */
+  batchIndex?: number;
+  /** Optional wait for Clip #1 to produce a live uplink speed measurement before Clip #2+ picks its tier. */
+  waitForLiveSpeed?: (signal: AbortSignal) => Promise<void>;
+  /** Returns live remaining upload bytes ahead of this clip and live uplink throughput (bits/s). */
+  getUploadBacklog?: () => { backlogBytesAhead: number; liveUplinkBps: number | null };
+  /** Subscribes to live speed/backlog updates during encoding so the watchdog adapts mid-encode. */
+  subscribeUploadBacklog?: (
+    listener: (update: { uplinkBps: number | null; backlogBytesAhead: number }) => void,
+  ) => () => void;
   /**
    * Lets a batch limit how many files send bytes at once. May be called again after
    * an abandoned stream, so it must hand out at most one slot per file. `encoding`
@@ -2176,6 +2199,8 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       canSkipDeviceOptimization?: boolean;
       phaseDetail?: string | null;
       transport?: UploadTransportKind;
+      compressionTier?: AdaptiveCompressionTier;
+      compressionCodec?: AdaptiveCompressionCodec;
       uploadSizeBytes?: number;
       uploadedBytes?: number;
     },
@@ -2204,6 +2229,8 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       label,
       phaseDetail: extra?.phaseDetail ?? persistentPhaseNote,
       transport: extra?.transport,
+      compressionTier: extra?.compressionTier,
+      compressionCodec: extra?.compressionCodec,
       canSkipDeviceOptimization: extra?.canSkipDeviceOptimization ?? false,
       speedBps: sending ? smoothedSpeedBps : 0,
       originalSizeBytes: file.size,
@@ -2266,11 +2293,21 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         throw new VideoDurationExceededError(clientDurationSec ?? MAX_VIDEO_DURATION_SEC + 1);
       }
 
+      const batchIndex = options.batchIndex ?? 0;
       let uplinkBps = getEstimatedUplinkBps();
+      let backlogBytesAhead = 0;
+      let compressionPlans: CompressionPlan[] | undefined;
+
+      const sourceBitrate = estimateTotalBitrate(file.size, clientDurationSec ?? meta.durationSec);
+      const mayAdaptCompactClip =
+        batchIndex > 0 &&
+        sourceBitrate !== null &&
+        sourceBitrate > ALREADY_COMPACT_MIN_BITRATE_BPS;
+
       let shouldOptimize =
         !skipController.signal.aborted &&
         isWebCodecsSupported() &&
-        shouldOptimizeVideoInBrowser(meta, file.size, purpose, uplinkBps);
+        (shouldOptimizeVideoInBrowser(meta, file.size, purpose, uplinkBps) || mayAdaptCompactClip);
 
       let releaseEncodeSlot: (() => void) | undefined;
       if (shouldOptimize && options.acquireEncodeSlot) {
@@ -2279,10 +2316,40 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           cancelController.signal,
           (release) => release(),
         );
-        // Uploads that ran while this clip was queued may have updated the speed estimate.
-        uplinkBps = getEstimatedUplinkBps();
-        shouldOptimize = shouldOptimizeVideoInBrowser(meta, file.size, purpose, uplinkBps);
-        if (!shouldOptimize) {
+        if (batchIndex > 0 && options.waitForLiveSpeed) {
+          await options.waitForLiveSpeed(cancelController.signal);
+          if (cancelController.signal.aborted) {
+            releaseEncodeSlot();
+            throw makeAbortError();
+          }
+        }
+        // Uploads that ran while this clip was queued may have updated the live speed & backlog.
+        const backlogInfo = options.getUploadBacklog?.();
+        backlogBytesAhead = backlogInfo?.backlogBytesAhead ?? 0;
+        uplinkBps = backlogInfo?.liveUplinkBps ?? getEstimatedUplinkBps();
+
+        if (batchIndex > 0) {
+          compressionPlans = buildCompressionCandidatePlans({
+            purpose,
+            batchIndex,
+            backlogBytesAhead,
+            uplinkBps,
+            durationSec: clientDurationSec ?? meta.durationSec,
+            fileSizeBytes: file.size,
+            isMobile: isMobileUploadDevice(),
+            deviceMemoryGb: getDeviceMemoryGb(),
+            isHidden: isDocumentHidden(),
+          });
+        }
+
+        shouldOptimize = shouldOptimizeVideoInBrowser(
+          meta,
+          file.size,
+          purpose,
+          uplinkBps,
+          compressionPlans,
+        );
+        if (!shouldOptimize && !mayAdaptCompactClip) {
           persistentPhaseNote = "Fast upload (server will optimize in background)";
         }
       }
@@ -2294,19 +2361,36 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
 
       let outcome: ClientOptimizationOutcome | null = null;
       let liveBytes = 0;
+      const isAdaptiveNonFast =
+        Boolean(compressionPlans && compressionPlans[0] && compressionPlans[0].tier !== "fast_hw");
       try {
         if (shouldOptimize && !skipController.signal.aborted) {
           let encodePct = 0;
           let encoding = true;
           let liveDetail: string | null = null;
+          let activeTier: AdaptiveCompressionTier | undefined = compressionPlans?.[0]?.tier;
+          let activeCodec: AdaptiveCompressionCodec | undefined = compressionPlans?.[0]?.codec;
+          let activePlanLabel: string | null =
+            isAdaptiveNonFast && compressionPlans?.[0] ? compressionPlans[0].label : null;
           const profile = VIDEO_PROFILES[purpose];
+          const plannedBitrate =
+            compressionPlans?.[0]?.targetVideoBitrate ?? profile.targetVideoBitrate;
           const targetBytes =
-            ((clientDurationSec ?? 0) * (profile.targetVideoBitrate + profile.audioBitrate)) / 8;
+            ((clientDurationSec ?? 0) * (plannedBitrate + profile.audioBitrate)) / 8;
 
           const emitCompressing = () => {
             if (!live || liveBytes === 0) {
-              emit("optimizing_device", encodePct, `Compressing on GPU (${encodePct}%)...`, {
+              const compressLabel =
+                activeTier === "deep_sw"
+                  ? `Deep compressing (${encodePct}%)...`
+                  : activeCodec === "hevc"
+                    ? `Compressing HEVC (${encodePct}%)...`
+                    : `Compressing on GPU (${encodePct}%)...`;
+              emit("optimizing_device", encodePct, compressLabel, {
                 canSkipDeviceOptimization: encoding,
+                phaseDetail: activePlanLabel ?? undefined,
+                compressionTier: activeTier,
+                compressionCodec: activeCodec,
               });
               return;
             }
@@ -2323,13 +2407,20 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
               canSkipDeviceOptimization: encoding,
               phaseDetail: liveDetail,
               transport: "parallel_xhr",
+              compressionTier: activeTier,
+              compressionCodec: activeCodec,
               uploadSizeBytes: Math.round(projectedBytes),
               uploadedBytes: liveBytes,
             });
           };
 
           // Local proxy storage accepts ranges before the size is known; S3 does not.
-          if (cachedServerStrategy?.strategy === "proxy_chunked" && proxyConcurrency > 1) {
+          // Adaptive multi-tier Clips #2+ use buffered output so watchdog tier step-down never leaks partial streams.
+          if (
+            !isAdaptiveNonFast &&
+            cachedServerStrategy?.strategy === "proxy_chunked" &&
+            proxyConcurrency > 1
+          ) {
             const { waitForUploadSlot } = options;
             live = startLiveUpload({
               output: new StreamingOutput(
@@ -2358,9 +2449,19 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
           outcome = await optimizeVideoInBrowser(file, purpose, {
             signal: optController.signal,
             uplinkBps,
+            backlogBytesAhead,
+            plans: compressionPlans,
+            subscribeNetworkUpdate: options.subscribeUploadBacklog,
             sink: live?.output,
-            onProgress: (pct) => {
+            onProgress: (pct, info) => {
               encodePct = pct;
+              if (info?.tier) activeTier = info.tier;
+              if (info?.codec) activeCodec = info.codec;
+              if (info?.planLabel && info.tier && info.tier !== "fast_hw") {
+                activePlanLabel = info.planLabel;
+              } else if (info?.tier === "fast_hw") {
+                activePlanLabel = null;
+              }
               emitCompressing();
             },
           });
@@ -2379,6 +2480,22 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       if (outcome?.optimized) {
         uploadFile = outcome.file;
         optimizedOnDevice = true;
+        if (outcome.tier && outcome.tier !== "fast_hw" && outcome.codec) {
+          const savedPct =
+            file.size > 0 && outcome.finalSizeBytes < file.size
+              ? Math.round((1 - outcome.finalSizeBytes / file.size) * 100)
+              : 0;
+          const codecName =
+            outcome.codec === "hevc"
+              ? "HEVC"
+              : outcome.codec === "vp9"
+                ? "VP9"
+                : outcome.codec === "av1"
+                  ? "AV1"
+                  : "H.264 VBR";
+          persistentPhaseNote =
+            savedPct > 0 ? `${codecName} · -${savedPct}%` : `${codecName} optimized`;
+        }
       } else if (outcome?.reason === "too_slow") {
         persistentPhaseNote = "Fast upload (skipped slow compression — server will optimize)";
       }

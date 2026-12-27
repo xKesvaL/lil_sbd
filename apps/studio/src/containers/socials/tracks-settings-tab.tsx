@@ -12,11 +12,13 @@ import {
   IconEyeOff,
   IconKey,
   IconLoader2,
+  IconMusic,
   IconPlugConnected,
   IconPlus,
   IconRefresh,
   IconServer,
   IconTrash,
+  IconVideo,
   IconX,
 } from "@tabler/icons-react";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
@@ -44,6 +46,7 @@ import type {
   ArtistProfileRecord,
   BackgroundJobRecord,
   ColorGradePreset,
+  ContentMode,
   CopyTemplatesConfig,
   EditPreset,
   HashtagPresetRecord,
@@ -290,7 +293,11 @@ export function TracksSettingsTab({
   const [avoidConsecutiveTrack, setAvoidConsecutiveTrack] = useState(
     profile.avoidConsecutiveTrack ?? true,
   );
+  const [defaultContentMode, setDefaultContentMode] = useState<ContentMode>(
+    profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music",
+  );
   const [fullAutopilot, setFullAutopilot] = useState(profile.fullAutopilot ?? false);
+  const [alwaysPreviewSync, setAlwaysPreviewSync] = useState(profile.alwaysPreviewSync ?? false);
   const [defaultEditPreset, setDefaultEditPreset] = useState<EditPreset>(
     profile.defaultEditPreset || "punchy",
   );
@@ -329,7 +336,11 @@ export function TracksSettingsTab({
     setCadenceTime(nextProfile.cadenceTime || "18:00");
     setTargetPlatforms(getProfilePublishablePlatforms(nextProfile));
     setAvoidConsecutiveTrack(nextProfile.avoidConsecutiveTrack ?? true);
+    setDefaultContentMode(
+      nextProfile.defaultContentMode === "creator_brand" ? "creator_brand" : "music",
+    );
     setFullAutopilot(nextProfile.fullAutopilot ?? false);
+    setAlwaysPreviewSync(nextProfile.alwaysPreviewSync ?? false);
     setDefaultEditPreset(nextProfile.defaultEditPreset || "punchy");
     setDefaultColorGrade(nextProfile.defaultColorGrade || "clean_natural");
     setBurnHookOverlay(nextProfile.burnHookOverlay ?? false);
@@ -378,7 +389,10 @@ export function TracksSettingsTab({
       JSON.stringify([...initialTargetPlatforms].sort()) ||
     cadenceTime !== (profile.cadenceTime || "18:00") ||
     avoidConsecutiveTrack !== (profile.avoidConsecutiveTrack ?? true) ||
+    defaultContentMode !==
+      (profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music") ||
     fullAutopilot !== (profile.fullAutopilot ?? false) ||
+    alwaysPreviewSync !== (profile.alwaysPreviewSync ?? false) ||
     defaultEditPreset !== (profile.defaultEditPreset || "punchy") ||
     defaultColorGrade !== (profile.defaultColorGrade || "clean_natural") ||
     burnHookOverlay !== (profile.burnHookOverlay ?? false) ||
@@ -630,6 +644,7 @@ export function TracksSettingsTab({
           genre: normalizedGenre,
           tagline: profile.tagline,
           brandVoice: normalizedVoice,
+          defaultContentMode,
           primaryLanguage,
           defaultBioLink: normalizedBioLink,
           weeklyPostTarget: cadenceDays.length,
@@ -639,6 +654,7 @@ export function TracksSettingsTab({
           cadenceTime,
           avoidConsecutiveTrack,
           fullAutopilot,
+          alwaysPreviewSync,
           defaultEditPreset,
           defaultColorGrade,
           burnHookOverlay,
@@ -1610,6 +1626,70 @@ export function TracksSettingsTab({
                   </div>
                 </div>
 
+                {/* Default Studio Workflow Mode */}
+                <div className="space-y-1.5 border-t border-border/50 pt-4">
+                  <span className="block text-xs font-medium text-muted-foreground">
+                    Default Studio Workflow
+                  </span>
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      aria-pressed={defaultContentMode === "music"}
+                      onClick={() => setDefaultContentMode("music")}
+                      className={cn(
+                        "flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-left transition-colors",
+                        defaultContentMode === "music"
+                          ? "border-violet-400/70 bg-primary/15 text-foreground"
+                          : "border-border/75 bg-background/60 text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <IconMusic
+                        className={cn(
+                          "mt-0.5 size-4 shrink-0",
+                          defaultContentMode === "music" ? "text-violet-300" : "",
+                        )}
+                      />
+                      <span className="space-y-0.5">
+                        <span className="block text-xs font-semibold text-foreground">
+                          Music Mode (Track Sync &amp; Beat Cuts)
+                        </span>
+                        <span className="block text-[0.72rem] leading-relaxed text-muted-foreground">
+                          Syncs raw footage to your master track audio and auto-edits cuts to drops
+                          &amp; kicks.
+                        </span>
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-pressed={defaultContentMode === "creator_brand"}
+                      onClick={() => setDefaultContentMode("creator_brand")}
+                      className={cn(
+                        "flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 text-left transition-colors",
+                        defaultContentMode === "creator_brand"
+                          ? "border-violet-400/70 bg-primary/15 text-foreground"
+                          : "border-border/75 bg-background/60 text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <IconVideo
+                        className={cn(
+                          "mt-0.5 size-4 shrink-0",
+                          defaultContentMode === "creator_brand" ? "text-violet-300" : "",
+                        )}
+                      />
+                      <span className="space-y-0.5">
+                        <span className="block text-xs font-semibold text-foreground">
+                          Creator Brand (No Track Required)
+                        </span>
+                        <span className="block text-[0.72rem] leading-relaxed text-muted-foreground">
+                          Upload or record talking-head, studio BTS, or vlog clips straight to
+                          Review Inbox.
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
                 {/* Default Target Platforms (REC-54) */}
                 <div className="space-y-1.5 border-t border-border/50 pt-4">
                   <span className="block text-xs font-medium text-muted-foreground">
@@ -1743,16 +1823,57 @@ export function TracksSettingsTab({
               </CardContent>
             </Card>
 
-            {/* Card 3: Autopilot Rules */}
+            {/* Card 3: Autopilot & Sync Rules */}
             <Card className="border border-border/75 bg-card/50">
               <CardHeader className="pb-3">
-                <CardTitle className="text-base">Autopilot Rules</CardTitle>
+                <CardTitle className="text-base">Autopilot &amp; Sync Rules</CardTitle>
                 <CardDescription className="text-xs">
-                  Control how rendered clips move through Review Inbox and post-publish engagement.
+                  Control audio sync checks, Review Inbox approval, and post-publish engagement.
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                <div className="divide-y divide-border/50 border border-border/65 bg-background/55">
+                <div className="divide-y divide-border/50 rounded-lg border border-border/65 bg-background/55">
+                  <label
+                    htmlFor={`${idPrefix}-always-preview-sync`}
+                    className="flex cursor-pointer items-center justify-between gap-4 p-3.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-foreground">
+                        Always Check Audio Sync Before Editing
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Pause after uploading raw clips to preview and adjust clip-to-track
+                        alignment before rendering. Opens automatically whenever room audio is too
+                        quiet.
+                      </p>
+                    </div>
+                    <Switch
+                      id={`${idPrefix}-always-preview-sync`}
+                      checked={alwaysPreviewSync}
+                      onCheckedChange={setAlwaysPreviewSync}
+                    />
+                  </label>
+
+                  <label
+                    htmlFor={`${idPrefix}-full-autopilot`}
+                    className="flex cursor-pointer items-center justify-between gap-4 p-3.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-foreground">
+                        Skip Review Inbox (Full Autopilot)
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Automatically approve and schedule rendered edits when audio sync is
+                        confident; hold in Review Inbox if alignment needs a manual look.
+                      </p>
+                    </div>
+                    <Switch
+                      id={`${idPrefix}-full-autopilot`}
+                      checked={fullAutopilot}
+                      onCheckedChange={setFullAutopilot}
+                    />
+                  </label>
+
                   <label
                     htmlFor={`${idPrefix}-rotate`}
                     className="flex cursor-pointer items-center justify-between gap-4 p-3.5"
@@ -1767,26 +1888,6 @@ export function TracksSettingsTab({
                       id={`${idPrefix}-rotate`}
                       checked={avoidConsecutiveTrack}
                       onCheckedChange={setAvoidConsecutiveTrack}
-                    />
-                  </label>
-
-                  <label
-                    htmlFor={`${idPrefix}-full-autopilot`}
-                    className="flex cursor-pointer items-center justify-between gap-4 p-3.5"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-foreground">
-                        Full Autopilot by Default
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        Auto-approve and schedule rendered edits when audio sync and AI direction
-                        succeed; hold in Review Inbox otherwise.
-                      </p>
-                    </div>
-                    <Switch
-                      id={`${idPrefix}-full-autopilot`}
-                      checked={fullAutopilot}
-                      onCheckedChange={setFullAutopilot}
                     />
                   </label>
 

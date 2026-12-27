@@ -494,6 +494,7 @@ export const artistProfiles = pgTable("artist_profiles", {
   cadenceTime: text("cadence_time").notNull().default("18:00"),
   avoidConsecutiveTrack: boolean("avoid_consecutive_track").notNull().default(true),
   fullAutopilot: boolean("full_autopilot").notNull().default(false),
+  alwaysPreviewSync: boolean("always_preview_sync").notNull().default(false),
   defaultEditPreset: text("default_edit_preset").$type<EditPreset>().notNull().default("punchy"),
   defaultColorGrade: text("default_color_grade")
     .$type<ColorGradePreset>()

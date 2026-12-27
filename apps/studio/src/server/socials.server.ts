@@ -626,6 +626,7 @@ export async function updateArtistProfileImpl(data: {
   cadenceTime?: string;
   avoidConsecutiveTrack?: boolean;
   fullAutopilot?: boolean;
+  alwaysPreviewSync?: boolean;
   defaultEditPreset?: "subtle" | "punchy" | "hard";
   defaultColorGrade?: ColorGradePreset;
   burnHookOverlay?: boolean;
@@ -690,6 +691,9 @@ export async function updateArtistProfileImpl(data: {
           ? { avoidConsecutiveTrack: data.avoidConsecutiveTrack }
           : {}),
         ...(data.fullAutopilot !== undefined ? { fullAutopilot: data.fullAutopilot } : {}),
+        ...(data.alwaysPreviewSync !== undefined
+          ? { alwaysPreviewSync: data.alwaysPreviewSync }
+          : {}),
         ...(data.defaultEditPreset !== undefined
           ? { defaultEditPreset: data.defaultEditPreset }
           : {}),

@@ -203,10 +203,13 @@ METRICS_TOKEN="replace-with-prometheus-scrape-token"
 
 #### Step A — Set `CRON_SECRET` & Scheduled Ping
 1. Generate a random secret (`openssl rand -hex 32`) and save it as `CRON_SECRET` on the Studio service.
-2. In Coolify (or Uptime Kuma / cron-job.org), send a `POST` request every **5 minutes** (`*/5 * * * *`):
+2. **Coolify Scheduled Task** (runs inside the Studio container every **5 minutes**, `*/5 * * * *` — paste as a **single line**):
+   ```sh
+   curl -fsS -X POST "http://127.0.0.1:3000/api/socials/cron" -H "Authorization: Bearer $CRON_SECRET"
+   ```
+3. **External cron** (Uptime Kuma / cron-job.org / manual CLI) — single-line `POST` request:
    ```bash
-   curl -fsS -X POST "https://studio.lilsbd.com/api/socials/cron" \
-     -H "Authorization: Bearer YOUR_CRON_SECRET"
+   curl -fsS -X POST "https://studio.lilsbd.com/api/socials/cron" -H "Authorization: Bearer YOUR_CRON_SECRET"
    ```
    *(Header-only `POST` — accepts `Authorization: Bearer <CRON_SECRET>` or `x-cron-secret: <CRON_SECRET>`.)*
 
@@ -407,9 +410,9 @@ Both services deploy directly from this same Git repository using BuildKit cache
   - **Build Arguments**: Managed manually in Dockerfile *(Dockerfiles declare `ARG VITE_PUBLIC_SITE_URL` and `ARG SOURCE_COMMIT` after `bun install`)*
   - **Source Commit Availability**: Included *(injects real Git SHA into `/api/healthz` `buildId` without busting `bun install` or `apt-get install ffmpeg`)*
 - **Storage**: Mount a persistent volume at `/app/.data` (or configure Cloudflare R2 for stateless multi-replica scaling).
-- **Scheduled Task (`*/5 * * * *`)**:
+- **Scheduled Task (`*/5 * * * *`)** *(single-line command; uses the container's `CRON_SECRET` env var)*:
   ```sh
-  bun -e "fetch('http://127.0.0.1:3000/api/socials/cron',{method:'POST',headers:{Authorization:'Bearer '+process.env.CRON_SECRET}}).then(async r=>{const t=await r.text();console.log(r.status,t);if(!r.ok)process.exit(1)})"
+  curl -fsS -X POST "http://127.0.0.1:3000/api/socials/cron" -H "Authorization: Bearer $CRON_SECRET"
   ```
 - **Optional Scaling to Dedicated Workers**: When traffic grows, set `STUDIO_WORKER_MODE=web_only` on the web service (with Cloudflare R2 enabled) and deploy dedicated worker services from the same image overriding the start command to `bun run --filter @lilsbd/studio worker` with `STUDIO_WORKER_MODE=worker_media` (FFmpeg/audio) and `STUDIO_WORKER_MODE=worker_io` (publishing/AI/webhooks).
 

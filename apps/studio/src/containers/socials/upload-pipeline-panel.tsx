@@ -211,14 +211,23 @@ function getStageMeta(item: BatchUploadItemState): {
         pct: 8,
         barPct: Math.max(4, barPct),
       };
-    case "optimizing_device":
+    case "optimizing_device": {
+      const label =
+        item.compressionTier === "deep_sw"
+          ? `Deep Compress · ${pct}%`
+          : item.compressionCodec === "hevc"
+            ? `HEVC Optimize · ${pct}%`
+            : item.compressionCodec === "vp9"
+              ? `VP9 Optimize · ${pct}%`
+              : `GPU Optimize · ${pct}%`;
       return {
-        label: `GPU Optimize · ${pct}%`,
+        label,
         barClass: "bg-gradient-to-r from-violet-500 to-fuchsia-400",
         pillClass: "border-violet-400/45 bg-violet-500/18 text-violet-100",
         pct,
         barPct,
       };
+    }
     case "streaming_live":
       return {
         label: `Compress + Upload · ${pct}%`,
@@ -604,6 +613,10 @@ export function UploadPipelinePanel({
   const allActiveCompressing =
     activeItems.length > 0 && activeItems.every((it) => it.stage === "optimizing_device");
 
+  const anyDeepCompressing = activeItems.some(
+    (it) => it.stage === "optimizing_device" && it.compressionTier === "deep_sw",
+  );
+
   const headline = snapshot.allDone
     ? snapshot.failedCount > 0
       ? `${snapshot.completedCount} of ${snapshot.totalCount} clips ready (${snapshot.failedCount} failed)`
@@ -615,9 +628,13 @@ export function UploadPipelinePanel({
         ? "Syncing audio & finalizing..."
         : `Syncing audio for ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""}...`
       : allActiveCompressing
-        ? snapshot.totalCount === 1
-          ? "Compressing video on GPU..."
-          : `Compressing ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""} on GPU...`
+        ? anyDeepCompressing
+          ? snapshot.totalCount === 1
+            ? "Deep compressing video..."
+            : `Deep compressing ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""}...`
+          : snapshot.totalCount === 1
+            ? "Compressing video on GPU..."
+            : `Compressing ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""} on GPU...`
         : snapshot.totalCount === 1
           ? "Uploading clip"
           : `Uploading ${snapshot.totalCount} clips`;

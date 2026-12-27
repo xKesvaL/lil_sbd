@@ -215,6 +215,7 @@ export const updateArtistProfileInputSchema = z.object({
   cadenceTime: z.string().optional(),
   avoidConsecutiveTrack: z.boolean().optional(),
   fullAutopilot: z.boolean().optional(),
+  alwaysPreviewSync: z.boolean().optional(),
   defaultEditPreset: editPresetSchema.optional(),
   defaultColorGrade: colorGradePresetSchema.optional(),
   burnHookOverlay: z.boolean().optional(),

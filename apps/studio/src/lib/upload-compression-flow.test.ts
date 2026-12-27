@@ -18,7 +18,10 @@ import {
 
 interface FakeEncodeOptions {
   signal?: AbortSignal;
-  onProgress?: (pct: number) => void;
+  uplinkBps?: number | null;
+  backlogBytesAhead?: number;
+  plans?: Array<{ tier: string; codec: string; label: string }>;
+  onProgress?: (pct: number, info?: { codec?: string; tier?: string; planLabel?: string }) => void;
   sink?: { write(position: number, data: Uint8Array): void };
 }
 
@@ -110,7 +113,9 @@ interface FakeSession {
   finalized: Uint8Array | null;
 }
 
-function createFakeServer(options: { rejectOnce?: "chunk" | "size" } = {}) {
+function createFakeServer(
+  options: { rejectOnce?: "chunk" | "size"; slowClipOne?: boolean } = {},
+) {
   const sessions: FakeSession[] = [];
   const log: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -248,6 +253,23 @@ function createFakeServer(options: { rejectOnce?: "chunk" | "size" } = {}) {
     }
     send(body: Blob) {
       void (async () => {
+        if (options.slowClipOne && this.url.endsWith("/session-1")) {
+          // Tick progress twice (>150ms apart) so 6 parallel chunks measure ~270 KB/s (~2.2 Mbps)
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: Math.floor(body.size * 0.005),
+            total: body.size,
+          });
+          await sleep(220);
+          if (this.aborted) return;
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: Math.floor(body.size * 0.015),
+            total: body.size,
+          });
+          await sleep(220);
+          if (this.aborted) return;
+        }
         await sleep(2);
         const bytes = await readBlob(body);
         if (this.aborted) return;
@@ -457,5 +479,66 @@ describe("compress then upload", () => {
       expect(pcts).toEqual([...pcts].sort((a, b) => a - b));
       expect(pcts.at(-1)).toBe(100);
     }
+  });
+
+  it("paces 3-clip batches to 1 clip ahead and selects adaptive plans for Clips #2+ on slow uplinks", async () => {
+    const server = createFakeServer({ slowClipOne: true });
+    // Enough payload (16 MB compressed) that Clip #1 has >20s upload backlog at ~2.2 Mbps while Clip #2 encodes.
+    const bigCompressed = makeBytes(16 * MB, 9);
+    let oneBytesComplete = false;
+
+    const encodeStarts: Array<{
+      name: string;
+      plans: Array<{ tier: string; codec: string }> | undefined;
+      backlogBytesAhead: number | undefined;
+      oneDoneWhenStarted: boolean;
+    }> = [];
+
+    const encode = fakeEncoder({ output: bigCompressed, steps: 4 });
+    encoder.run = async (file, options) => {
+      encodeStarts.push({
+        name: file.name,
+        plans: options.plans?.map((p) => ({ tier: p.tier, codec: p.codec })),
+        backlogBytesAhead: options.backlogBytesAhead,
+        oneDoneWhenStarted: oneBytesComplete,
+      });
+      const res = (await encode(file, options)) as ClientOptimizationOutcome;
+      const firstPlan = options.plans?.[0];
+      return firstPlan
+        ? {
+            ...res,
+            codec: firstPlan.codec as ClientOptimizationOutcome["codec"],
+            tier: firstPlan.tier as ClientOptimizationOutcome["tier"],
+            planLabel: firstPlan.label,
+          }
+        : res;
+    };
+
+    const { outcomes } = await runPipelinedBatchUpload<{ name: string }>({
+      files: [clip("one.mov"), clip("two.mov"), clip("three.mov")],
+      purpose: "raw",
+      onSnapshot: (snap) => {
+        const first = snap.items[0];
+        if (first && (first.stage === "finalizing" || first.stage === "ready")) {
+          oneBytesComplete = true;
+        }
+      },
+    });
+
+    expect(outcomes.map((o) => o.ok)).toEqual([true, true, true]);
+    expect(server.stored().map((s) => s.fileName).sort()).toEqual([
+      "one.mp4",
+      "three.mp4",
+      "two.mp4",
+    ]);
+    expect(encodeStarts.map((e) => e.name)).toEqual(["one.mov", "two.mov", "three.mov"]);
+    // Clip #1 stays on fast_hw (no adaptive plan list)
+    expect(encodeStarts[0]!.plans).toBeUndefined();
+    // Clip #2 starts encoding while Clip #1 is still uploading and picks adaptive plans
+    expect(encodeStarts[1]!.oneDoneWhenStarted).toBe(false);
+    expect(encodeStarts[1]!.backlogBytesAhead).toBeGreaterThan(0);
+    expect(encodeStarts[1]!.plans?.some((p) => p.codec === "hevc")).toBe(true);
+    // Clip #3 does NOT start encoding until Clip #1 finishes uploading (1-clip-ahead pacing)
+    expect(encodeStarts[2]!.oneDoneWhenStarted).toBe(true);
   });
 });

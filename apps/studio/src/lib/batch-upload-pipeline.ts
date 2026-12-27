@@ -1,3 +1,7 @@
+import type {
+  AdaptiveCompressionCodec,
+  AdaptiveCompressionTier,
+} from "#/lib/adaptive-compression";
 import {
   isUploadAbortError,
   type UploadController,
@@ -52,6 +56,10 @@ export interface BatchUploadItemState {
   phaseDetail?: string | null;
   /** Active network transport used for this clip. */
   transport?: UploadTransportKind;
+  /** Active adaptive compression tier during/after on-device optimization. */
+  compressionTier?: AdaptiveCompressionTier;
+  /** Active adaptive compression codec during/after on-device optimization. */
+  compressionCodec?: AdaptiveCompressionCodec;
   /** Live per-file speed in bytes/sec during network transfer. */
   speedBps: number;
   canSkip: boolean;
@@ -267,11 +275,111 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
 
   const acquireOptimizeSlot = createReleasableSemaphore(optimizeConcurrency);
   const acquireUploadSlot = createReleasableSemaphore(uploadConcurrency);
+  // Pace encoding to at most 1 clip ahead of the active upload(s) so speed stays fresh
+  // and mobile browsers never accumulate multiple finished encoded buffers in RAM.
+  const acquireAheadSlot = createReleasableSemaphore(uploadConcurrency + 1);
 
   const itemAbortMap = new Map<string, AbortController>();
   const itemSkipMap = new Map<string, () => void>();
   const outcomes = new Array<BatchUploadItemOutcome<TResult> | undefined>(totalCount);
   const hasAudioSync = options.purpose === "raw" && Boolean(options.syncTrackId);
+  const LIVE_SPEED_WAIT_TIMEOUT_MS = 4_500;
+  const BACKLOG_NOTIFY_INTERVAL_MS = 1_000;
+
+  let hasLiveBatchSpeed = false;
+  let lastBacklogNotifyMs = 0;
+  const liveSpeedWaiters = new Set<() => void>();
+  const backlogSubscribers = new Map<
+    number,
+    Set<(update: { uplinkBps: number | null; backlogBytesAhead: number }) => void>
+  >();
+
+  const computeBacklogBytesAhead = (forIndex: number): number => {
+    let bytes = 0;
+    for (let i = 0; i < forIndex; i++) {
+      const prior = items[i];
+      if (!prior) continue;
+      if (
+        prior.stage === "ready" ||
+        prior.stage === "error" ||
+        prior.stage === "cancelled" ||
+        prior.stage === "finalizing" ||
+        prior.stage === "optimizing_server"
+      ) {
+        continue;
+      }
+      bytes += Math.max(0, prior.uploadSizeBytes - prior.uploadedBytes);
+    }
+    return bytes;
+  };
+
+  const getLiveUplinkBps = (): number | null => {
+    if (smoothedAggregateSpeed > 0) {
+      return smoothedAggregateSpeed * 8;
+    }
+    return getEstimatedUplinkBps();
+  };
+
+  const notifyLiveNetworkWatchers = (force = false) => {
+    for (const wake of liveSpeedWaiters) wake();
+    if (backlogSubscribers.size === 0) return;
+    const now = Date.now();
+    if (!force && now - lastBacklogNotifyMs < BACKLOG_NOTIFY_INTERVAL_MS) return;
+    lastBacklogNotifyMs = now;
+    const uplinkBps = getLiveUplinkBps();
+    for (const [forIndex, listeners] of backlogSubscribers) {
+      const backlogBytesAhead = computeBacklogBytesAhead(forIndex);
+      for (const listener of listeners) {
+        try {
+          listener({ uplinkBps, backlogBytesAhead });
+        } catch {
+          // Ignore subscriber errors
+        }
+      }
+    }
+  };
+
+  const waitForLiveSpeedForItem = async (
+    forIndex: number,
+    signal: AbortSignal,
+  ): Promise<void> => {
+    if (
+      forIndex <= 0 ||
+      hasLiveBatchSpeed ||
+      computeBacklogBytesAhead(forIndex) === 0 ||
+      signal.aborted
+    ) {
+      return;
+    }
+
+    const item = items[forIndex];
+    if (item) {
+      item.stage = "queued";
+      item.phaseDetail = "Measuring upload speed...";
+      emitAll();
+    }
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        liveSpeedWaiters.delete(check);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      const check = () => {
+        if (hasLiveBatchSpeed || computeBacklogBytesAhead(forIndex) === 0 || signal.aborted) {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, LIVE_SPEED_WAIT_TIMEOUT_MS);
+      liveSpeedWaiters.add(check);
+      signal.addEventListener("abort", finish, { once: true });
+      check();
+    });
+  };
 
   const items: BatchUploadItemState[] = normalized.map((entry, idx) => ({
     id: `upitem-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
@@ -337,6 +445,7 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
         smoothedAggregateSpeed > 0
           ? smoothedAggregateSpeed * 0.7 + rawSpeedSum * 0.3
           : rawSpeedSum;
+      hasLiveBatchSpeed = true;
     } else if (activeCount === 0) {
       smoothedAggregateSpeed = 0;
     }
@@ -372,10 +481,11 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
 
   let controllerRef: BatchUploadController | null = null;
 
-  const emitAll = (headline?: string, subtext?: string) => {
+  const emitAll = (headline?: string, subtext?: string, forceNetworkNotify = false) => {
     if (headline) lastHeadline = headline;
     if (subtext !== undefined) lastSubtext = subtext;
     const snap = buildSnapshot();
+    notifyLiveNetworkWatchers(forceNetworkNotify);
     publishForegroundBatch({
       id: batchId,
       purpose: options.purpose,
@@ -413,9 +523,17 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
 
     const maxBytes = getMaxUploadBytes(options.purpose);
     let uploadSlot: Promise<() => void> | undefined;
+    let aheadSlotRelease: (() => void) | undefined;
     // Releasing is idempotent, and also covers a slot that arrives after a cancel.
+    const releaseAheadSlot = () => {
+      const fn = aheadSlotRelease;
+      aheadSlotRelease = undefined;
+      fn?.();
+    };
     const releaseUploadSlot = () => {
       void uploadSlot?.then((release) => release());
+      releaseAheadSlot();
+      notifyLiveNetworkWatchers(true);
     };
 
     try {
@@ -423,6 +541,38 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
         item.stage = "cancelled";
         emitAll();
         return;
+      }
+
+      if (totalCount > 1) {
+        // Wait until we are at most 1 clip ahead of the active upload(s) before probing/encoding.
+        const acquired = await new Promise<(() => void) | null>((resolve) => {
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            resolve(null);
+          };
+          if (itemAbort.signal.aborted) {
+            onAbort();
+            return;
+          }
+          itemAbort.signal.addEventListener("abort", onAbort, { once: true });
+          void acquireAheadSlot().then((release) => {
+            itemAbort.signal.removeEventListener("abort", onAbort);
+            if (settled) {
+              release();
+              return;
+            }
+            settled = true;
+            resolve(release);
+          });
+        });
+        if (!acquired || batchAbort.signal.aborted || itemAbort.signal.aborted) {
+          item.stage = "cancelled";
+          emitAll();
+          return;
+        }
+        aheadSlotRelease = acquired;
       }
 
       item.stage = "probing";
@@ -444,14 +594,34 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
         );
       }
 
-      // A batch runs one encode at a time, and frees each upload slot as soon as the last
-      // byte lands so finalize and sync never block the next clip.
+      // A batch runs one encode at a time, paces to 1 clip ahead of active upload(s),
+      // and frees each upload slot as soon as the last byte lands so finalize/sync never block.
       const sharedSlots: Partial<UploadMediaOptions> =
         totalCount === 1
           ? {}
           : {
+              batchIndex: index,
               maxChunkConcurrency: chunkBudgetPerFile,
               acquireEncodeSlot: acquireOptimizeSlot,
+              waitForLiveSpeed: (sig) => waitForLiveSpeedForItem(index, sig),
+              getUploadBacklog: () => ({
+                backlogBytesAhead: computeBacklogBytesAhead(index),
+                liveUplinkBps: getLiveUplinkBps(),
+              }),
+              subscribeUploadBacklog: (listener) => {
+                let set = backlogSubscribers.get(index);
+                if (!set) {
+                  set = new Set();
+                  backlogSubscribers.set(index, set);
+                }
+                set.add(listener);
+                return () => {
+                  const current = backlogSubscribers.get(index);
+                  if (!current) return;
+                  current.delete(listener);
+                  if (current.size === 0) backlogSubscribers.delete(index);
+                };
+              },
               waitForUploadSlot: async ({ encoding, uploadSizeBytes }) => {
                 uploadSlot ??= acquireUploadSlot();
                 // A clip that is still compressing keeps showing that until a slot frees up.
@@ -492,6 +662,8 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
           item.canSkip = ev.canSkipDeviceOptimization;
           if (ev.phaseDetail !== undefined) item.phaseDetail = ev.phaseDetail;
           if (ev.transport) item.transport = ev.transport;
+          if (ev.compressionTier) item.compressionTier = ev.compressionTier;
+          if (ev.compressionCodec) item.compressionCodec = ev.compressionCodec;
           updateMonotonicPct(item);
           // Background stages of a batch must not take over the headline.
           if (totalCount > 1 && (ev.stage === "probing" || ev.stage === "optimizing_device")) {
@@ -570,6 +742,8 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
       target.monotonicPct = 0;
       target.uploadedBytes = 0;
       target.willOptimizeOnDevice = false;
+      target.compressionTier = undefined;
+      target.compressionCodec = undefined;
       target.phaseDetail = null;
       target.error = null;
       batchOverallHighWater = 0;

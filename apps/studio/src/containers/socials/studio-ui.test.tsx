@@ -157,6 +157,7 @@ const MOCK_PROFILE: ArtistProfileRecord = {
   cadenceTime: "18:00",
   avoidConsecutiveTrack: true,
   fullAutopilot: false,
+  alwaysPreviewSync: false,
   defaultEditPreset: "punchy",
   defaultColorGrade: "clean_natural",
   burnHookOverlay: false,
@@ -712,6 +713,9 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
       />,
     );
 
+    // Open Upload Options popover to inspect selected Target Channels
+    fireEvent.click(screen.getByRole("button", { name: /Upload options/i }));
+
     await waitFor(() => {
       const igBtn = screen.getByRole("button", { name: /^IG Reel$/i });
       const ttBtn = screen.getByRole("button", { name: /^TikTok$/i });
@@ -1216,8 +1220,8 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
       />,
     );
 
-    // Expand Quick Tweak section and trigger Re-Render
-    fireEvent.click(screen.getByRole("button", { name: /Tweak/i }));
+    // Expand Edit & Sync section and trigger Re-Render
+    fireEvent.click(screen.getByRole("button", { name: /Edit & Sync/i }));
 
     // Nudge Angle 2 negative offset by -.1 -> -1.60 (must NOT clamp to 0!)
     const angle2Input = screen.getByLabelText("Angle 2 sync offset seconds") as HTMLInputElement;
@@ -1712,5 +1716,83 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     const inspectorDialog = screen.getByRole("dialog");
     expect(within(inspectorDialog).queryByRole("button", { name: "Scheduled date" })).toBeNull();
     expect(within(inspectorDialog).getByText(/Published /i)).toBeTruthy();
+  });
+
+  it("keeps secondary upload controls inside the Upload Options popover and persists workflow + audio sync defaults in Settings", async () => {
+    mockUpdateArtistProfile.mockClear();
+
+    const onNavigateTab = vi.fn();
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        posts={[]}
+        rawClips={[]}
+        brollClips={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        geminiStatus={{ configured: true, model: "gemini-2.5-flash" }}
+        onRefresh={async () => {}}
+        onNavigateTab={onNavigateTab}
+      />,
+    );
+
+    // Secondary controls should NOT clutter the main upload card before opening Options
+    expect(screen.queryByText(/Check Audio Sync Before Editing/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /Creator Brand/i })).toBeNull();
+
+    // Open Upload Options popover and verify every moved control is clearly explained and interactive
+    fireEvent.click(screen.getByRole("button", { name: /Upload options/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Upload Options")).toBeTruthy();
+      expect(screen.getByText("Check Audio Sync Before Editing")).toBeTruthy();
+      expect(screen.getByText("Skip Review (Full Autopilot)")).toBeTruthy();
+      expect(screen.getByRole("button", { name: /Creator Brand/i })).toBeTruthy();
+    });
+
+    // Toggle "Check Audio Sync Before Editing" -> reflects cleanly in the summary bar
+    fireEvent.click(screen.getByRole("switch", { name: /Check Audio Sync Before Editing/i }));
+    expect(screen.getByText("Check audio sync before editing")).toBeTruthy();
+
+    // Clicking "Studio Defaults" routes straight to Settings -> cadence
+    fireEvent.click(screen.getByRole("button", { name: /Studio Defaults/i }));
+    expect(onNavigateTab).toHaveBeenCalledWith("settings", "cadence");
+
+    cleanup();
+
+    // Now verify Settings persists both defaultContentMode and alwaysPreviewSync via real Zod schema
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        storageStats={undefined}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        diagnostics={undefined}
+        setupReminders={[]}
+        activeSection="cadence"
+        onRefresh={async () => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Creator Brand/i }));
+    fireEvent.click(
+      screen.getByRole("switch", { name: /Always Check Audio Sync Before Editing/i }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Save Defaults/i }));
+
+    await waitFor(() => {
+      expect(mockUpdateArtistProfile).toHaveBeenCalledTimes(1);
+    });
+
+    const saved = mockUpdateArtistProfile.mock.calls[0]![0] as {
+      data: { defaultContentMode?: string; alwaysPreviewSync?: boolean };
+    };
+    expect(saved.data.defaultContentMode).toBe("creator_brand");
+    expect(saved.data.alwaysPreviewSync).toBe(true);
   });
 });

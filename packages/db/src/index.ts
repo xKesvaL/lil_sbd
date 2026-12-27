@@ -370,6 +370,7 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_days" jsonb DEFA
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_time" text DEFAULT '18:00' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "avoid_consecutive_track" boolean DEFAULT true NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "full_autopilot" boolean DEFAULT false NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "always_preview_sync" boolean DEFAULT false NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_edit_preset" text DEFAULT 'punchy' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_color_grade" text DEFAULT 'clean_natural' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "burn_hook_overlay" boolean DEFAULT false NOT NULL;
