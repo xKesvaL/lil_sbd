@@ -15,11 +15,12 @@ import { useEffect, useState } from "react";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
 import { cn } from "@lilsbd/ui/lib/utils";
-import type {
-  BatchItemStage,
-  BatchUploadController,
-  BatchUploadItemState,
-  BatchUploadSnapshot,
+import {
+  type BatchItemStage,
+  type BatchUploadController,
+  type BatchUploadItemState,
+  type BatchUploadSnapshot,
+  computeMonotonicItemPct,
 } from "#/lib/batch-upload-pipeline";
 import { formatUploadBytes } from "#/lib/upload-policy";
 
@@ -184,8 +185,15 @@ function getStageMeta(item: BatchUploadItemState): {
   barClass: string;
   pillClass: string;
   pct: number;
+  barPct: number;
 } {
   const pct = Math.max(0, Math.min(100, Math.round(item.stagePct)));
+  // Always drive the visual bar from the strictly monotonic 0..100 percentage so a clip NEVER
+  // climbs to 100% and snaps back to 1% when moving from compression -> upload -> sync!
+  const barPct = Math.max(
+    0,
+    Math.min(100, Math.round(item.monotonicPct ?? computeMonotonicItemPct(item))),
+  );
   switch (item.stage) {
     case "queued":
       return {
@@ -193,6 +201,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-muted-foreground/30",
         pillClass: "border-border/70 bg-background/60 text-muted-foreground",
         pct: 0,
+        barPct,
       };
     case "probing":
       return {
@@ -200,6 +209,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-violet-400/70",
         pillClass: "border-violet-400/30 bg-violet-500/10 text-violet-200",
         pct: 8,
+        barPct: Math.max(4, barPct),
       };
     case "optimizing_device":
       return {
@@ -207,6 +217,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-gradient-to-r from-violet-500 to-fuchsia-400",
         pillClass: "border-violet-400/45 bg-violet-500/18 text-violet-100",
         pct,
+        barPct,
       };
     case "streaming_live":
       return {
@@ -214,6 +225,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-gradient-to-r from-violet-500 via-primary to-cyan-400",
         pillClass: "border-cyan-400/45 bg-cyan-500/15 text-cyan-100",
         pct,
+        barPct,
       };
     case "uploading":
       return {
@@ -221,13 +233,15 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-gradient-to-r from-primary to-violet-400",
         pillClass: "border-primary/45 bg-primary/18 text-violet-100",
         pct,
+        barPct,
       };
     case "finalizing":
       return {
-        label: "Syncing audio...",
+        label: item.hasAudioSync === false ? "Saving clip..." : "Syncing audio...",
         barClass: "bg-gradient-to-r from-violet-400 to-emerald-400 animate-pulse",
         pillClass: "border-violet-400/40 bg-violet-500/15 text-violet-100",
         pct: 96,
+        barPct: Math.max(94, barPct),
       };
     case "optimizing_server":
       return {
@@ -235,6 +249,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-gradient-to-r from-amber-400 to-violet-400",
         pillClass: "border-amber-400/40 bg-amber-500/15 text-amber-100",
         pct,
+        barPct,
       };
     case "ready":
       return {
@@ -242,6 +257,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-emerald-500",
         pillClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
         pct: 100,
+        barPct: 100,
       };
     case "error":
       return {
@@ -249,6 +265,7 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-rose-500",
         pillClass: "border-rose-500/45 bg-rose-500/15 text-rose-200",
         pct: 100,
+        barPct: 100,
       };
     case "cancelled":
       return {
@@ -256,8 +273,88 @@ function getStageMeta(item: BatchUploadItemState): {
         barClass: "bg-muted-foreground/30",
         pillClass: "border-border/60 bg-muted/40 text-muted-foreground",
         pct: 0,
+        barPct: 0,
       };
   }
+}
+
+function ClipStepIndicator({ item }: { item: BatchUploadItemState }) {
+  const showCompressStep =
+    Boolean(item.willOptimizeOnDevice) ||
+    item.stage === "optimizing_device" ||
+    item.uploadSizeBytes < item.originalSizeBytes;
+  const finalLabel = item.hasAudioSync === false ? "Save" : "Sync";
+
+  const steps: Array<{ key: string; label: string; state: "done" | "active" | "pending" }> = [];
+  if (showCompressStep) {
+    const compressDone =
+      item.stage === "uploading" ||
+      item.stage === "finalizing" ||
+      item.stage === "optimizing_server" ||
+      item.stage === "ready";
+    steps.push({
+      key: "compress",
+      label: "Compress",
+      state: compressDone
+        ? "done"
+        : item.stage === "optimizing_device"
+          ? "active"
+          : "pending",
+    });
+  }
+
+  const uploadDone =
+    item.stage === "finalizing" ||
+    item.stage === "optimizing_server" ||
+    item.stage === "ready";
+  steps.push({
+    key: "upload",
+    label: "Upload",
+    state: uploadDone
+      ? "done"
+      : item.stage === "uploading" || item.stage === "streaming_live"
+        ? "active"
+        : "pending",
+  });
+
+  steps.push({
+    key: "finalize",
+    label: finalLabel,
+    state:
+      item.stage === "ready"
+        ? "done"
+        : item.stage === "finalizing" || item.stage === "optimizing_server"
+          ? "active"
+          : "pending",
+  });
+
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+      {steps.map((step, idx) => (
+        <span key={step.key} className="inline-flex items-center gap-1">
+          {idx > 0 ? <span className="text-muted-foreground/45">→</span> : null}
+          <span
+            className={cn(
+              "inline-flex items-center gap-0.5 font-medium",
+              step.state === "done"
+                ? "text-emerald-300/90"
+                : step.state === "active"
+                  ? "text-violet-200"
+                  : "text-muted-foreground/60",
+            )}
+          >
+            {step.state === "done" ? <IconCheck className="size-2.5" /> : null}
+            <span>{step.label}</span>
+          </span>
+        </span>
+      ))}
+      {item.phaseDetail ? (
+        <span className="truncate text-[10px] text-muted-foreground/90">
+          · {item.phaseDetail}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 function StageIcon({ stage }: { stage: BatchItemStage }) {
@@ -435,19 +532,22 @@ function UploadPipelineRow({
           </div>
         </div>
 
-        {/* Per-Clip Smooth Progress Bar or Crisp Error Message */}
+        {/* Per-Clip Smooth Monotonic Progress Bar or Crisp Error Message */}
         {item.stage === "error" && item.error ? (
           <p className="truncate text-[11px] text-rose-300" title={item.error}>
             {item.error}
           </p>
         ) : (
-          <div className="h-1 w-full overflow-hidden rounded-full bg-muted/70">
-            <div
-              className={cn("h-full rounded-full transition-[width] duration-200", meta.barClass)}
-              style={{
-                width: `${item.stage === "queued" || item.stage === "cancelled" ? 0 : Math.max(4, meta.pct)}%`,
-              }}
-            />
+          <div className="space-y-1">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted/70">
+              <div
+                className={cn("h-full rounded-full transition-[width] duration-200", meta.barClass)}
+                style={{
+                  width: `${item.stage === "queued" || item.stage === "cancelled" ? 0 : Math.max(4, meta.barPct)}%`,
+                }}
+              />
+            </div>
+            {!isTerminal ? <ClipStepIndicator item={item} /> : null}
           </div>
         )}
       </div>
@@ -501,6 +601,8 @@ export function UploadPipelinePanel({
   );
   const allActiveFinalizing =
     activeItems.length > 0 && activeItems.every((it) => it.stage === "finalizing");
+  const allActiveCompressing =
+    activeItems.length > 0 && activeItems.every((it) => it.stage === "optimizing_device");
 
   const headline = snapshot.allDone
     ? snapshot.failedCount > 0
@@ -512,9 +614,13 @@ export function UploadPipelinePanel({
       ? snapshot.totalCount === 1
         ? "Syncing audio & finalizing..."
         : `Syncing audio for ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""}...`
-      : snapshot.totalCount === 1
-        ? "Uploading clip"
-        : `Uploading ${snapshot.totalCount} clips`;
+      : allActiveCompressing
+        ? snapshot.totalCount === 1
+          ? "Compressing video on GPU..."
+          : `Compressing ${activeItems.length} clip${activeItems.length > 1 ? "s" : ""} on GPU...`
+        : snapshot.totalCount === 1
+          ? "Uploading clip"
+          : `Uploading ${snapshot.totalCount} clips`;
 
   return (
     <div

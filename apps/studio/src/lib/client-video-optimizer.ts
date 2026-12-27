@@ -1,11 +1,9 @@
 import {
   computeTargetDimensions,
-  estimateTotalBitrate,
   getVideoNormalizationReasons,
   isDurationWithinLimit,
   MAX_VIDEO_DURATION_SEC,
   normalizeVideoCodecName,
-  STREAMING_ENCODE_CHUNK_BYTES,
   VIDEO_PROFILES,
   type VideoUploadPurpose,
 } from "#/lib/upload-policy";
@@ -27,6 +25,7 @@ export type ClientOptimizationReason =
   | "already_compact"
   | "unsupported"
   | "skipped"
+  | "too_slow"
   | "not_smaller"
   | "fallback";
 
@@ -37,6 +36,7 @@ export interface ClientOptimizationOutcome {
   finalSizeBytes: number;
   durationSec: number | null;
   reason: ClientOptimizationReason;
+  observedSpeedRatio?: number;
 }
 
 export interface StreamOptimizationOutcome {
@@ -61,10 +61,10 @@ export class VideoDurationExceededError extends Error {
 const UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES = 30 * 1024 * 1024;
 const THROUGHPUT_STORAGE_KEY = "studio:upload-throughput-bps-v1";
 const ENCODE_SPEED_STORAGE_KEY = "studio:device-encode-speed-v1";
-/** Only stream-encode-while-uploading when the source is large enough that overlapping encode & upload saves real wall-clock time. */
-const STREAM_ENCODE_MIN_BYTES = 18 * 1024 * 1024;
-/** Always optimize very large files (> 250 MB) on device if WebCodecs is available. */
-const ALWAYS_OPTIMIZE_ABOVE_BYTES = 250 * 1024 * 1024;
+/** Always consider GPU compression for very large clips (> 250 MB) IF hardware encode is fast. */
+const LARGE_CLIP_OPTIMIZE_BYTES = 250 * 1024 * 1024;
+/** If a device previously measured slower than 0.8x realtime, skip browser compression immediately. */
+const MIN_VIABLE_DEVICE_ENCODE_RATIO = 0.8;
 
 let cachedThroughputBps: number | null = null;
 let cachedEncodeSpeedRatio: number | null = null;
@@ -75,16 +75,18 @@ function isMobileUserAgent(): boolean {
 }
 
 /**
- * Records observed device WebCodecs encode speed (`videoDurationSec / wallClockSec`)
- * so the smart speed gate learns how fast this specific device's GPU actually is.
+ * Records an observed device WebCodecs encode speed ratio (`videoDurationSec / wallClockSec`)
+ * directly — used both after fast encodes and when the 3-second watchdog aborts a slow encode.
  */
-export function recordDeviceEncodeSpeed(durationSec: number | null | undefined, elapsedMs: number): void {
-  if (!durationSec || durationSec < 1 || elapsedMs < 200) return;
-  const ratio = durationSec / (elapsedMs / 1000);
+export function recordObservedEncodeSpeedRatio(ratio: number): void {
   if (!Number.isFinite(ratio) || ratio <= 0) return;
-  const clamped = Math.max(0.15, Math.min(20, ratio));
+  const clamped = Math.max(0.1, Math.min(20, ratio));
+  // If a watchdog just proved this device is slow (< 0.8x), trust that immediately so
+  // subsequent clips in the same batch don't waste 3 seconds retrying software encode.
   cachedEncodeSpeedRatio =
-    cachedEncodeSpeedRatio === null ? clamped : cachedEncodeSpeedRatio * 0.65 + clamped * 0.35;
+    cachedEncodeSpeedRatio === null || clamped < MIN_VIABLE_DEVICE_ENCODE_RATIO
+      ? clamped
+      : cachedEncodeSpeedRatio * 0.65 + clamped * 0.35;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(ENCODE_SPEED_STORAGE_KEY, cachedEncodeSpeedRatio.toFixed(3));
@@ -94,12 +96,24 @@ export function recordDeviceEncodeSpeed(durationSec: number | null | undefined, 
   }
 }
 
+/**
+ * Records observed device WebCodecs encode speed (`videoDurationSec / wallClockSec`)
+ * so the smart speed gate learns how fast this specific device's GPU actually is.
+ */
+export function recordDeviceEncodeSpeed(
+  durationSec: number | null | undefined,
+  elapsedMs: number,
+): void {
+  if (!durationSec || durationSec < 1 || elapsedMs < 200) return;
+  recordObservedEncodeSpeedRatio(durationSec / (elapsedMs / 1000));
+}
+
 export function getEstimatedEncodeSpeedRatio(): number {
   if (cachedEncodeSpeedRatio !== null) return cachedEncodeSpeedRatio;
   try {
     if (typeof localStorage !== "undefined") {
       const saved = Number(localStorage.getItem(ENCODE_SPEED_STORAGE_KEY));
-      if (Number.isFinite(saved) && saved > 0.1) {
+      if (Number.isFinite(saved) && saved > 0.05) {
         cachedEncodeSpeedRatio = saved;
         return saved;
       }
@@ -107,13 +121,12 @@ export function getEstimatedEncodeSpeedRatio(): number {
   } catch {
     // Ignore
   }
-  return isMobileUserAgent() ? 1.0 : 1.8;
+  return isMobileUserAgent() ? 1.2 : 1.8;
 }
 
 /**
  * Records observed network upload throughput (exponential moving average)
- * so client-side optimization can skip slow re-encoding when a fast uplink
- * would finish uploading a borderline clip in < 4 seconds.
+ * so client-side optimization skips re-encoding whenever direct parallel upload is faster.
  */
 export function recordUploadThroughput(bytes: number, elapsedMs: number): void {
   if (bytes < 128 * 1024 || elapsedMs < 20) return;
@@ -142,11 +155,9 @@ export function getEstimatedUplinkBps(): number | null {
       }
     }
   } catch {
-    // Ignore storage errors
+    // Ignore
   }
-  // Note: Chrome privacy-caps `navigator.connection.downlink` at 10 Mbps even on 1 Gbps fiber!
-  // Only rely on downlink on mobile; on desktop, assume a conservative 45 Mbps broadband baseline
-  // until real chunk throughput calibrates it on the first transfer.
+  // Chrome privacy-caps `navigator.connection.downlink` at 10 Mbps even on 1 Gbps fiber!
   if (isMobileUserAgent()) {
     if (typeof navigator !== "undefined") {
       const conn = (navigator as Navigator & { connection?: { downlink?: number } }).connection;
@@ -176,38 +187,79 @@ export function isWebCodecsSupported(): boolean {
   );
 }
 
+/**
+ * Computes the minimum real-time encode speed (`videoSec / wallSec`) required for
+ * on-device compression + compressed upload to beat raw parallel upload.
+ * Floored at `1.1x` realtime so slow/software encodes always abort within 3 seconds.
+ */
+export function computeMinEncodeSpeedRatio(
+  fileSizeBytes: number,
+  durationSec: number | null | undefined,
+  purpose: VideoUploadPurpose,
+  estimatedUplinkBps?: number | null,
+): number {
+  if (!durationSec || durationSec <= 0 || !estimatedUplinkBps || estimatedUplinkBps <= 0) {
+    return 1.1;
+  }
+  const profile = VIDEO_PROFILES[purpose];
+  const estCompressedBytes =
+    ((profile.targetVideoBitrate + profile.audioBitrate) / 8) * durationSec;
+  const savedBytes = fileSizeBytes - estCompressedBytes;
+  if (savedBytes <= 0) return 10;
+  const savedUploadSec = (savedBytes * 8) / estimatedUplinkBps;
+  if (savedUploadSec <= 2) return 10;
+  // Require encode time to stay strictly below 80% of the upload time saved
+  const requiredRatio = durationSec / (savedUploadSec * 0.8);
+  return Math.max(1.1, Math.min(8, Number(requiredRatio.toFixed(2))));
+}
+
 // ============================================================================
-// Reusable Web Worker manager (offloads Mediabunny/WebCodecs from main thread)
+// Dedicated Probe Worker & Encode Worker (probing never queues behind encoding)
 // ============================================================================
 
-let sharedOptimizerWorker: Worker | null = null;
+let sharedProbeWorker: Worker | null = null;
+let sharedEncodeWorker: Worker | null = null;
 let workerUnavailable = false;
 let workerJobSeq = 0;
 
-function getOptimizerWorker(): Worker | null {
+function createWorkerInstance(onCrash: () => void): Worker | null {
   if (workerUnavailable || typeof Worker === "undefined" || typeof window === "undefined") {
     return null;
   }
-  if (sharedOptimizerWorker) return sharedOptimizerWorker;
   try {
-    sharedOptimizerWorker = new Worker(
+    const worker = new Worker(
       new URL("./video-optimizer.worker.ts", import.meta.url),
       { type: "module" },
     );
-    sharedOptimizerWorker.onerror = () => {
+    worker.onerror = () => {
       try {
-        sharedOptimizerWorker?.terminate();
+        worker.terminate();
       } catch {
         // Ignore
       }
-      sharedOptimizerWorker = null;
-      workerUnavailable = true;
+      onCrash();
     };
-    return sharedOptimizerWorker;
+    return worker;
   } catch {
     workerUnavailable = true;
     return null;
   }
+}
+
+function getProbeWorker(): Worker | null {
+  if (sharedProbeWorker) return sharedProbeWorker;
+  sharedProbeWorker = createWorkerInstance(() => {
+    sharedProbeWorker = null;
+  });
+  return sharedProbeWorker;
+}
+
+function getEncodeWorker(): Worker | null {
+  if (sharedEncodeWorker) return sharedEncodeWorker;
+  sharedEncodeWorker = createWorkerInstance(() => {
+    sharedEncodeWorker = null;
+  });
+  return sharedEncodeWorker;
 }
 
 function nextWorkerJobId(): string {
@@ -268,15 +320,14 @@ export function probeBrowserVideoMetadata(
 }
 
 /**
- * Instant container-header probe via Mediabunny in a Web Worker (~10-30ms),
- * avoiding Chrome's 2-6s `<video>` timeout hang on HEVC/MOV files.
- * Falls back cleanly to `<video>` probing when Workers are unavailable.
+ * Instant container-header probe via Mediabunny in a dedicated Probe Web Worker (~10-30ms),
+ * never blocked behind an active GPU encode and avoiding Chrome's 2-6s `<video>` timeout hang.
  */
 export async function probeVideoMetadataFast(
   file: File,
   timeoutMs = 2000,
 ): Promise<BrowserVideoMetadata> {
-  const worker = getOptimizerWorker();
+  const worker = getProbeWorker();
   if (!worker) {
     return probeBrowserVideoMetadata(file, timeoutMs);
   }
@@ -311,10 +362,10 @@ export async function probeVideoMetadataFast(
 }
 
 /**
- * Decides whether it is worth launching the on-device WebCodecs optimizer
- * before uploading. Already-compact clips skip transcoding completely, and
- * borderline browser-playable clips on fast uplinks skip slow client re-encode
- * when uploading directly finishes faster.
+ * Decides whether it is worth launching hardware GPU WebCodecs compression
+ * before uploading. Already-compact clips, devices with slow/software-only
+ * encoders, and clips where direct parallel upload beats compress+upload skip
+ * client compression completely.
  */
 export function shouldOptimizeVideoInBrowser(
   meta: BrowserVideoMetadata,
@@ -323,37 +374,39 @@ export function shouldOptimizeVideoInBrowser(
   estimatedUplinkBps?: number | null,
   encodeSpeedRatio?: number | null,
 ): boolean {
+  const effectiveSpeedRatio = encodeSpeedRatio ?? getEstimatedEncodeSpeedRatio();
+  // If this device was already measured slower than 0.8x realtime, skip client compression immediately
+  if (effectiveSpeedRatio < MIN_VIABLE_DEVICE_ENCODE_RATIO) {
+    return false;
+  }
+
   const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
   if (reasons.length > 0) {
-    // Calibrated speed gate: because server normalization runs 100% asynchronously in the
-    // background for all purposes (raw, direct, vault), only run on-device WebCodecs when
-    // client transcode + smaller upload actually beats raw 6-way parallel upload by >= 20% and >= 2.5s!
-    if (
-      estimatedUplinkBps &&
-      estimatedUplinkBps > 0 &&
-      fileSizeBytes <= ALWAYS_OPTIMIZE_ABOVE_BYTES
-    ) {
+    if (estimatedUplinkBps && estimatedUplinkBps > 0) {
       const rawUploadSec = (fileSizeBytes * 8) / estimatedUplinkBps;
       const profile = VIDEO_PROFILES[purpose];
-      const speedRatio = Math.max(0.2, encodeSpeedRatio ?? getEstimatedEncodeSpeedRatio());
+      const speedRatio = Math.max(0.2, effectiveSpeedRatio);
+
+      // Very large clips (> 250 MB) benefit dramatically from fast hardware compression
+      // (e.g. 360 MB 1080p30 phone video -> ~75 MB) even on fast links, provided HW GPU is fast.
+      if (fileSizeBytes > LARGE_CLIP_OPTIMIZE_BYTES && speedRatio >= 1.1) {
+        return true;
+      }
 
       if (meta.durationSec && meta.durationSec > 0) {
         const estCompressedBytes =
           ((profile.targetVideoBitrate + profile.audioBitrate) / 8) * meta.durationSec;
         const optUploadSec = (estCompressedBytes * 8) / estimatedUplinkBps;
         const encodeSec = meta.durationSec / speedRatio;
-        const canOverlapStream = purpose !== "direct" && fileSizeBytes >= STREAM_ENCODE_MIN_BYTES;
-        const estOptTotalSec =
-          (canOverlapStream ? Math.max(encodeSec, optUploadSec) : encodeSec + optUploadSec) + 0.6;
+        const estOptTotalSec = encodeSec + optUploadSec + 0.8;
 
-        if (estOptTotalSec >= rawUploadSec * 0.8 || rawUploadSec - estOptTotalSec < 2.5) {
+        if (estOptTotalSec >= rawUploadSec * 0.82 || rawUploadSec - estOptTotalSec < 3.0) {
           return false;
         }
       } else {
-        // Duration unknown: skip if raw upload itself takes < 4 seconds at estimated uplink
         const codec = normalizeVideoCodecName(meta.codec);
         const isPlayable = !codec || codec === "h264" || codec === "vp8" || codec === "vp9";
-        if (isPlayable && rawUploadSec <= 4.0) {
+        if (isPlayable && rawUploadSec <= 5.0) {
           return false;
         }
       }
@@ -361,15 +414,11 @@ export function shouldOptimizeVideoInBrowser(
     return true;
   }
 
-  // If `<video>` couldn't parse container metadata (e.g. HEVC MOV in Chrome) and
-  // the file is large, let Mediabunny demux and inspect exact stream properties.
   if (
     meta.durationSec === null &&
     meta.width === null &&
     fileSizeBytes >= UNKNOWN_METADATA_OPTIMIZE_THRESHOLD_BYTES
   ) {
-    // On very fast uplinks (e.g. >= 80 Mbps), uploading 30-80 MB raw takes < 8s and lets the
-    // server probe & normalize asynchronously in the background without blocking the user.
     if (estimatedUplinkBps && estimatedUplinkBps >= 80_000_000 && fileSizeBytes <= 80 * 1024 * 1024) {
       return false;
     }
@@ -380,22 +429,16 @@ export function shouldOptimizeVideoInBrowser(
 }
 
 /**
- * Returns true when a clip is a strong candidate for streaming fragmented MP4
- * transcode-while-uploading (large `raw`/`vault` files where output is guaranteed
- * to be significantly smaller than input, hiding upload latency behind GPU encode).
+ * Streaming fMP4 transcode-while-upload is intentionally disabled: buffered hardware GPU
+ * encoding (1 clip at a time, pipelined with 6-way parallel XHR upload of the previous clip)
+ * avoids 100% -> 1% drain resets, avoids double-encode fallbacks, and verifies output size
+ * before transmitting bytes.
  */
 export function shouldStreamOptimizeInBrowser(
-  meta: BrowserVideoMetadata,
-  fileSizeBytes: number,
-  purpose: VideoUploadPurpose,
+  _meta: BrowserVideoMetadata,
+  _fileSizeBytes: number,
+  _purpose: VideoUploadPurpose,
 ): boolean {
-  if (purpose === "direct") return false;
-  if (fileSizeBytes < STREAM_ENCODE_MIN_BYTES) return false;
-  if (!isWebCodecsSupported() || typeof Worker === "undefined") return false;
-  const reasons = getVideoNormalizationReasons(meta, fileSizeBytes, purpose);
-  if (reasons.includes("resolution") || reasons.includes("frame_rate")) return true;
-  const bitrate = estimateTotalBitrate(fileSizeBytes, meta.durationSec);
-  if (bitrate !== null && bitrate >= 14_000_000) return true;
   return false;
 }
 
@@ -405,119 +448,17 @@ function replaceExtension(fileName: string, ext: string): string {
 }
 
 /**
- * Streaming fragmented-MP4 (`fMP4`) browser optimization in a Web Worker.
- * Invokes `onChunk(offset, bytes)` with 4 MB chunks AS Mediabunny encodes them,
- * allowing parallel network uploads to run concurrently with GPU transcoding.
- */
-export async function streamOptimizeVideoInBrowser(
-  file: File,
-  purpose: VideoUploadPurpose,
-  options: {
-    signal?: AbortSignal;
-    chunkSize?: number;
-    onChunk: (offset: number, bytes: Uint8Array) => void;
-    onProgress?: (pct: number) => void;
-  },
-): Promise<StreamOptimizationOutcome> {
-  if (options.signal?.aborted) {
-    return { optimized: false, totalSize: 0, durationSec: null, reason: "skipped" };
-  }
-  if (!isWebCodecsSupported() || purpose === "direct") {
-    return { optimized: false, totalSize: 0, durationSec: null, reason: "unsupported" };
-  }
-  const worker = getOptimizerWorker();
-  if (!worker) {
-    return { optimized: false, totalSize: 0, durationSec: null, reason: "unsupported" };
-  }
-
-  const id = nextWorkerJobId();
-  return new Promise<StreamOptimizationOutcome>((resolve, reject) => {
-    let settled = false;
-
-    const cleanup = () => {
-      worker.removeEventListener("message", onMessage);
-      worker.removeEventListener("error", onError);
-      options.signal?.removeEventListener("abort", onAbort);
-    };
-
-    const finish = (outcome: StreamOptimizationOutcome) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(outcome);
-    };
-
-    const onAbort = () => {
-      worker.postMessage({ type: "cancel", id } satisfies OptimizerWorkerRequest);
-      finish({ optimized: false, totalSize: 0, durationSec: null, reason: "skipped" });
-    };
-
-    const onError = () => {
-      finish({ optimized: false, totalSize: 0, durationSec: null, reason: "fallback" });
-    };
-
-    const onMessage = (ev: MessageEvent<OptimizerWorkerResponse>) => {
-      const data = ev.data;
-      if (!data || data.id !== id) return;
-      if (data.type === "progress") {
-        options.onProgress?.(data.pct);
-        return;
-      }
-      if (data.type === "stream_chunk") {
-        options.onChunk(data.offset, new Uint8Array(data.buffer));
-        return;
-      }
-      if (data.type === "duration_exceeded") {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new VideoDurationExceededError(data.durationSec));
-        return;
-      }
-      if (data.type === "done") {
-        finish({
-          optimized: data.reason === "optimized",
-          totalSize: data.totalSize ?? 0,
-          durationSec: data.durationSec,
-          reason: data.reason,
-        });
-      }
-    };
-
-    worker.addEventListener("message", onMessage);
-    worker.addEventListener("error", onError);
-    if (options.signal) {
-      if (options.signal.aborted) {
-        onAbort();
-        return;
-      }
-      options.signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    worker.postMessage({
-      type: "optimize",
-      id,
-      file,
-      purpose,
-      streaming: true,
-      chunkSize: options.chunkSize ?? STREAMING_ENCODE_CHUNK_BYTES,
-    } satisfies OptimizerWorkerRequest);
-  });
-}
-
-/**
- * Hardware-accelerated browser transcode powered by `mediabunny` + WebCodecs.
- * Runs in a dedicated Web Worker when available (zero UI thread contention) and
- * explicitly requests GPU `prefer-hardware` encoding.
- *
- * Never throws for unsupported codecs/devices — returns a fallback outcome so
- * the caller can seamlessly upload the raw file in parallel chunks.
+ * Hardware-accelerated browser compression powered by `mediabunny` + WebCodecs.
+ * Runs in a dedicated Encode Web Worker with strict `prefer-hardware` enforcement
+ * and a real-time 3-second speed watchdog so slow/software devices abort cleanly
+ * and upload raw at full parallel speed instead of stalling for minutes.
  */
 export async function optimizeVideoInBrowser(
   file: File,
   purpose: VideoUploadPurpose,
   options?: {
     signal?: AbortSignal;
+    minSpeedRatio?: number;
     onProgress?: (pct: number) => void;
   },
 ): Promise<ClientOptimizationOutcome> {
@@ -536,8 +477,7 @@ export async function optimizeVideoInBrowser(
     return { ...base, reason: "unsupported" };
   }
 
-  // Prefer dedicated Web Worker path
-  const worker = getOptimizerWorker();
+  const worker = getEncodeWorker();
   if (worker) {
     const id = nextWorkerJobId();
     return new Promise<ClientOptimizationOutcome>((resolve, reject) => {
@@ -580,6 +520,9 @@ export async function optimizeVideoInBrowser(
           return;
         }
         if (data.type === "done") {
+          if (data.reason === "too_slow" && typeof data.observedSpeedRatio === "number") {
+            recordObservedEncodeSpeedRatio(data.observedSpeedRatio);
+          }
           if (data.reason === "optimized" && data.buffer && data.buffer.byteLength > 0) {
             const optimizedFile = new File([data.buffer], replaceExtension(file.name, ".mp4"), {
               type: "video/mp4",
@@ -598,6 +541,7 @@ export async function optimizeVideoInBrowser(
               ...base,
               durationSec: data.durationSec,
               reason: data.reason,
+              observedSpeedRatio: data.observedSpeedRatio,
             });
           }
         }
@@ -618,16 +562,18 @@ export async function optimizeVideoInBrowser(
         id,
         file,
         purpose,
-        streaming: false,
+        minSpeedRatio: options?.minSpeedRatio,
       } satisfies OptimizerWorkerRequest);
     });
   }
 
-  // Fallback main-thread execution (environments without Worker support)
+  // Main-thread fallback (environments without Worker support)
   const profile = VIDEO_PROFILES[purpose];
   let input: import("mediabunny").Input | null = null;
   let conversion: import("mediabunny").Conversion | null = null;
   let removeAbortListener: (() => void) | null = null;
+  let abortedTooSlow = false;
+  let observedSlowRatio: number | undefined;
 
   try {
     const mb = await import("mediabunny");
@@ -696,7 +642,6 @@ export async function optimizeVideoInBrowser(
       bitrateMode: "variable",
     });
 
-    let hardwareAcceleration: "prefer-hardware" | "no-preference" = "prefer-hardware";
     const canEncodeHw = await mb
       .canEncodeVideo("avc", {
         width: targetDims.width,
@@ -707,17 +652,7 @@ export async function optimizeVideoInBrowser(
       .catch(() => false);
 
     if (!canEncodeHw) {
-      hardwareAcceleration = "no-preference";
-      const canEncodeAny = await mb
-        .canEncodeVideo("avc", {
-          width: targetDims.width,
-          height: targetDims.height,
-          quality: videoQuality,
-        })
-        .catch(() => false);
-      if (!canEncodeAny) {
-        return { ...base, durationSec, reason: "unsupported" };
-      }
+      return { ...base, durationSec, reason: "unsupported" };
     }
 
     const audioTrack = await input.getPrimaryAudioTrack();
@@ -769,7 +704,7 @@ export async function optimizeVideoInBrowser(
       video: {
         codec: "avc",
         quality: videoQuality,
-        hardwareAcceleration,
+        hardwareAcceleration: "prefer-hardware",
         ...(needsResize ? { width: targetDims.width, height: targetDims.height, fit: "fill" } : {}),
         ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
         forceTranscode: true,
@@ -793,16 +728,45 @@ export async function optimizeVideoInBrowser(
       removeAbortListener = () => options.signal?.removeEventListener("abort", onAbort);
     }
 
+    const minSpeedRatio = Math.max(0.8, Math.min(10, options?.minSpeedRatio ?? 1.1));
+    const encodeStartedAt = Date.now();
     let lastPct = -1;
+
     conversion.onProgress = (progress) => {
-      const pct = Math.max(0, Math.min(99, Math.round(progress * 100)));
+      const clamped = Math.max(0, Math.min(1, progress));
+      const pct = Math.max(0, Math.min(99, Math.round(clamped * 100)));
       if (pct !== lastPct) {
         lastPct = pct;
         options?.onProgress?.(pct);
       }
+      const elapsedMs = Date.now() - encodeStartedAt;
+      if (
+        !abortedTooSlow &&
+        durationSec &&
+        durationSec >= 5 &&
+        elapsedMs >= 3_000 &&
+        clamped < 0.75
+      ) {
+        const liveRatio = (durationSec * clamped) / (elapsedMs / 1000);
+        if (liveRatio < minSpeedRatio) {
+          abortedTooSlow = true;
+          observedSlowRatio = Math.max(0.1, Number(liveRatio.toFixed(3)));
+          recordObservedEncodeSpeedRatio(observedSlowRatio);
+          void conversion?.cancel().catch(() => {});
+        }
+      }
     };
 
     await conversion.execute();
+
+    if (abortedTooSlow) {
+      return {
+        ...base,
+        durationSec,
+        reason: "too_slow",
+        observedSpeedRatio: observedSlowRatio,
+      };
+    }
 
     if (options?.signal?.aborted) {
       return { ...base, durationSec, reason: "skipped" };
@@ -840,6 +804,13 @@ export async function optimizeVideoInBrowser(
   } catch (err) {
     if (err instanceof VideoDurationExceededError) {
       throw err;
+    }
+    if (abortedTooSlow) {
+      return {
+        ...base,
+        reason: "too_slow",
+        observedSpeedRatio: observedSlowRatio,
+      };
     }
     if (options?.signal?.aborted) {
       return { ...base, reason: "skipped" };

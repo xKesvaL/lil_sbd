@@ -103,6 +103,7 @@ import {
   resetStudioPostHogUser,
   trackStudioEvent,
 } from "#/lib/posthog";
+import { primeUploadStrategyHint } from "#/lib/chunked-uploader";
 import { usePwaUpdate } from "#/lib/pwa-update";
 import { useStudioEvents } from "#/lib/use-studio-events";
 import {
@@ -238,6 +239,12 @@ function SocialAutopilotStudioLayout() {
     data.profile.stageName,
     data.organization?.planTier,
   ]);
+
+  useEffect(() => {
+    if (data.storageStats?.storageMode === "local_nvme") {
+      primeUploadStrategyHint("proxy_chunked");
+    }
+  }, [data.storageStats?.storageMode]);
 
   useEffect(() => {
     if (pwaUpdate.updateAvailable && pwaUpdate.updateSource) {

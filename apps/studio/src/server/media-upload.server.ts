@@ -381,6 +381,7 @@ async function closeActiveSession(uploadId: string, flushMeta = true): Promise<v
   }
   entry.closed = true;
   activeSessions.delete(uploadId);
+  notifyFinalizeIdleIfReady();
 
   const handle = entry.fileHandle ?? (await entry.openHandlePromise?.catch(() => null));
   entry.fileHandle = null;
@@ -428,6 +429,7 @@ function removeSessionDir(uploadId: string): void {
     }
     existing.closed = true;
     activeSessions.delete(uploadId);
+    notifyFinalizeIdleIfReady();
     if (existing.fileHandle) {
       void existing.fileHandle.close().catch(() => {});
       existing.fileHandle = null;
@@ -1749,18 +1751,21 @@ let activeFinalizeCount = 0;
 const finalizeIdleWaiters: Array<() => void> = [];
 
 function notifyFinalizeIdleIfReady(): void {
-  if (activeFinalizeCount > 0 || finalizeIdleWaiters.length === 0) return;
+  if (activeFinalizeCount > 0 || activeSessions.size > 0 || finalizeIdleWaiters.length === 0) {
+    return;
+  }
   const waiters = finalizeIdleWaiters.splice(0, finalizeIdleWaiters.length);
   for (const fn of waiters) fn();
 }
 
 /**
- * Yields briefly before starting CPU-heavy background libx264 normalization whenever another
- * upload is actively probing/syncing inside `finalizeUploadSession`, preventing Clip 1's
- * background encode from starving Clips 2 & 3 on 2–4 vCPU production servers.
+ * Yields before starting CPU-heavy background libx264 normalization whenever another
+ * upload is actively transferring chunks (`activeSessions.size > 0`) OR probing/syncing
+ * (`activeFinalizeCount > 0`), preventing Clip 1's background encode from starving
+ * Clips 2 & 3 on local NVMe production servers.
  */
-async function waitForActiveFinalizesToSettle(maxWaitMs = 8_000): Promise<void> {
-  if (activeFinalizeCount <= 0) return;
+async function waitForActiveFinalizesToSettle(maxWaitMs = 45_000): Promise<void> {
+  if (activeFinalizeCount <= 0 && activeSessions.size <= 0) return;
   await new Promise<void>((resolve) => {
     const timer = setTimeout(() => {
       const idx = finalizeIdleWaiters.indexOf(onIdle);

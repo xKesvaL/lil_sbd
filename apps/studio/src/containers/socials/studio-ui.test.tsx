@@ -55,9 +55,13 @@ const mockRerenderPost = vi.fn(async (input: { data: unknown }) => {
   return { ok: true };
 });
 
-vi.mock("#/lib/batch-upload-pipeline", () => ({
-  runPipelinedBatchUpload: (...args: unknown[]) => mockRunPipelinedBatchUpload(...args),
-}));
+vi.mock("#/lib/batch-upload-pipeline", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("#/lib/batch-upload-pipeline")>();
+  return {
+    ...actual,
+    runPipelinedBatchUpload: (...args: unknown[]) => mockRunPipelinedBatchUpload(...args),
+  };
+});
 
 vi.mock("@tanstack/react-router", () => ({
   Link: ({
@@ -884,6 +888,10 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
           uploadedBytes: 0,
           stage: "optimizing_device",
           stagePct: 42,
+          monotonicPct: 16,
+          willOptimizeOnDevice: true,
+          hasAudioSync: true,
+          phaseDetail: "Hardware GPU active",
           speedBps: 0,
           canSkip: true,
           normalizingInBackground: false,
@@ -923,6 +931,8 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     expect(screen.getByText("Uploading · 64%")).toBeTruthy();
     expect(screen.getByText("angle-3-gpu.mov")).toBeTruthy();
     expect(screen.getByText("GPU Optimize · 42%")).toBeTruthy();
+    expect(screen.getByText("Compress")).toBeTruthy();
+    expect(screen.getByText(/Hardware GPU active/)).toBeTruthy();
     expect(screen.getByText("angle-4-bad.mp4")).toBeTruthy();
     expect(screen.getByText("Network dropped")).toBeTruthy();
 

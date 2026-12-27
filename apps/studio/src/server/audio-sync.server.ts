@@ -472,7 +472,11 @@ export async function syncRawClipFilesToMasterFile(params: {
       try {
         let clipSamples: Float32Array;
         try {
-          clipSamples = await decodeAudioToMonoPcm(clipLocal.localPath, 8000);
+          // Cap raw-clip audio extraction to the first 60s (acoustic FFT lock only needs a few seconds
+          // of overlap; avoids decoding 2-5 minutes of phone video audio during upload finalize).
+          clipSamples = await decodeAudioToMonoPcm(clipLocal.localPath, 8000, {
+            maxDurationSec: 60,
+          });
         } catch {
           // Video clip has no audio stream -> clean fallback so UI prompts manual sync
           clipSamples = new Float32Array(0);

@@ -19,6 +19,11 @@ import {
   subscribeBackgroundUploadEvents,
 } from "#/lib/background-upload";
 import { formatUploadBytes } from "#/lib/upload-policy";
+import {
+  type ActiveForegroundBatch,
+  listForegroundBatches,
+  subscribeForegroundBatches,
+} from "#/lib/studio-upload-store";
 import { subscribeInlineUploadPanelVisible } from "./upload-pipeline-panel";
 
 const RECENT_READY_DISPLAY_MS = 18_000;
@@ -29,10 +34,20 @@ interface BackgroundUploadTrayProps {
 
 export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTrayProps) {
   const [jobs, setJobs] = useState<BackgroundUploadJobSnapshot[]>([]);
+  const [foregroundBatches, setForegroundBatches] = useState<ActiveForegroundBatch[]>(() =>
+    listForegroundBatches(),
+  );
   const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
   const [inlinePanelVisible, setInlinePanelVisible] = useState(false);
 
   useEffect(() => subscribeInlineUploadPanelVisible(setInlinePanelVisible), []);
+  useEffect(
+    () =>
+      subscribeForegroundBatches(() => {
+        setForegroundBatches(listForegroundBatches());
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -124,8 +139,11 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
   }, [jobs, dismissedIds]);
 
   const visibleJobs = jobs.filter((j) => !dismissedIds[j.id]);
+  const activeForeground = foregroundBatches.filter((b) => !b.snapshot.allDone);
   // Hide floating tray while user is already watching the rich inline UploadPipelinePanel on this tab
-  if (inlinePanelVisible || visibleJobs.length === 0) return null;
+  if (inlinePanelVisible || (visibleJobs.length === 0 && activeForeground.length === 0)) {
+    return null;
+  }
 
   const handleDismiss = (jobId: string) => {
     setDismissedIds((prev) => ({ ...prev, [jobId]: true }));
@@ -147,6 +165,74 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
       aria-label="Background uploads"
       className="fixed right-3 bottom-20 z-40 w-[min(22rem,calc(100vw-1.5rem))] space-y-2 md:right-4 md:bottom-4"
     >
+      {activeForeground.map((batch) => {
+        const snap = batch.snapshot;
+        const speedMbps = snap.aggregateSpeedBps / (1024 * 1024);
+        const speedLabel =
+          speedMbps >= 1
+            ? `${speedMbps.toFixed(1)} MB/s`
+            : snap.aggregateSpeedBps > 0
+              ? `${Math.round(snap.aggregateSpeedBps / 1024)} KB/s`
+              : "";
+        return (
+          <div
+            key={batch.id}
+            className="rounded-xl border border-primary/35 bg-card/95 p-3 shadow-2xl backdrop-blur-md"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <IconLoader2 className="size-4 shrink-0 animate-spin text-violet-300" />
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-semibold text-foreground">
+                    {snap.totalCount === 1
+                      ? snap.items[0]?.fileName || "Uploading clip"
+                      : `Uploading ${snap.totalCount} clips (${snap.completedCount}/${snap.totalCount} ready)`}
+                  </p>
+                  <p className="truncate text-[11px] text-muted-foreground">
+                    {speedLabel ? `${speedLabel} · ` : ""}
+                    {formatUploadBytes(snap.totalUploadedBytes)} /{" "}
+                    {formatUploadBytes(snap.totalUploadBytes)}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <Badge
+                  variant="outline"
+                  className="border-primary/30 bg-primary/10 px-1.5 py-0 text-[10px] font-medium text-violet-200"
+                >
+                  Active
+                </Badge>
+                {batch.controller ? (
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    className="size-6 text-muted-foreground hover:text-rose-300"
+                    onClick={() => batch.controller?.cancel()}
+                    aria-label="Cancel active uploads"
+                  >
+                    <IconX className="size-3.5" />
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+            <div className="mt-2 space-y-1">
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-primary to-violet-400 transition-[width] duration-200"
+                  style={{ width: `${Math.max(4, snap.overallPct)}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                <span>Continues while browsing Studio</span>
+                <span className="font-semibold tabular-nums text-foreground">
+                  {snap.overallPct}%
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      })}
       {visibleJobs.map((job) => {
         const isDone = job.stage === "ready";
         const isFailed = job.stage === "failed";

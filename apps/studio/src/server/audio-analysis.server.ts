@@ -150,11 +150,17 @@ export async function decodeAudioToStereoPcm(
 
 /**
  * Decodes an audio/video file to mono 32-bit float PCM via FFmpeg.
+ * Optional `maxDurationSec` caps decoding (e.g. first 60s for fast raw-clip acoustic sync).
  */
 export async function decodeAudioToMonoPcm(
   filePath: string,
   sampleRate = ANALYSIS_SAMPLE_RATE,
+  options?: { maxDurationSec?: number },
 ): Promise<Float32Array> {
+  const durationArgs =
+    options?.maxDurationSec && Number.isFinite(options.maxDurationSec) && options.maxDurationSec > 0
+      ? ["-t", String(options.maxDurationSec)]
+      : [];
   const { stdout } = await runProcessCapture("ffmpeg", [
     "-v",
     "error",
@@ -162,6 +168,7 @@ export async function decodeAudioToMonoPcm(
     "2",
     "-i",
     filePath,
+    ...durationArgs,
     "-vn",
     "-sn",
     "-dn",

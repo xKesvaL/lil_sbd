@@ -2,15 +2,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   computeNextChunkSize,
+  primeUploadStrategyHint,
   resetUploadStrategyCacheForTests,
   uploadMediaWithOptimization,
 } from "./chunked-uploader";
 import {
   type BatchUploadController,
+  type BatchUploadItemState,
   type BatchUploadSnapshot,
+  computeMonotonicItemPct,
   runPipelinedBatchUpload,
 } from "./batch-upload-pipeline";
 import {
+  computeMinEncodeSpeedRatio,
+  recordObservedEncodeSpeedRatio,
   resetClientSpeedModelForTests,
   shouldOptimizeVideoInBrowser,
 } from "./client-video-optimizer";
@@ -790,5 +795,98 @@ describe("chunked uploader resilience", () => {
     expect(finalSnap.items[1]?.stage).toBe("ready");
     expect(finalSnap.completedCount).toBe(2);
     expect(finalSnap.failedCount).toBe(0);
+  });
+
+  it("keeps per-clip progress strictly monotonic across compression -> upload -> sync (never resets 100% -> 1%)", () => {
+    const dummyFile = new File([new Uint8Array(1024)], "phone-clip.mov", {
+      type: "video/quicktime",
+    });
+    const baseItem: BatchUploadItemState = {
+      id: "mono-1",
+      index: 0,
+      file: dummyFile,
+      fileName: "phone-clip.mov",
+      originalSizeBytes: 360 * 1024 * 1024,
+      uploadSizeBytes: 360 * 1024 * 1024,
+      uploadedBytes: 0,
+      stage: "queued",
+      stagePct: 0,
+      willOptimizeOnDevice: true,
+      hasAudioSync: true,
+      speedBps: 0,
+      canSkip: false,
+      normalizingInBackground: false,
+      syncSummary: null,
+      error: null,
+    };
+
+    const transitions: Array<Partial<BatchUploadItemState>> = [
+      { stage: "queued", stagePct: 0 },
+      { stage: "probing", stagePct: 0 },
+      { stage: "optimizing_device", stagePct: 25 },
+      { stage: "optimizing_device", stagePct: 100 },
+      { stage: "uploading", stagePct: 0, uploadSizeBytes: 75 * 1024 * 1024 },
+      { stage: "uploading", stagePct: 1, uploadSizeBytes: 75 * 1024 * 1024 },
+      { stage: "uploading", stagePct: 50, uploadSizeBytes: 75 * 1024 * 1024 },
+      { stage: "uploading", stagePct: 99, uploadSizeBytes: 75 * 1024 * 1024 },
+      { stage: "finalizing", stagePct: 100 },
+      { stage: "ready", stagePct: 100 },
+    ];
+
+    let prevPct = -1;
+    for (const step of transitions) {
+      const pct = computeMonotonicItemPct({ ...baseItem, ...step });
+      expect(pct).toBeGreaterThanOrEqual(prevPct);
+      prevPct = pct;
+    }
+    expect(prevPct).toBe(100);
+  });
+
+  it("skips client compression immediately after a slow GPU watchdog reading and skips presign-init when primed for local NVMe", async () => {
+    const phoneClipMeta = { width: 1080, height: 1920, fps: 30, durationSec: 120, codec: "h264" };
+    const size360Mb = 360 * 1024 * 1024;
+
+    // Fast GPU compresses 360 MB phone clip -> ~75 MB on 25 Mbps uplink
+    expect(shouldOptimizeVideoInBrowser(phoneClipMeta, size360Mb, "raw", 25_000_000, 3.0)).toBe(
+      true,
+    );
+    expect(computeMinEncodeSpeedRatio(size360Mb, 120, "raw", 25_000_000)).toBeGreaterThanOrEqual(
+      1.1,
+    );
+
+    // After 3s watchdog records a slow/software encode (0.35x realtime), subsequent clips skip in 0ms!
+    recordObservedEncodeSpeedRatio(0.35);
+    expect(shouldOptimizeVideoInBrowser(phoneClipMeta, size360Mb, "raw", 25_000_000)).toBe(false);
+
+    // Priming local NVMe strategy eliminates the wasted presign-init round-trip completely
+    let presignCalls = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === "/api/socials/uploads/presign-init") {
+        presignCalls++;
+        return new Response(JSON.stringify({ strategy: "proxy_chunked" }), { status: 200 });
+      }
+      if (url === "/api/socials/upload-oneshot") {
+        return new Response(
+          JSON.stringify({
+            oneShot: true,
+            status: "ready",
+            result: { masterAudioPath: "masters/primed.wav" },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("Not found", { status: 404 });
+    }) as typeof fetch;
+
+    primeUploadStrategyHint("proxy_chunked");
+    const file = new File([new Uint8Array(64 * 1024)], "primed.wav", { type: "audio/wav" });
+    const res = await uploadMediaWithOptimization<{ masterAudioPath: string }>({
+      file,
+      purpose: "master",
+    });
+
+    expect(res.masterAudioPath).toBe("masters/primed.wav");
+    expect(presignCalls).toBe(0);
   });
 });

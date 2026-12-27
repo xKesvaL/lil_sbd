@@ -1,18 +1,19 @@
 /// <reference lib="webworker" />
 /**
  * Dedicated Web Worker for hardware-accelerated Mediabunny + WebCodecs video
- * probing, buffered transcoding, and streaming fragmented MP4 (`fMP4`)
- * transcode-while-uploading.
+ * probing and buffered GPU transcoding with a real-time 3-second speed watchdog.
  *
- * Running off the main UI thread keeps React at 60fps and avoids scheduling
- * jitter between GPU frame pumping and parallel network uploads.
+ * Strictly requires hardware GPU acceleration (`prefer-hardware`) — never silently
+ * falls back to slow browser CPU software H.264. If real-time encoding runs slower
+ * than `minSpeedRatio` after 3 seconds, the watchdog cancels immediately so the
+ * uploader can send the raw clip at full parallel speed while the server compresses
+ * asynchronously in the background.
  */
 
 import {
   computeTargetDimensions,
   getVideoNormalizationReasons,
   isDurationWithinLimit,
-  STREAMING_ENCODE_CHUNK_BYTES,
   VIDEO_PROFILES,
   type VideoUploadPurpose,
 } from "#/lib/upload-policy";
@@ -28,8 +29,8 @@ export type OptimizerWorkerRequest =
       id: string;
       file: File;
       purpose: VideoUploadPurpose;
-      streaming?: boolean;
-      chunkSize?: number;
+      /** Minimum real-time encode ratio (`videoSec / wallSec`) required to keep encoding. */
+      minSpeedRatio?: number;
     }
   | {
       type: "cancel";
@@ -54,12 +55,6 @@ export type OptimizerWorkerResponse =
       pct: number;
     }
   | {
-      type: "stream_chunk";
-      id: string;
-      offset: number;
-      buffer: ArrayBuffer;
-    }
-  | {
       type: "done";
       id: string;
       reason:
@@ -67,10 +62,12 @@ export type OptimizerWorkerResponse =
         | "already_compact"
         | "unsupported"
         | "skipped"
+        | "too_slow"
         | "not_smaller"
         | "fallback";
       durationSec: number | null;
       totalSize?: number;
+      observedSpeedRatio?: number;
       buffer?: ArrayBuffer;
     }
   | {
@@ -78,6 +75,10 @@ export type OptimizerWorkerResponse =
       id: string;
       durationSec: number;
     };
+
+const WATCHDOG_MIN_ELAPSED_MS = 3_000;
+const WATCHDOG_NO_PROGRESS_TIMEOUT_MS = 4_500;
+const DEFAULT_MIN_SPEED_RATIO = 1.1;
 
 const activeCancels = new Map<string, () => void>();
 
@@ -155,15 +156,25 @@ async function handleOptimize(
   id: string,
   file: File,
   purpose: VideoUploadPurpose,
-  streaming: boolean,
-  chunkSize: number,
+  requestedMinSpeedRatio?: number,
 ): Promise<void> {
   let cancelled = false;
+  let abortedTooSlow = false;
+  let observedSlowRatio: number | undefined;
   let input: import("mediabunny").Input | null = null;
   let conversion: import("mediabunny").Conversion | null = null;
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearStallTimer = () => {
+    if (stallTimer !== null) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
+  };
 
   activeCancels.set(id, () => {
     cancelled = true;
+    clearStallTimer();
     void conversion?.cancel().catch(() => {});
   });
 
@@ -240,8 +251,8 @@ async function handleOptimize(
       bitrateMode: "variable",
     });
 
-    // Prefer GPU hardware acceleration (NVENC / VideoToolbox / MediaCodec / QSV) first!
-    let hardwareAcceleration: "prefer-hardware" | "no-preference" = "prefer-hardware";
+    // Strictly require GPU hardware acceleration (NVENC / VideoToolbox / MediaCodec / QSV).
+    // Never fall back to browser CPU software H.264 — raw parallel upload + server FFmpeg is 10x faster.
     const canEncodeHw = await mb
       .canEncodeVideo("avc", {
         width: targetDims.width,
@@ -252,18 +263,8 @@ async function handleOptimize(
       .catch(() => false);
 
     if (!canEncodeHw) {
-      hardwareAcceleration = "no-preference";
-      const canEncodeAny = await mb
-        .canEncodeVideo("avc", {
-          width: targetDims.width,
-          height: targetDims.height,
-          quality: videoQuality,
-        })
-        .catch(() => false);
-      if (!canEncodeAny) {
-        post({ type: "done", id, reason: "unsupported", durationSec });
-        return;
-      }
+      post({ type: "done", id, reason: "unsupported", durationSec });
+      return;
     }
 
     const audioTrack = await input.getPrimaryAudioTrack();
@@ -300,49 +301,14 @@ async function handleOptimize(
     const needsResize = targetDims.width !== displayWidth || targetDims.height !== displayHeight;
     const needsFpsCap = fps !== null && fps > profile.maxFps;
 
-    let streamTotalBytes = 0;
-    let bufferTarget: import("mediabunny").BufferTarget | null = null;
-    let output: import("mediabunny").Output;
-
-    if (streaming && purpose !== "direct") {
-      // Streaming fMP4: monotonically emit 4 MB chunks while GPU encodes!
-      const writable = new WritableStream<import("mediabunny").StreamTargetChunk>({
-        write(chunk) {
-          if (cancelled) return;
-          const exactCopy = chunk.data.slice();
-          streamTotalBytes = Math.max(streamTotalBytes, chunk.position + exactCopy.byteLength);
-          post(
-            {
-              type: "stream_chunk",
-              id,
-              offset: chunk.position,
-              buffer: exactCopy.buffer,
-            },
-            [exactCopy.buffer],
-          );
-        },
-      });
-      const streamTarget = new mb.StreamTarget(writable, {
-        chunked: true,
-        chunkSize: Math.max(1024 * 1024, chunkSize || STREAMING_ENCODE_CHUNK_BYTES),
-      });
-      output = new mb.Output({
-        format: new mb.Mp4OutputFormat({
-          fastStart: "fragmented",
-          minimumFragmentDuration: 1,
-        }),
-        target: streamTarget,
-      });
-    } else {
-      bufferTarget = new mb.BufferTarget();
-      output = new mb.Output({
-        // `raw` & `vault` skip expensive in-memory moov rewrite; `direct` reserves moov space in one pass
-        format: new mb.Mp4OutputFormat({
-          fastStart: purpose === "direct" ? "reserve" : false,
-        }),
-        target: bufferTarget,
-      });
-    }
+    const bufferTarget = new mb.BufferTarget();
+    const output = new mb.Output({
+      // `raw` & `vault` skip expensive in-memory moov rewrite; `direct` reserves moov space in one pass
+      format: new mb.Mp4OutputFormat({
+        fastStart: purpose === "direct" ? "reserve" : false,
+      }),
+      target: bufferTarget,
+    });
 
     conversion = await mb.Conversion.init({
       input,
@@ -352,7 +318,7 @@ async function handleOptimize(
       video: {
         codec: "avc",
         quality: videoQuality,
-        hardwareAcceleration,
+        hardwareAcceleration: "prefer-hardware",
         ...(needsResize ? { width: targetDims.width, height: targetDims.height, fit: "fill" } : {}),
         ...(needsFpsCap ? { frameRate: profile.targetFps } : {}),
         forceTranscode: true,
@@ -371,39 +337,88 @@ async function handleOptimize(
       return;
     }
 
+    const minSpeedRatio = Math.max(
+      0.8,
+      Math.min(
+        10,
+        typeof requestedMinSpeedRatio === "number" && Number.isFinite(requestedMinSpeedRatio)
+          ? requestedMinSpeedRatio
+          : DEFAULT_MIN_SPEED_RATIO,
+      ),
+    );
+    const encodeStartedAt = Date.now();
     let lastPct = -1;
+    let latestProgress = 0;
+
+    const abortForSlowEncode = (ratio: number) => {
+      if (abortedTooSlow || cancelled) return;
+      abortedTooSlow = true;
+      observedSlowRatio = Math.max(0.1, Number(ratio.toFixed(3)));
+      clearStallTimer();
+      void conversion?.cancel().catch(() => {});
+    };
+
+    // Guard against Chromium silently spinning up CPU software encoding that stalls near 0-2%
+    stallTimer = setTimeout(() => {
+      if (cancelled || abortedTooSlow) return;
+      const elapsedSec = Math.max(0.5, (Date.now() - encodeStartedAt) / 1000);
+      if (durationSec && durationSec > 0) {
+        const liveRatio = (durationSec * latestProgress) / elapsedSec;
+        if (latestProgress < 0.75 && liveRatio < minSpeedRatio) {
+          abortForSlowEncode(liveRatio);
+        }
+      } else if (latestProgress < 0.06) {
+        abortForSlowEncode(0.25);
+      }
+    }, WATCHDOG_NO_PROGRESS_TIMEOUT_MS);
+
     conversion.onProgress = (progress) => {
-      const pct = Math.max(0, Math.min(99, Math.round(progress * 100)));
+      latestProgress = Math.max(0, Math.min(1, progress));
+      const pct = Math.max(0, Math.min(99, Math.round(latestProgress * 100)));
       if (pct !== lastPct) {
         lastPct = pct;
         post({ type: "progress", id, pct });
       }
+
+      // Real-time 3-second speed watchdog: if actual GPU encode speed lags behind what beats
+      // raw parallel upload, abort immediately instead of grinding for minutes!
+      const elapsedMs = Date.now() - encodeStartedAt;
+      if (
+        !abortedTooSlow &&
+        !cancelled &&
+        durationSec &&
+        durationSec >= 5 &&
+        elapsedMs >= WATCHDOG_MIN_ELAPSED_MS &&
+        latestProgress < 0.75
+      ) {
+        const elapsedSec = elapsedMs / 1000;
+        const liveRatio = (durationSec * latestProgress) / elapsedSec;
+        if (liveRatio < minSpeedRatio) {
+          abortForSlowEncode(liveRatio);
+        }
+      }
     };
 
     await conversion.execute();
+    clearStallTimer();
+
+    if (abortedTooSlow) {
+      post({
+        type: "done",
+        id,
+        reason: "too_slow",
+        durationSec,
+        observedSpeedRatio: observedSlowRatio,
+      });
+      return;
+    }
 
     if (cancelled) {
       post({ type: "done", id, reason: "skipped", durationSec });
       return;
     }
 
-    if (streaming && purpose !== "direct") {
-      if (streamTotalBytes <= 0) {
-        post({ type: "done", id, reason: "fallback", durationSec });
-        return;
-      }
-      post({ type: "progress", id, pct: 100 });
-      post({
-        type: "done",
-        id,
-        reason: "optimized",
-        durationSec,
-        totalSize: streamTotalBytes,
-      });
-      return;
-    }
-
-    const buffer = bufferTarget?.buffer;
+    const buffer = bufferTarget.buffer;
     if (!buffer || buffer.byteLength === 0) {
       post({ type: "done", id, reason: "fallback", durationSec });
       return;
@@ -433,13 +448,18 @@ async function handleOptimize(
       [buffer],
     );
   } catch {
+    clearStallTimer();
     post({
       type: "done",
       id,
-      reason: cancelled ? "skipped" : "fallback",
+      reason: abortedTooSlow ? "too_slow" : cancelled ? "skipped" : "fallback",
       durationSec: null,
+      ...(abortedTooSlow && observedSlowRatio !== undefined
+        ? { observedSpeedRatio: observedSlowRatio }
+        : {}),
     });
   } finally {
+    clearStallTimer();
     activeCancels.delete(id);
     try {
       input?.dispose();
@@ -461,12 +481,6 @@ self.onmessage = (event: MessageEvent<OptimizerWorkerRequest>) => {
     return;
   }
   if (msg.type === "optimize") {
-    void handleOptimize(
-      msg.id,
-      msg.file,
-      msg.purpose,
-      Boolean(msg.streaming),
-      msg.chunkSize ?? STREAMING_ENCODE_CHUNK_BYTES,
-    );
+    void handleOptimize(msg.id, msg.file, msg.purpose, msg.minSpeedRatio);
   }
 };

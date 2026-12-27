@@ -13,7 +13,7 @@
  * API auth cookies, media streams, and dev HMR remain untouched.
  */
 
-const SW_VERSION = "studio-sw-v2";
+const SW_VERSION = "studio-sw-v3";
 const DB_NAME = "studio-bg-uploads-v1";
 const DB_VERSION = 2;
 const STORE_NAME = "jobs";
@@ -39,6 +39,9 @@ const TERMINAL_JOB_TTL_MS = 30 * 60 * 1000;
 
 /** @type {Map<string, { abortController: AbortController; promise: Promise<void> }>} */
 const activeRuns = new Map();
+/** Zero-copy in-memory File/Blob handles received via postMessage (avoids IndexedDB blob writes). */
+/** @type {Map<string, Blob>} */
+const ephemeralJobBlobs = new Map();
 /** @type {Promise<IDBDatabase> | null} */
 let cachedDbPromise = null;
 
@@ -132,6 +135,8 @@ async function putJob(job) {
 }
 
 async function getJobBlob(id) {
+  const ephemeral = ephemeralJobBlobs.get(id);
+  if (ephemeral) return ephemeral;
   const db = await openJobsDb();
   return new Promise((resolve) => {
     try {
@@ -146,6 +151,7 @@ async function getJobBlob(id) {
 }
 
 async function deleteJobBlob(id) {
+  ephemeralJobBlobs.delete(id);
   try {
     const db = await openJobsDb();
     await new Promise((resolve) => {
@@ -1026,6 +1032,9 @@ self.addEventListener("message", (event) => {
   }
 
   if (data.type === "SW_START_UPLOAD" && typeof data.jobId === "string") {
+    if (data.file && typeof data.file.slice === "function") {
+      ephemeralJobBlobs.set(data.jobId, data.file);
+    }
     event.waitUntil(startOrAttachJobRun(data.jobId));
     return;
   }

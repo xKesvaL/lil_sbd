@@ -93,40 +93,37 @@ test.describe("Studio Real-Browser E2E — Major User Action Paths", () => {
         await packCount2Btn.click();
       }
 
-      // Inspect real upload API responses to verify BOTH negative offset AND background normalization triggered!
+      // Inspect real upload API responses via Playwright route interception (avoids Chromium inspector cache eviction)
       let observedNegativeOffset: number | null = null;
       let bgNormTriggeredCount = 0;
 
-      page.on("response", async (res) => {
-        if (
-          res.url().includes("/api/socials/upload-oneshot") ||
-          res.url().includes("/api/socials/uploads/")
-        ) {
-          try {
-            const json = (await res.json()) as {
-              result?: {
-                fileName?: string;
-                normalizingInBackground?: boolean;
-                sync?: { offsetSec?: number };
-              };
+      await page.route("**/api/socials/upload-oneshot", async (route) => {
+        const response = await route.fetch();
+        try {
+          const json = (await response.json()) as {
+            result?: {
               fileName?: string;
               normalizingInBackground?: boolean;
               sync?: { offsetSec?: number };
             };
-            const payload = json.result ?? json;
-            if (payload?.normalizingInBackground === true) {
-              bgNormTriggeredCount++;
-            }
-            if (
-              payload?.fileName?.includes("angle-3-60fps-preroll") &&
-              typeof payload?.sync?.offsetSec === "number"
-            ) {
-              observedNegativeOffset = payload.sync.offsetSec;
-            }
-          } catch {
-            // Ignore non-JSON or empty responses
+            fileName?: string;
+            normalizingInBackground?: boolean;
+            sync?: { offsetSec?: number };
+          };
+          const payload = json.result ?? json;
+          if (payload?.normalizingInBackground === true) {
+            bgNormTriggeredCount++;
           }
+          if (
+            payload?.fileName?.includes("angle-3-60fps-preroll") &&
+            typeof payload?.sync?.offsetSec === "number"
+          ) {
+            observedNegativeOffset = payload.sync.offsetSec;
+          }
+        } catch {
+          // Ignore non-JSON responses
         }
+        await route.fulfill({ response });
       });
 
       // Upload all 3 realistic 60fps .mov clips (all trigger background normalization + clip #3 has -2s pre-roll)
@@ -152,6 +149,7 @@ test.describe("Studio Real-Browser E2E — Major User Action Paths", () => {
       // Assert Content Pack submission succeeded with ZERO validation errors
       await expect(queuedToast).toBeVisible({ timeout: 25_000 });
       await expect(page.getByText(/too_small|detectedOffsetSec/i)).toHaveCount(0);
+      await page.unroute("**/api/socials/upload-oneshot");
 
       // Assert our realistic fixtures genuinely exercised BOTH production bug paths:
       expect(

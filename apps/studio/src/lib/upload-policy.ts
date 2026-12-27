@@ -11,11 +11,11 @@ export type VideoUploadPurpose = Exclude<UploadPurpose, "master">;
 export const UPLOAD_PURPOSES: readonly UploadPurpose[] = ["raw", "vault", "direct", "master"];
 
 /**
- * Initial client chunk size (4 MB). Large enough to amortize HTTP/TLS overhead
- * and saturate broadband/5G uplinks; dynamically ramps up to `MAX_ADAPTIVE_CHUNK_BYTES`
- * on fast links or steps down to `MIN_UPLOAD_CHUNK_BYTES` on slow/unstable connections.
+ * Initial client chunk size (2 MB). Small enough to give instant progress ticks
+ * and avoid timeouts on mobile/slow uplinks; dynamically ramps up 2 -> 4 -> 8 -> 16 MB
+ * within seconds on fast links or steps down to `MIN_UPLOAD_CHUNK_BYTES` on unstable connections.
  */
-export const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
+export const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
 /** Minimum adaptive chunk size (256 KB) for very slow or unstable connections. */
 export const MIN_UPLOAD_CHUNK_BYTES = 256 * 1024;
 /** Maximum adaptive chunk size (16 MB) used when the connection proves fast. */

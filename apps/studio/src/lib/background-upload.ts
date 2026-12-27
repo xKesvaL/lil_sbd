@@ -48,6 +48,8 @@ export interface BackgroundUploadJobRecord {
   maxChunkSize?: number;
   chunkConcurrency?: number;
   offset?: number;
+  /** Bytes already uploaded via foreground XHR before handing remaining chunks to Background Fetch. */
+  alreadyUploadedBytes?: number;
   objectId?: string | null;
   s3UploadId?: string | null;
   storageKey?: string | null;
@@ -148,6 +150,23 @@ export function isMobileUploadDevice(): boolean {
   if (typeof navigator === "undefined") return false;
   const ua = navigator.userAgent || "";
   return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+}
+
+export function isStandalonePwa(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    if (window.matchMedia?.("(display-mode: standalone)").matches) return true;
+    if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
+  } catch {
+    // Ignore matchMedia errors
+  }
+  return false;
+}
+
+export function canHandOffToBackgroundFetch(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  if (!isMobileUploadDevice() && !isStandalonePwa()) return false;
+  return "serviceWorker" in navigator && "BackgroundFetchManager" in window;
 }
 
 export function getBackgroundUploadCapabilities(): BackgroundUploadCapabilities {
@@ -629,8 +648,9 @@ export interface SwBridgeProgressCallback {
 }
 
 /**
- * Tier 1: OS-level Background Fetch API (Chrome/Edge Android & Desktop).
- * Continues uploading even if the user switches apps, locks the phone, or closes the tab.
+ * Tier 1: OS-level Background Fetch API (Chrome/Edge Android & Installed PWA).
+ * Supports zero-copy handoff of ONLY remaining un-uploaded byte ranges when the user
+ * switches apps or locks the phone mid-upload (zero IndexedDB blob copying!).
  */
 export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
   file: File;
@@ -641,6 +661,12 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
   clientDurationSec?: number | null;
   optimizedOnDevice?: boolean;
   vault?: { tags?: string[]; energyLevel?: string; label?: string };
+  /** Optional subset of byte ranges still needing upload (for mid-upload foreground handoff). */
+  remainingRanges?: Array<{ start: number; end: number }>;
+  /** Bytes already confirmed uploaded before this handoff (keeps progress continuous). */
+  alreadyUploadedBytes?: number;
+  /** When true (default for zero-copy handoff), skips duplicating the file blob into IndexedDB. */
+  skipIdbBlobCopy?: boolean;
   signal: AbortSignal;
   onSnapshot: SwBridgeProgressCallback;
 }): Promise<{ handled: true; result: TResult } | { handled: false }> {
@@ -656,6 +682,7 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
   const { file, uploadId, uploadToken, purpose, signal, onSnapshot } = params;
   const jobId = makeJobId();
   const bgFetchId = `studio-upload-${jobId}`;
+  const alreadyUploaded = Math.max(0, Math.min(file.size, params.alreadyUploadedBytes ?? 0));
 
   // Verify the OS file handle is still readable before handing chunk Requests to Background Fetch
   try {
@@ -668,28 +695,48 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
     return { handled: false };
   }
 
-  // Build 8 MB parallel-safe chunk requests well below server MAX_UPLOAD_CHUNK_BYTES (16 MB)
-  // and Cloudflare's 100 MB request cap while cutting request overhead in half.
+  // Build 8 MB parallel-safe chunk requests for only the remaining un-uploaded ranges.
   const requests: Request[] = [];
   const sessionUrl = `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
-  for (let offset = 0; offset < file.size; offset += BG_FETCH_PROXY_CHUNK_BYTES) {
-    const end = Math.min(file.size, offset + BG_FETCH_PROXY_CHUNK_BYTES);
-    const slice = file.slice(offset, end);
-    const headers: Record<string, string> = {
-      "x-chunk-offset": String(offset),
-      "x-chunk-mode": "parallel",
-      "Content-Type": "application/octet-stream",
-    };
-    if (uploadToken) headers["x-upload-token"] = uploadToken;
-    requests.push(
-      new Request(sessionUrl, {
-        method: "PUT",
-        credentials: "include",
-        headers,
-        body: slice,
-      }),
-    );
+  let remainingTotalBytes = 0;
+
+  const rangesToSend: Array<{ start: number; end: number }> =
+    params.remainingRanges && params.remainingRanges.length > 0
+      ? params.remainingRanges
+      : [{ start: 0, end: file.size }];
+
+  for (const range of rangesToSend) {
+    for (let offset = range.start; offset < range.end; offset += BG_FETCH_PROXY_CHUNK_BYTES) {
+      const end = Math.min(range.end, offset + BG_FETCH_PROXY_CHUNK_BYTES);
+      if (end <= offset) continue;
+      remainingTotalBytes += end - offset;
+      const slice = file.slice(offset, end);
+      const headers: Record<string, string> = {
+        "x-chunk-offset": String(offset),
+        "x-chunk-mode": "parallel",
+        "Content-Type": "application/octet-stream",
+      };
+      if (uploadToken) headers["x-upload-token"] = uploadToken;
+      requests.push(
+        new Request(sessionUrl, {
+          method: "PUT",
+          credentials: "include",
+          headers,
+          body: slice,
+        }),
+      );
+    }
   }
+
+  if (requests.length === 0) {
+    return { handled: false };
+  }
+
+  const initialPct =
+    file.size > 0 ? Math.min(99, Math.round((alreadyUploaded / file.size) * 100)) : 0;
+
+  const shouldCopyBlobToIdb =
+    !params.skipIdbBlobCopy && file.size <= MAX_FALLBACK_BLOB_BYTES_FOR_BGFETCH;
 
   const jobRecord: BackgroundUploadJobRecord = {
     id: jobId,
@@ -700,11 +747,12 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
     mimeType: file.type,
     totalSize: file.size,
     originalSizeBytes: params.originalSizeBytes,
-    uploadedBytes: 0,
+    uploadedBytes: alreadyUploaded,
+    alreadyUploadedBytes: alreadyUploaded,
     stage: "uploading",
-    stagePct: 0,
-    label: "Uploading in background (0%)...",
-    ...(file.size <= MAX_FALLBACK_BLOB_BYTES_FOR_BGFETCH ? { fileBlob: file } : {}),
+    stagePct: initialPct,
+    label: `Uploading in background (${initialPct}%)...`,
+    ...(shouldCopyBlobToIdb ? { fileBlob: file } : {}),
     uploadId,
     uploadToken: uploadToken ?? null,
     clientDurationSec: params.clientDurationSec ?? null,
@@ -725,21 +773,21 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
     bgFetch = await reg.backgroundFetch.fetch(bgFetchId, requests, {
       title: `Uploading ${file.name}`,
       icons: [{ src: "/logo192.png", sizes: "192x192", type: "image/png" }],
-      uploadTotal: file.size,
+      uploadTotal: remainingTotalBytes,
     });
   } catch {
-    // Background Fetch denied (e.g. incognito, permission blocked, or browser quirk) — fall back to Tier 2 SW
+    // Background Fetch denied (e.g. incognito, permission blocked, or browser quirk)
     await deleteBackgroundUploadJob(jobId);
     return { handled: false };
   }
 
   const onBgProgress = () => {
-    const total = bgFetch.uploadTotal || file.size;
-    const uploaded = Math.min(total, bgFetch.uploaded || 0);
-    const pct = total > 0 ? Math.min(99, Math.round((uploaded / total) * 100)) : 0;
+    const bgUploaded = Math.max(0, bgFetch.uploaded || 0);
+    const totalUploaded = Math.min(file.size, alreadyUploaded + bgUploaded);
+    const pct = file.size > 0 ? Math.min(99, Math.round((totalUploaded / file.size) * 100)) : 0;
     onSnapshot({
       ...toSnapshot(jobRecord),
-      uploadedBytes: uploaded,
+      uploadedBytes: totalUploaded,
       stage: "uploading",
       stagePct: pct,
       label: `Uploading in background (${pct}%)...`,
@@ -763,6 +811,90 @@ export async function tryRunBackgroundFetchProxyUpload<TResult>(params: {
   } finally {
     bgFetch.removeEventListener("progress", onBgProgress);
   }
+}
+
+/**
+ * Zero-copy Service Worker handoff: transfers the lightweight `File` handle via
+ * `postMessage` (no IndexedDB blob copy!) so the Service Worker can keep uploading
+ * remaining byte ranges across brief app switches or route changes.
+ */
+export async function tryHandOffProxyUploadToServiceWorker<TResult>(params: {
+  file: File;
+  originalSizeBytes: number;
+  purpose: UploadPurpose;
+  uploadId: string;
+  uploadToken?: string | null;
+  chunkSize: number;
+  minChunkSize: number;
+  maxChunkSize: number;
+  chunkConcurrency?: number;
+  alreadyUploadedBytes?: number;
+  clientDurationSec?: number | null;
+  optimizedOnDevice?: boolean;
+  vault?: { tags?: string[]; energyLevel?: string; label?: string };
+  signal: AbortSignal;
+  onSnapshot: SwBridgeProgressCallback;
+}): Promise<{ handled: true; result: TResult } | { handled: false }> {
+  const reg = await getReadyStudioServiceWorker(800);
+  if (!reg?.active) return { handled: false };
+
+  const alreadyUploaded = Math.max(0, Math.min(params.file.size, params.alreadyUploadedBytes ?? 0));
+  const initialPct =
+    params.file.size > 0 ? Math.min(99, Math.round((alreadyUploaded / params.file.size) * 100)) : 0;
+
+  const jobId = makeJobId();
+  const jobRecord: BackgroundUploadJobRecord = {
+    id: jobId,
+    strategy: "proxy_chunked",
+    transport: "service_worker",
+    purpose: params.purpose,
+    fileName: params.file.name,
+    mimeType: params.file.type,
+    totalSize: params.file.size,
+    originalSizeBytes: params.originalSizeBytes,
+    uploadedBytes: alreadyUploaded,
+    alreadyUploadedBytes: alreadyUploaded,
+    stage: "uploading",
+    stagePct: initialPct,
+    label: `Continuing in background (${initialPct}%)...`,
+    // Intentionally omit `fileBlob` — zero IndexedDB blob write! Passed via postMessage below.
+    uploadId: params.uploadId,
+    uploadToken: params.uploadToken ?? null,
+    chunkSize: params.chunkSize,
+    minChunkSize: params.minChunkSize,
+    maxChunkSize: params.maxChunkSize,
+    chunkConcurrency: params.chunkConcurrency,
+    offset: alreadyUploaded,
+    clientDurationSec: params.clientDurationSec ?? null,
+    optimizedOnDevice: params.optimizedOnDevice ?? false,
+    vault: params.vault ?? null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+
+  const saved = await saveBackgroundUploadJob(jobRecord);
+  if (!saved) return { handled: false };
+
+  try {
+    // Structured clone of File/Blob is a lightweight OS file-handle reference (~1ms, zero copy)
+    reg.active.postMessage({ type: "SW_START_UPLOAD", jobId, file: params.file });
+  } catch {
+    await deleteBackgroundUploadJob(jobId);
+    return { handled: false };
+  }
+
+  const result = await awaitSwJobCompletion<TResult>({
+    jobId,
+    originalSizeBytes: params.originalSizeBytes,
+    totalSize: params.file.size,
+    signal: params.signal,
+    onSnapshot: params.onSnapshot,
+    onVisibilityWake: () => {
+      void notifySwResumeUploads();
+    },
+  });
+
+  return { handled: true, result };
 }
 
 /**
