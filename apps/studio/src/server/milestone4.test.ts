@@ -53,12 +53,15 @@ const SAMPLE_ANALYSIS: TrackAudioAnalysis = {
 
 describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () => {
   const originalKey = process.env.GEMINI_API_KEY;
+  const originalGoogleKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
   const originalModel = process.env.GEMINI_MODEL;
 
   afterEach(() => {
     vi.unstubAllGlobals();
     if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = originalKey;
+    if (originalGoogleKey === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    else process.env.GOOGLE_GENERATIVE_AI_API_KEY = originalGoogleKey;
     if (originalModel === undefined) delete process.env.GEMINI_MODEL;
     else process.env.GEMINI_MODEL = originalModel;
   });
@@ -120,38 +123,46 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
       ]);
 
       process.env.GEMINI_API_KEY = "test-gemini-key";
-      process.env.GEMINI_MODEL = "gemini-4-hydrogen";
+      process.env.GEMINI_MODEL = "gemini-4-helium";
 
-      const mockFetch = vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      activeDancingStartSec: 2.5,
-                      activeDancingEndSec: 13.0,
-                      recommendedMasterStartSec: 40.5,
-                      recommendedDurationSec: 12.0,
-                      recommendedPreset: "hard",
-                      sceneSummary: "Dark purple studio lighting, tight camera framing",
-                      directorNotes: "Trimmed 2.5s camera walk-up to open directly into the buildup.",
-                      title: "INDUZAAG (200 BPM) — Studio Drop Cut",
-                      caption:
-                        "Sharp zaag kicks over a real melodic backbone. INDUZAAG is streaming everywhere.",
-                      hookOverlayText: "200 BPM zaag pressure",
-                      hashtags: ["UptempoHardcore", "#zaagkick", "lilsbd"],
-                    }),
-                  },
-                ],
+      const makeMockResponse = () =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        activeDancingStartSec: 2.5,
+                        activeDancingEndSec: 13.0,
+                        recommendedMasterStartSec: 40.5,
+                        recommendedDurationSec: 12.0,
+                        recommendedPreset: "hard",
+                        sceneSummary: "Dark purple studio lighting, tight camera framing",
+                        directorNotes:
+                          "Trimmed 2.5s camera walk-up to open directly into the buildup.",
+                        title: "INDUZAAG (200 BPM) — Studio Drop Cut",
+                        caption:
+                          "Sharp zaag kicks over a real melodic backbone. INDUZAAG is streaming everywhere.",
+                        hookOverlayText: "200 BPM zaag pressure",
+                        hashtags: ["UptempoHardcore", "#zaagkick", "lilsbd"],
+                      }),
+                    },
+                  ],
+                },
               },
+            ],
+            usageMetadata: {
+              promptTokenCount: 1200,
+              candidatesTokenCount: 250,
+              totalTokenCount: 1450,
             },
-          ],
-        }),
-      });
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+
+      const mockFetch = vi.fn().mockImplementation(async () => makeMockResponse());
       vi.stubGlobal("fetch", mockFetch);
 
       const directed = await directClipWithGemini({
@@ -170,8 +181,14 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
 
       expect(mockFetch).toHaveBeenCalledTimes(1);
       const calledUrl = String(mockFetch.mock.calls[0]?.[0]);
-      expect(calledUrl).toContain("gemini-4-hydrogen:generateContent");
+      expect(calledUrl).toContain("gemini-helium:generateContent");
       expect(directed.source).toBe("gemini");
+      expect(directed.model).toBe("gemini-helium");
+      expect(directed.tokenUsage).toEqual({
+        promptTokens: 1200,
+        outputTokens: 250,
+        totalTokens: 1450,
+      });
       expect(directed.direction.recommendedPreset).toBe("hard");
       // Strictly respects activeDancingStartSec (38 + 2.5 = 40.5) & activeDancingEndSec (38 + 13 = 51.0)
       expect(directed.direction.recommendedMasterStartSec).toBe(40.5);
@@ -197,6 +214,7 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
 
   it("falls back seamlessly to deterministic DSP direction when GEMINI_API_KEY is unset or rate-limited", async () => {
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
 
     const res = await directClipWithGemini({
       rawClipStorageKeyOrPath: "nonexistent-never-opened-when-no-key.mp4",

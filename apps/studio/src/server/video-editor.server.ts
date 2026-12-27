@@ -563,28 +563,28 @@ export function buildColorGradeFilters(
 
   switch (grade) {
     case "midnight_purple": {
-      const c = Number((baseContrast * 1.1).toFixed(3));
-      const s = Number((baseSaturation * 1.06).toFixed(3));
+      const c = Number((baseContrast * 1.06).toFixed(3));
+      const s = Number((baseSaturation * 1.03).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.92:brightness='${brightnessExpr}':eval=frame`,
-        `colorbalance=rs=0.120:gs=-0.110:bs=0.245:rm=0.068:gm=-0.092:bm=0.190:rh=0.026:gh=-0.022:bh=0.088`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.95:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=0.022:gs=-0.032:bs=0.155:rm=0.008:gm=-0.026:bm=0.115:rh=-0.004:gh=-0.008:bh=0.048`,
       ];
     }
     case "club_tungsten": {
-      const c = Number((baseContrast * 1.12).toFixed(3));
-      const s = Number((baseSaturation * 1.05).toFixed(3));
+      const c = Number((baseContrast * 1.07).toFixed(3));
+      const s = Number((baseSaturation * 1.02).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.89:brightness='${brightnessExpr}':eval=frame`,
-        `colorbalance=rs=-0.030:gs=-0.018:bs=0.032:rm=0.082:gm=0.016:bm=-0.105:rh=0.135:gh=0.048:bh=-0.145`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.93:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=-0.018:gs=-0.010:bs=0.020:rm=0.044:gm=0.008:bm=-0.056:rh=0.068:gh=0.022:bh=-0.072`,
       ];
     }
     case "raw_hard": {
-      const c = Number((baseContrast * 1.18).toFixed(3));
-      const s = Number((baseSaturation * 0.64).toFixed(3));
+      const c = Number((baseContrast * 1.11).toFixed(3));
+      const s = Number((baseSaturation * 0.78).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.90:brightness='${brightnessExpr}':eval=frame`,
-        `colorbalance=rs=-0.032:gs=-0.006:bs=0.038:rm=-0.018:gm=0.000:bm=0.024:rh=0.010:gh=0.010:bh=0.016`,
-        `unsharp=5:5:0.85:5:5:0.0`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.94:brightness='${brightnessExpr}':eval=frame`,
+        `colorbalance=rs=-0.022:gs=-0.004:bs=0.026:rm=-0.012:gm=0.000:bm=0.016:rh=0.006:gh=0.006:bh=0.010`,
+        `unsharp=3:3:0.55:3:3:0.0`,
       ];
     }
     case "clean_natural":

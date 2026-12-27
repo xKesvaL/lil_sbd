@@ -4,7 +4,7 @@ import { describe, expect, it } from "vite-plus/test";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import { backgroundJobs, type PostEditRecipe, user } from "@lilsbd/db/schema";
 import { resolveCatalogAudioFile } from "./audio-analysis.server";
-import { resolveGeminiConfig } from "./gemini-director.server";
+import { DEFAULT_GEMINI_MODEL, resolveGeminiConfig } from "./gemini-director.server";
 import { claimNextJob } from "./jobs.server";
 import {
   assertSafeExternalUrl,
@@ -98,9 +98,20 @@ describe("Phase 0 — SaaS Security & Stability Hardening", () => {
   });
 
   it("enforces Gemini model allowlist against unvalidated overrides", () => {
-    expect(resolveGeminiConfig("gemini-2.5-flash").model).toBe("gemini-2.5-flash");
-    expect(resolveGeminiConfig("../evil-model?foo=bar").model).toBe("gemini-2.5-flash");
-    expect(resolveGeminiConfig("unapproved-ultra-expensive-model").model).toBe("gemini-2.5-flash");
+    const originalModel = process.env.GEMINI_MODEL;
+    delete process.env.GEMINI_MODEL;
+    try {
+      expect(resolveGeminiConfig().model).toBe(DEFAULT_GEMINI_MODEL);
+      expect(resolveGeminiConfig("gemini-4-helium").model).toBe("gemini-helium");
+      expect(resolveGeminiConfig("gemini-2.5-flash").model).toBe("gemini-2.5-flash");
+      expect(resolveGeminiConfig("../evil-model?foo=bar").model).toBe(DEFAULT_GEMINI_MODEL);
+      expect(resolveGeminiConfig("unapproved-ultra-expensive-model").model).toBe(
+        DEFAULT_GEMINI_MODEL,
+      );
+    } finally {
+      if (originalModel === undefined) delete process.env.GEMINI_MODEL;
+      else process.env.GEMINI_MODEL = originalModel;
+    }
   });
 
   it("dead-letters stale running poison-pill jobs that exhausted maxAttempts instead of infinite-looping", async () => {

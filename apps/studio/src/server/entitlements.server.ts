@@ -8,6 +8,7 @@ import {
   usageEvents,
   type UsageEventType,
 } from "@lilsbd/db/schema";
+import { normalizeGeminiModelId } from "./ai-provider.server";
 
 export interface PlanEntitlements {
   tier: PlanTier;
@@ -39,7 +40,12 @@ export const PLAN_CATALOG: Record<PlanTier, PlanEntitlements> = {
     allowFullAutopilot: false,
     allowCustomAiModel: false,
     watermarkFree: false,
-    allowedGeminiModels: ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"],
+    allowedGeminiModels: [
+      "gemini-helium",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+      "gemini-2.0-flash",
+    ],
   },
   creator_pro: {
     tier: "creator_pro",
@@ -55,6 +61,9 @@ export const PLAN_CATALOG: Record<PlanTier, PlanEntitlements> = {
     allowCustomAiModel: true,
     watermarkFree: true,
     allowedGeminiModels: [
+      "gemini-helium",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
       "gemini-2.5-flash",
       "gemini-2.5-flash-lite",
       "gemini-2.5-pro",
@@ -126,11 +135,11 @@ export function clampStorageCapToPlan(requestedGb: number, tier: PlanTier): numb
 }
 
 export function isModelAllowedForPlan(model: string, tier: PlanTier): boolean {
-  const trimmed = model.trim();
-  if (!trimmed) return true;
+  const normalized = normalizeGeminiModelId(model);
+  if (!normalized) return true;
   const entitlements = getPlanEntitlements(tier);
   if (entitlements.allowedGeminiModels.includes("*")) return true;
-  return entitlements.allowedGeminiModels.includes(trimmed);
+  return entitlements.allowedGeminiModels.includes(normalized);
 }
 
 export interface MonthlyUsageSummary {

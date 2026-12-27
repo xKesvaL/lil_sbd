@@ -598,6 +598,12 @@ export function ensureDefaultJobHandlersRegistered(): void {
           targetMasterStartSec: plannedPackMasterStart,
           targetDurationSec: plannedPackDuration,
           closedLoopPerformanceHint: closedLoopHint,
+          telemetryContext: {
+            userId: job.userId,
+            workspaceId: job.workspaceId,
+            postId: post.id,
+            sessionId: job.id,
+          },
         });
       }
 

@@ -1627,6 +1627,9 @@ export function TracksSettingsTab({
                       className="h-9 w-full border border-border/80 bg-background/85 px-3 font-mono text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                     />
                     <datalist id={`${idPrefix}-ai-models`}>
+                      <option value="gemini-helium" />
+                      <option value="gemini-4-neon" />
+                      <option value="gemini-4-hydrogen" />
                       <option value="gemini-2.5-flash" />
                       <option value="gemini-2.5-pro" />
                     </datalist>

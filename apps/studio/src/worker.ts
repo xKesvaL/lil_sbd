@@ -9,6 +9,7 @@
  * On the web server container, set STUDIO_WORKER_MODE=web_only so HTTP pods never run FFmpeg.
  */
 import { ensureSchemaInitialized } from "@lilsbd/db";
+import { shutdownAiTelemetry } from "#/server/ai-telemetry.server";
 import {
   ensureDefaultJobHandlersRegistered,
   resolveAllowedJobTypesForMode,
@@ -58,6 +59,7 @@ async function main() {
       }),
     );
     await waitForWorkerDrain(25_000);
+    await shutdownAiTelemetry();
     console.log(
       JSON.stringify({
         event: "studio.worker.stopped",

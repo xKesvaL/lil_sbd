@@ -67,17 +67,17 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
     const midnight = buildColorGradeFilters("midnight_purple", 1.08, 1.09, "0");
     expect(midnight).toHaveLength(2);
     expect(midnight[1]).toContain("colorbalance=");
-    expect(midnight[1]).toContain("bs=0.245");
+    expect(midnight[1]).toContain("bs=0.155");
 
     const club = buildColorGradeFilters("club_tungsten", 1.08, 1.09, "0");
     expect(club).toHaveLength(2);
-    expect(club[0]).toContain("gamma=0.89");
+    expect(club[0]).toContain("gamma=0.93");
     expect(club[1]).toContain("colorbalance=");
 
     const raw = buildColorGradeFilters("raw_hard", 1.08, 1.09, "0");
     expect(raw).toHaveLength(3);
     expect(raw[1]).toContain("colorbalance=");
-    expect(raw[2]).toContain("unsharp=5:5:0.85");
+    expect(raw[2]).toContain("unsharp=3:3:0.55");
 
     const recipe: PostEditRecipe = {
       mode: "single_take",
@@ -156,18 +156,22 @@ describe("Phase 2 — Signature Color Looks, Cover Frame Picker & IG Reel Cover 
       return { r: dr / pixels, g: dg / pixels, b: db / pixels };
     };
 
-    // Every non-default look must differ clearly from Clean Natural (not < 2/255 invisible tweaks)
-    expect(meanAbsDelta(midnightBuf, baseBuf)).toBeGreaterThanOrEqual(8);
-    expect(meanAbsDelta(clubBuf, baseBuf)).toBeGreaterThanOrEqual(8);
-    expect(meanAbsDelta(rawBuf, baseBuf)).toBeGreaterThanOrEqual(12);
+    // Every non-default look must sit in the tasteful, visible sweet spot (neither invisible nor over-cooked)
+    expect(meanAbsDelta(midnightBuf, baseBuf)).toBeGreaterThanOrEqual(3.5);
+    expect(meanAbsDelta(midnightBuf, baseBuf)).toBeLessThanOrEqual(12);
+    expect(meanAbsDelta(clubBuf, baseBuf)).toBeGreaterThanOrEqual(4.5);
+    expect(meanAbsDelta(clubBuf, baseBuf)).toBeLessThanOrEqual(12);
+    expect(meanAbsDelta(rawBuf, baseBuf)).toBeGreaterThanOrEqual(10);
     // And each look must be visibly distinct from the other looks too
-    expect(meanAbsDelta(midnightBuf, clubBuf)).toBeGreaterThanOrEqual(12);
+    expect(meanAbsDelta(midnightBuf, clubBuf)).toBeGreaterThanOrEqual(7);
 
+    // Midnight Purple must lean cool studio indigo-violet (blue strongly dominant over red & green, not magenta)
     const midnightShift = meanChannelShift(midnightBuf, baseBuf);
-    expect(midnightShift.b).toBeGreaterThan(midnightShift.g + 6);
+    expect(midnightShift.b).toBeGreaterThan(midnightShift.r + 6);
+    expect(midnightShift.r).toBeGreaterThan(midnightShift.g);
 
     const clubShift = meanChannelShift(clubBuf, baseBuf);
-    expect(clubShift.r).toBeGreaterThan(clubShift.b + 12);
+    expect(clubShift.r).toBeGreaterThan(clubShift.b + 7);
   });
 
   it("extracts 5 cover candidates and renders a custom 1080x1920 cover with optional title via FFmpeg", async () => {

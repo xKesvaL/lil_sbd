@@ -154,6 +154,8 @@ describe("Phase 1 — Multi-Tenant Workspaces, Entitlements, Multi-Genre Audio B
     expect(clampStorageCapToPlan(500, "creator_pro")).toBe(50);
     expect(clampStorageCapToPlan(500, "label_studio")).toBe(500);
 
+    expect(isModelAllowedForPlan("gemini-helium", "free")).toBe(true);
+    expect(isModelAllowedForPlan("gemini-4-helium", "free")).toBe(true);
     expect(isModelAllowedForPlan("gemini-2.5-flash", "free")).toBe(true);
     expect(isModelAllowedForPlan("gemini-2.5-pro", "free")).toBe(false);
     expect(isModelAllowedForPlan("gemini-2.5-pro", "creator_pro")).toBe(true);

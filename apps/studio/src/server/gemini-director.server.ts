@@ -1,8 +1,23 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { generateText, Output } from "ai";
 import { z } from "zod";
 import type { EditPreset, PlatformCopyVariants, TrackAudioAnalysis } from "@lilsbd/db/schema";
+import {
+  type AiTokenUsage,
+  createAiLanguageModel,
+  DEFAULT_GEMINI_MODEL,
+  extractAiTokenUsage,
+  isAllowedGeminiModel,
+  normalizeGeminiModelId,
+  resolveAiProviderConfig,
+} from "./ai-provider.server";
+import {
+  buildStudioAiTelemetryOptions,
+  flushAiTelemetry,
+  type StudioAiCallContext,
+} from "./ai-telemetry.server";
 import { ensureLocalMediaFile, getScratchDir } from "./media-storage.server";
 import { planMusicalDropWindow } from "./video-editor.server";
 import {
@@ -13,7 +28,7 @@ import {
   normalizeCollaboratorHandles,
 } from "./release-campaigns.server";
 
-export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export { DEFAULT_GEMINI_MODEL, isAllowedGeminiModel, normalizeGeminiModelId };
 
 export const platformCopyVariantsSchema = z
   .object({
@@ -86,11 +101,7 @@ export interface DirectorTrackContext {
   isFreeDownload?: boolean | null;
 }
 
-export interface GeminiTokenUsage {
-  promptTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-}
+export type GeminiTokenUsage = AiTokenUsage;
 
 function buildDynamicFallbackHashtags(stageName: string, genre?: string | null): string[] {
   const artistTag = stageName
@@ -128,24 +139,6 @@ function resolveBrandIdentityLine(ctx: {
   return voice
     ? `${ctx.stageName} (${genre}) — brand voice: ${voice}`
     : `${ctx.stageName} (${genre})`;
-}
-
-function extractGeminiUsageMetadata(rawJson: unknown): GeminiTokenUsage | undefined {
-  const usage = (
-    rawJson as {
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        totalTokenCount?: number;
-      };
-    }
-  )?.usageMetadata;
-  if (!usage) return undefined;
-  const promptTokens = Number(usage.promptTokenCount ?? 0) || 0;
-  const outputTokens = Number(usage.candidatesTokenCount ?? 0) || 0;
-  const totalTokens = Number(usage.totalTokenCount ?? promptTokens + outputTokens) || 0;
-  if (totalTokens <= 0) return undefined;
-  return { promptTokens, outputTokens, totalTokens };
 }
 
 function resolveDirectorCopyContext(trackContext: DirectorTrackContext) {
@@ -191,26 +184,11 @@ export interface DirectClipResult {
   tokenUsage?: GeminiTokenUsage;
 }
 
-const VALID_GEMINI_MODEL_PATTERN = /^gemini-[a-z0-9][a-z0-9._-]{1,62}$/i;
-
-export function isAllowedGeminiModel(model: string | null | undefined): boolean {
-  const trimmed = model?.trim();
-  if (!trimmed) return false;
-  return VALID_GEMINI_MODEL_PATTERN.test(trimmed) && !trimmed.includes("..");
-}
-
 export function resolveGeminiConfig(profileModelOverride?: string | null): {
   apiKey: string | null;
   model: string;
 } {
-  const apiKey = process.env.GEMINI_API_KEY?.trim() || null;
-  const envDefault = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
-  const requested = profileModelOverride?.trim();
-  const model = isAllowedGeminiModel(requested)
-    ? requested!
-    : isAllowedGeminiModel(envDefault)
-      ? envDefault
-      : DEFAULT_GEMINI_MODEL;
+  const { apiKey, model } = resolveAiProviderConfig(profileModelOverride);
   return { apiKey, model };
 }
 
@@ -521,36 +499,6 @@ export function buildDeterministicDirectionFallback(params: {
   };
 }
 
-function parseJsonFromGeminiResponse(rawJson: unknown): unknown {
-  const response = rawJson as {
-    candidates?: Array<{
-      content?: { parts?: Array<{ text?: string }> };
-    }>;
-    error?: { message?: string };
-  };
-
-  if (response.error?.message) {
-    throw new Error(`Gemini API error: ${response.error.message}`);
-  }
-
-  const text = response.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text ?? "")
-    .join("")
-    .trim();
-
-  if (!text) {
-    throw new Error("Gemini returned an empty response.");
-  }
-
-  // Strip optional markdown code fences if present
-  const cleaned = text
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-
-  return JSON.parse(cleaned);
-}
-
 /**
  * Enforces Gemini's detected activeDancingStartSec / activeDancingEndSec bounds
  * (in raw clip time) against master track coordinates so camera walk-up / walk-away
@@ -630,6 +578,7 @@ export async function directClipWithGemini(params: {
   targetMasterStartSec?: number;
   targetDurationSec?: number;
   closedLoopPerformanceHint?: string | null;
+  telemetryContext?: StudioAiCallContext;
 }): Promise<DirectClipResult> {
   const { apiKey, model } = resolveGeminiConfig(params.profileGeminiModel);
   const fallback = () =>
@@ -673,7 +622,7 @@ export async function directClipWithGemini(params: {
       throw new Error("Video proxy exceeds 14MB inline limit");
     }
 
-    const proxyBase64 = readFileSync(proxyPath).toString("base64");
+    const proxyBytes = readFileSync(proxyPath);
     const validMasterMin = Math.max(0, params.detectedOffsetSec);
     const validMasterMax = Math.min(
       params.trackAnalysis.durationSec,
@@ -772,49 +721,44 @@ export async function directClipWithGemini(params: {
       .filter(Boolean)
       .join("\n");
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
+    const languageModel = createAiLanguageModel({ apiKey, model });
+    const aiTelemetry = buildStudioAiTelemetryOptions({
+      functionId: "studio.direct_clip",
+      context: params.telemetryContext,
+      properties: {
+        track_title: params.trackContext.title,
+        take_count: params.takeCount ?? 1,
+        has_variation_seed: Boolean(params.variationSeed),
       },
-      signal: AbortSignal.timeout(90_000),
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: systemPrompt }],
+    });
+    const result = await generateText({
+      model: languageModel,
+      system: systemPrompt,
+      messages: [
+        {
+          role: "user",
+          content: [
+            {
+              type: "file",
+              data: proxyBytes,
+              mediaType: "video/mp4",
+            },
+            {
+              type: "text",
+              text: promptText,
+            },
+          ],
         },
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                inline_data: {
-                  mime_type: "video/mp4",
-                  data: proxyBase64,
-                },
-              },
-              { text: promptText },
-            ],
-          },
-        ],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: params.variationSeed ? 0.85 : 0.45,
-        },
-      }),
+      ],
+      output: Output.object({ schema: geminiDirectionOutputSchema }),
+      temperature: params.variationSeed ? 0.85 : 0.45,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(90_000),
+      ...aiTelemetry,
     });
 
-    const json = await res.json();
-    if (!res.ok) {
-      const msg = (json as { error?: { message?: string } })?.error?.message || `HTTP ${res.status}`;
-      throw new Error(msg);
-    }
-
-    const tokenUsage = extractGeminiUsageMetadata(json);
-    const parsedRaw = parseJsonFromGeminiResponse(json);
-    const validated = geminiDirectionOutputSchema.parse(parsedRaw);
+    const tokenUsage = extractAiTokenUsage(result.usage);
+    const validated = result.output;
 
     // Fix proxyStartSec offset: Gemini watches a proxy starting at proxyStartSec, so convert back to raw-clip coordinates
     const rawActiveStart = validated.activeDancingStartSec + proxyStartSec;
@@ -860,6 +804,7 @@ export async function directClipWithGemini(params: {
       fallbackReason: reason.slice(0, 200),
     };
   } finally {
+    void flushAiTelemetry();
     if (proxyPath && existsSync(proxyPath)) {
       try {
         unlinkSync(proxyPath);
@@ -887,6 +832,7 @@ export async function rerollCopyWithGemini(params: {
   previousCaption?: string | null;
   profileGeminiModel?: string | null;
   variationSeed?: number;
+  telemetryContext?: StudioAiCallContext;
 }): Promise<{
   copy: GeminiCopyOutput;
   source: "gemini" | "deterministic_fallback";
@@ -984,27 +930,25 @@ export async function rerollCopyWithGemini(params: {
       .filter(Boolean)
       .join("\n");
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
+    const languageModel = createAiLanguageModel({ apiKey, model });
+    const aiTelemetry = buildStudioAiTelemetryOptions({
+      functionId: "studio.reroll_copy",
+      context: params.telemetryContext,
+      properties: {
+        track_title: params.trackContext.title,
       },
-      signal: AbortSignal.timeout(60_000),
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.9,
-        },
-      }),
+    });
+    const result = await generateText({
+      model: languageModel,
+      prompt,
+      output: Output.object({ schema: geminiCopyOutputSchema }),
+      temperature: 0.9,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(60_000),
+      ...aiTelemetry,
     });
 
-    const json = await res.json();
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    const parsed = geminiCopyOutputSchema.parse(parseJsonFromGeminiResponse(json));
+    const parsed = result.output;
     const normalizedTags = normalizeHashtags(parsed.hashtags);
     return {
       copy: {
@@ -1023,6 +967,8 @@ export async function rerollCopyWithGemini(params: {
     };
   } catch {
     return { copy: fallbackCopy(), source: "deterministic_fallback", model };
+  } finally {
+    void flushAiTelemetry();
   }
 }
 
@@ -1040,6 +986,7 @@ export async function generateCreatorBrandCopyWithGemini(params: {
   topicOrTitle?: string | null;
   notes?: string | null;
   profileGeminiModel?: string | null;
+  telemetryContext?: StudioAiCallContext;
 }): Promise<{
   copy: GeminiCopyOutput;
   source: "gemini" | "deterministic_fallback";
@@ -1101,29 +1048,27 @@ export async function generateCreatorBrandCopyWithGemini(params: {
       .filter(Boolean)
       .join("\n");
 
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": apiKey,
+    const languageModel = createAiLanguageModel({ apiKey, model });
+    const aiTelemetry = buildStudioAiTelemetryOptions({
+      functionId: "studio.creator_brand_copy",
+      context: params.telemetryContext,
+      properties: {
+        content_mode: "creator_brand",
       },
-      signal: AbortSignal.timeout(45_000),
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: "application/json",
-          temperature: 0.75,
-        },
-      }),
+    });
+    const result = await generateText({
+      model: languageModel,
+      system: systemPrompt,
+      prompt,
+      output: Output.object({ schema: geminiCopyOutputSchema }),
+      temperature: 0.75,
+      maxRetries: 0,
+      abortSignal: AbortSignal.timeout(45_000),
+      ...aiTelemetry,
     });
 
-    const json = await res.json();
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-    const tokenUsage = extractGeminiUsageMetadata(json);
-    const parsed = geminiCopyOutputSchema.parse(parseJsonFromGeminiResponse(json));
+    const tokenUsage = extractAiTokenUsage(result.usage);
+    const parsed = result.output;
     const normalizedTags = normalizeHashtags(parsed.hashtags);
     return {
       copy: {
@@ -1137,5 +1082,7 @@ export async function generateCreatorBrandCopyWithGemini(params: {
     };
   } catch {
     return { copy: fallback(), source: "deterministic_fallback", model };
+  } finally {
+    void flushAiTelemetry();
   }
 }

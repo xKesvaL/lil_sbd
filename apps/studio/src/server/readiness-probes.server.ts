@@ -11,7 +11,11 @@ import {
   socialPosts,
 } from "@lilsbd/db/schema";
 import { isValidDiscordWebhookUrl } from "./discord-alerts.server";
-import { isAllowedGeminiModel, resolveGeminiConfig } from "./gemini-director.server";
+import {
+  DEFAULT_GEMINI_MODEL,
+  isAllowedGeminiModel,
+  resolveGeminiConfig,
+} from "./gemini-director.server";
 import {
   buildStorageKey,
   deleteMediaObject,
@@ -311,7 +315,7 @@ export async function probeGeminiAi(
       label: `AI Director (${trimmedOverride})`,
       status: "failed",
       summary: `Invalid Gemini model override "${trimmedOverride}".`,
-      actionHint: `Model "${trimmedOverride}" is not an allowed Gemini model. Clear AI Model Override or use gemini-2.5-flash.`,
+      actionHint: `Model "${trimmedOverride}" is not an allowed Gemini model. Clear AI Model Override or use ${DEFAULT_GEMINI_MODEL}.`,
       latencyMs: elapsedMs(start),
       checkedAt: nowIso(),
     };
@@ -356,7 +360,7 @@ export async function probeGeminiAi(
         detail: errMsg.slice(0, 220),
         actionHint:
           res.status === 404
-            ? `Model "${model}" was not found. Clear AI Model Override or use gemini-2.5-flash.`
+            ? `Model "${model}" was not found. Clear AI Model Override or use ${DEFAULT_GEMINI_MODEL}.`
             : "Verify GEMINI_API_KEY in your server environment and API quota in Google AI Studio.",
         latencyMs: elapsedMs(start),
         checkedAt: nowIso(),
@@ -372,7 +376,7 @@ export async function probeGeminiAi(
         label: `AI Director (${model})`,
         status: "warning",
         summary: `Model "${model}" exists but does not advertise generateContent support.`,
-        actionHint: "Switch AI Model Override to gemini-2.5-flash or gemini-2.5-pro.",
+        actionHint: `Switch AI Model Override to ${DEFAULT_GEMINI_MODEL} or gemini-2.5-flash.`,
         latencyMs: elapsedMs(start),
         checkedAt: nowIso(),
       };

@@ -872,6 +872,10 @@ export async function createAutopilotDraftImpl(data: {
         topicOrTitle: resolvedTitle,
         notes: data.creatorNotes,
         profileGeminiModel: profile?.geminiModel,
+        telemetryContext: {
+          userId,
+          workspaceId,
+        },
       });
       resolvedTitle = aiCopy.copy.title || resolvedTitle;
       defaultCaption = aiCopy.copy.caption || defaultCaption;
@@ -1872,6 +1876,11 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
           topicOrTitle: post.title,
           notes: post.captionEn,
           profileGeminiModel: profile?.geminiModel,
+          telemetryContext: {
+            userId,
+            workspaceId,
+            postId: post.id,
+          },
         })
       : await rerollCopyWithGemini({
           trackContext: {
@@ -1901,6 +1910,11 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
           previousCaption: post.captionEn,
           profileGeminiModel: profile?.geminiModel,
           variationSeed: Math.floor(Date.now() / 1000) % 997,
+          telemetryContext: {
+            userId,
+            workspaceId,
+            postId: post.id,
+          },
         });
 
   if (result.source === "gemini") {
