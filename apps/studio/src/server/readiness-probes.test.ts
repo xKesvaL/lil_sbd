@@ -45,28 +45,69 @@ describe("Live Readiness Probes & In-App Studio Setup Reminders", () => {
     expect(storageRes.summary).toContain("Write, read-back, and delete round-trip succeeded");
   });
 
-  it("verifies Gemini API key & model live without burning generation tokens and catches 404/401 failures", async () => {
+  it("verifies Gemini API key, model metadata & 1-token live inference and catches 403 billing/404 failures", async () => {
     delete process.env.GEMINI_API_KEY;
     const missing = await probeGeminiAi("gemini-2.5-flash");
     expect(missing.status).toBe("optional");
 
     process.env.GEMINI_API_KEY = "test-valid-key";
+    const okFetch = vi.fn(async (url: string | URL) => {
+      const href = String(url);
+      if (href.includes(":generateContent")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: "ok" }] } }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          name: "models/gemini-2.5-flash",
+          displayName: "Gemini 2.5 Flash",
+          supportedGenerationMethods: ["generateContent"],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    vi.stubGlobal("fetch", okFetch);
+    const ok = await probeGeminiAi("gemini-2.5-flash");
+    expect(ok.status).toBe("verified");
+    expect(ok.summary).toContain("Gemini 2.5 Flash");
+    expect(okFetch).toHaveBeenCalledTimes(2);
+
+    // Metadata succeeds (200) but generateContent returns 403 free-tier/billing error
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () =>
-        new Response(
+      vi.fn(async (url: string | URL) => {
+        const href = String(url);
+        if (href.includes(":generateContent")) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message:
+                  "The Gemini API free tier is not available for this project. Please set up billing to upgrade to the paid tier.",
+                status: "PERMISSION_DENIED",
+              },
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
           JSON.stringify({
             name: "models/gemini-2.5-flash",
             displayName: "Gemini 2.5 Flash",
             supportedGenerationMethods: ["generateContent"],
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
-      ),
+        );
+      }),
     );
-    const ok = await probeGeminiAi("gemini-2.5-flash");
-    expect(ok.status).toBe("verified");
-    expect(ok.summary).toContain("Gemini 2.5 Flash");
+    const billingBlocked = await probeGeminiAi("gemini-2.5-flash");
+    expect(billingBlocked.status).toBe("failed");
+    expect(billingBlocked.summary).toContain("HTTP 403");
+    expect(billingBlocked.detail).toContain("free tier is not available");
+    expect(billingBlocked.actionHint).toContain("billing");
 
     vi.stubGlobal(
       "fetch",

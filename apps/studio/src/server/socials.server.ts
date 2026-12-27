@@ -1948,6 +1948,7 @@ export async function rerollPostCopyImpl(data: { postId: string }) {
     source: result.source,
     model: result.model,
     copy: result.copy,
+    ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
   };
 }
 

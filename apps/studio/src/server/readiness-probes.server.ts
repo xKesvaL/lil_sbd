@@ -299,8 +299,9 @@ export async function probeMediaStorage(): Promise<ReadinessProbeResult> {
 
 /**
  * 4. Live Gemini AI API Probe:
- * Calls the lightweight model-metadata endpoint (`GET /v1beta/models/{model}`) —
- * costs 0 tokens while proving the API key is valid and the configured model exists.
+ * First verifies the API key and model metadata (`GET /v1beta/models/{model}`), then runs
+ * a minimal 1-token `generateContent` check so billing/free-tier/quota blocks are caught
+ * immediately instead of reporting a false green check.
  */
 export async function probeGeminiAi(
   profileModelOverride?: string | null,
@@ -334,14 +335,14 @@ export async function probeGeminiAi(
   }
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 6000);
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}`;
-    const res = await fetch(endpoint, {
+    const metaController = new AbortController();
+    const metaTimeout = setTimeout(() => metaController.abort(), 6000);
+    const metaEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}`;
+    const res = await fetch(metaEndpoint, {
       method: "GET",
       headers: { "x-goog-api-key": apiKey },
-      signal: controller.signal,
-    }).finally(() => clearTimeout(timeout));
+      signal: metaController.signal,
+    }).finally(() => clearTimeout(metaTimeout));
 
     const json = (await res.json().catch(() => ({}))) as {
       name?: string;
@@ -382,12 +383,54 @@ export async function probeGeminiAi(
       };
     }
 
+    const genController = new AbortController();
+    const genTimeout = setTimeout(() => genController.abort(), 10_000);
+    const genEndpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const genRes = await fetch(genEndpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "ok" }] }],
+        generationConfig: { maxOutputTokens: 1, temperature: 0 },
+      }),
+      signal: genController.signal,
+    }).finally(() => clearTimeout(genTimeout));
+
+    const genJson = (await genRes.json().catch(() => ({}))) as {
+      error?: { message?: string; status?: string };
+    };
+
+    if (!genRes.ok) {
+      const genErrMsg = genJson.error?.message || `HTTP ${genRes.status}`;
+      const isBillingOrFreeTier =
+        genRes.status === 403 ||
+        /free tier|billing|paid tier|permission_denied/i.test(genErrMsg);
+      const isQuota = genRes.status === 429 || /quota|rate limit|resource_exhausted/i.test(genErrMsg);
+      return {
+        id: "gemini_ai",
+        label: `AI Director (${model})`,
+        status: "failed",
+        summary: `Gemini blocked live generation for "${model}" (HTTP ${genRes.status}).`,
+        detail: genErrMsg.slice(0, 240),
+        actionHint: isBillingOrFreeTier
+          ? "Set up billing on your Google AI Studio project (or switch to an eligible model/project) so generateContent is allowed."
+          : isQuota
+            ? "Gemini API quota exceeded or rate-limited — check billing and rate limits in Google AI Studio."
+            : "Verify GEMINI_API_KEY permissions and billing in Google AI Studio.",
+        latencyMs: elapsedMs(start),
+        checkedAt: nowIso(),
+      };
+    }
+
     return {
       id: "gemini_ai",
       label: `AI Director (${model})`,
       status: "verified",
-      summary: `Gemini API key & model verified (${json.displayName || model}).`,
-      detail: "Ready for 360p @ 2fps proxy analysis & per-platform copy generation.",
+      summary: `Gemini API key, model & live inference verified (${json.displayName || model}).`,
+      detail: "Verified with a 1-token generateContent check — ready for clip direction & copy re-rolls.",
       latencyMs: elapsedMs(start),
       checkedAt: nowIso(),
     };

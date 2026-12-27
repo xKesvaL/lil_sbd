@@ -759,32 +759,40 @@ function ReviewInboxCard({
     try {
       const res = await rerollPostCopyServerFn({ data: { postId: post.id } });
       await onRefresh();
-      trackStudioEvent("studio_post_reroll_copy", { post_id: post.id, source: res.source });
-      toast.success(
-        res.source === "gemini"
-          ? "Generated fresh copy with AI Director"
-          : "Generated fresh copy variation",
-        {
-          action: {
-            label: "Undo",
-            onClick: () => {
-              void updateReviewPostServerFn({
-                data: {
-                  postId: post.id,
-                  title: prevSnapshot.title,
-                  caption: prevSnapshot.caption,
-                  hashtags: prevSnapshot.hashtags,
-                  platformCopy: prevSnapshot.platformCopy,
-                  onScreenHook: prevSnapshot.onScreenHook,
-                },
-              }).then(() => {
-                void onRefresh();
-                toast.success("Restored previous copy");
-              });
+      trackStudioEvent("studio_post_reroll_copy", {
+        post_id: post.id,
+        source: res.source,
+        ...(res.fallbackReason ? { fallback_reason: res.fallbackReason } : {}),
+      });
+      const undoAction = {
+        label: "Undo",
+        onClick: () => {
+          void updateReviewPostServerFn({
+            data: {
+              postId: post.id,
+              title: prevSnapshot.title,
+              caption: prevSnapshot.caption,
+              hashtags: prevSnapshot.hashtags,
+              platformCopy: prevSnapshot.platformCopy,
+              onScreenHook: prevSnapshot.onScreenHook,
             },
-          },
+          }).then(() => {
+            void onRefresh();
+            toast.success("Restored previous copy");
+          });
         },
-      );
+      };
+      if (res.source === "gemini") {
+        toast.success("Generated fresh copy with AI Director", {
+          action: undoAction,
+        });
+      } else {
+        toast.warning("AI Director unavailable — used template copy", {
+          description:
+            res.fallbackReason || "Check your Gemini API key, model, and billing in Settings.",
+          action: undoAction,
+        });
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not re-roll copy");
     } finally {

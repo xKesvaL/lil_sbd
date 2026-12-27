@@ -841,7 +841,7 @@ export function TracksSettingsTab({
           : ("optional" as const),
         label: `AI Director (${diagnostics.geminiModel})`,
         detail: diagnostics.geminiConfigured
-          ? "GEMINI_API_KEY present — click Test to verify the key & model live (0 tokens)."
+          ? "GEMINI_API_KEY present — click Test to run a 1-token live inference & billing check."
           : "Optional: add GEMINI_API_KEY in .env (DSP fallback is active).",
         configureSection: "cadence" as SettingsSection,
       },

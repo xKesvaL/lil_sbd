@@ -197,13 +197,19 @@ export function buildStudioAiTelemetryOptions(params: {
 
 /**
  * Flushes queued AI observability spans to PostHog without throwing.
+ * Logs export failures so misconfigured tokens or hosts are visible in server logs.
  */
 export async function flushAiTelemetry(): Promise<void> {
   if (!telemetryState) return;
   try {
     await telemetryState.processor.forceFlush();
-  } catch {
-    // Analytics flushes must never disrupt AI or worker flows
+  } catch (err) {
+    if (!process.env.VITEST) {
+      console.warn(
+        "[PostHog AI Telemetry] Failed to flush spans:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 }
 
@@ -217,8 +223,13 @@ export async function shutdownAiTelemetry(): Promise<void> {
   try {
     await current.processor.forceFlush();
     await current.sdk.shutdown();
-  } catch {
-    // Ignore telemetry shutdown errors
+  } catch (err) {
+    if (!process.env.VITEST) {
+      console.warn(
+        "[PostHog AI Telemetry] Failed to shut down cleanly:",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 }
 

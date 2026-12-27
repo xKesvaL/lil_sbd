@@ -192,6 +192,46 @@ export function resolveGeminiConfig(profileModelOverride?: string | null): {
   return { apiKey, model };
 }
 
+function extractGeminiFailureReason(err: unknown, fallbackLabel: string): string {
+  if (err && typeof err === "object") {
+    const rec = err as {
+      statusCode?: unknown;
+      responseBody?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    const statusPrefix =
+      typeof rec.statusCode === "number" && Number.isFinite(rec.statusCode)
+        ? `HTTP ${rec.statusCode}: `
+        : "";
+    if (typeof rec.responseBody === "string" && rec.responseBody.trim()) {
+      try {
+        const parsed = JSON.parse(rec.responseBody) as {
+          error?: { message?: unknown; status?: unknown };
+        };
+        if (typeof parsed.error?.message === "string" && parsed.error.message.trim()) {
+          return `${statusPrefix}${parsed.error.message.trim()}`.slice(0, 220);
+        }
+      } catch {
+        // Not JSON; fall through to standard message
+      }
+    }
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      const msg = rec.message.trim();
+      return (statusPrefix && !msg.startsWith("HTTP ") ? `${statusPrefix}${msg}` : msg).slice(
+        0,
+        220,
+      );
+    }
+  }
+  return fallbackLabel;
+}
+
+function logGeminiFallbackWarning(operation: string, model: string, reason: string): void {
+  if (process.env.VITEST) return;
+  console.warn(`[Gemini AI Director] ${operation} (${model}) fell back to deterministic copy: ${reason}`);
+}
+
 function normalizeHashtags(tags: string[]): string[] {
   const cleaned = tags
     .map((t) => t.trim().replace(/\s+/g, ""))
@@ -796,12 +836,13 @@ export async function directClipWithGemini(params: {
       tokenUsage,
     };
   } catch (err) {
-    const reason = err instanceof Error ? err.message : "Gemini direction failed";
+    const reason = extractGeminiFailureReason(err, "Gemini direction failed");
+    logGeminiFallbackWarning("direct_clip", model, reason);
     return {
       direction: fallback(),
       source: "deterministic_fallback",
       model,
-      fallbackReason: reason.slice(0, 200),
+      fallbackReason: reason,
     };
   } finally {
     void flushAiTelemetry();
@@ -837,6 +878,7 @@ export async function rerollCopyWithGemini(params: {
   copy: GeminiCopyOutput;
   source: "gemini" | "deterministic_fallback";
   model: string;
+  fallbackReason?: string;
 }> {
   const { apiKey, model } = resolveGeminiConfig(params.profileGeminiModel);
   const seed = params.variationSeed ?? Math.floor(Math.random() * 1000) + 1;
@@ -905,7 +947,12 @@ export async function rerollCopyWithGemini(params: {
   };
 
   if (!apiKey) {
-    return { copy: fallbackCopy(), source: "deterministic_fallback", model };
+    return {
+      copy: fallbackCopy(),
+      source: "deterministic_fallback",
+      model,
+      fallbackReason: "GEMINI_API_KEY not configured",
+    };
   }
 
   try {
@@ -965,8 +1012,15 @@ export async function rerollCopyWithGemini(params: {
       source: "gemini",
       model,
     };
-  } catch {
-    return { copy: fallbackCopy(), source: "deterministic_fallback", model };
+  } catch (err) {
+    const reason = extractGeminiFailureReason(err, "Gemini copy re-roll failed");
+    logGeminiFallbackWarning("reroll_copy", model, reason);
+    return {
+      copy: fallbackCopy(),
+      source: "deterministic_fallback",
+      model,
+      fallbackReason: reason,
+    };
   } finally {
     void flushAiTelemetry();
   }
@@ -992,6 +1046,7 @@ export async function generateCreatorBrandCopyWithGemini(params: {
   source: "gemini" | "deterministic_fallback";
   model: string;
   tokenUsage?: GeminiTokenUsage;
+  fallbackReason?: string;
 }> {
   const { apiKey, model } = resolveGeminiConfig(params.profileGeminiModel);
   const title = params.topicOrTitle?.trim() || `${params.stageName} — Studio Update`;
@@ -1025,7 +1080,12 @@ export async function generateCreatorBrandCopyWithGemini(params: {
   };
 
   if (!apiKey) {
-    return { copy: fallback(), source: "deterministic_fallback", model };
+    return {
+      copy: fallback(),
+      source: "deterministic_fallback",
+      model,
+      fallbackReason: "GEMINI_API_KEY not configured",
+    };
   }
 
   try {
@@ -1080,8 +1140,15 @@ export async function generateCreatorBrandCopyWithGemini(params: {
       model,
       tokenUsage,
     };
-  } catch {
-    return { copy: fallback(), source: "deterministic_fallback", model };
+  } catch (err) {
+    const reason = extractGeminiFailureReason(err, "Gemini creator copy failed");
+    logGeminiFallbackWarning("creator_brand_copy", model, reason);
+    return {
+      copy: fallback(),
+      source: "deterministic_fallback",
+      model,
+      fallbackReason: reason,
+    };
   } finally {
     void flushAiTelemetry();
   }

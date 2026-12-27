@@ -261,5 +261,34 @@ describe("Milestone 4 — Token-Efficient Gemini AI Director & Copywriter", () =
       variationIndex: 1,
     });
     expect(v0.caption).not.toBe(v1.caption);
+
+    // Copy re-roll surfaces the real Gemini API error reason instead of swallowing it silently
+    process.env.GEMINI_API_KEY = "test-blocked-key";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "The Gemini API free tier is not available for this project. Please set up billing to upgrade to the paid tier.",
+              status: "PERMISSION_DENIED",
+            },
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const blockedReroll = await rerollCopyWithGemini({
+      trackContext: {
+        title: "INDUZAAG",
+        bpm: 200,
+        stageName: "LIL SBD",
+        defaultBioLink: "https://lilsbd.com",
+      },
+    });
+    expect(blockedReroll.source).toBe("deterministic_fallback");
+    expect(blockedReroll.fallbackReason).toContain("HTTP 403");
+    expect(blockedReroll.fallbackReason).toContain("free tier is not available");
   });
 });
