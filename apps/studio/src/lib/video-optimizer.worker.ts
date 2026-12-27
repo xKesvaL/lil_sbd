@@ -31,6 +31,8 @@ export type OptimizerWorkerRequest =
       purpose: VideoUploadPurpose;
       /** Current upload speed, used to work out the compression break-even. */
       uplinkBps?: number | null;
+      /** Post the output as `chunk` messages while encoding instead of one buffer at the end. */
+      stream?: boolean;
     }
   | {
       type: "cancel";
@@ -58,6 +60,12 @@ export type OptimizerWorkerResponse =
       type: "progress";
       id: string;
       pct: number;
+    }
+  | {
+      type: "chunk";
+      id: string;
+      position: number;
+      data: ArrayBuffer;
     }
   | {
       type: "done";
@@ -159,6 +167,7 @@ async function handleOptimize(
   file: File,
   purpose: VideoUploadPurpose,
   uplinkBps?: number | null,
+  stream = false,
 ): Promise<void> {
   let cancelled = false;
   let abortedTooSlow = false;
@@ -301,13 +310,24 @@ async function handleOptimize(
     const needsResize = targetDims.width !== displayWidth || targetDims.height !== displayHeight;
     const needsFpsCap = fps !== null && fps > profile.maxFps;
 
-    const bufferTarget = new mb.BufferTarget();
+    const bufferTarget = stream ? null : new mb.BufferTarget();
+    const target =
+      bufferTarget ??
+      new mb.StreamTarget(
+        new WritableStream<import("mediabunny").StreamTargetChunk>({
+          write: ({ data, position }) => {
+            const buffer =
+              data.byteLength === data.buffer.byteLength ? data.buffer : data.slice().buffer;
+            post({ type: "chunk", id, position, data: buffer }, [buffer]);
+          },
+        }),
+      );
     const output = new mb.Output({
       // `raw` & `vault` skip expensive in-memory moov rewrite; `direct` reserves moov space in one pass
       format: new mb.Mp4OutputFormat({
         fastStart: purpose === "direct" ? "reserve" : false,
       }),
-      target: bufferTarget,
+      target,
     });
 
     conversion = await mb.Conversion.init({
@@ -339,7 +359,7 @@ async function handleOptimize(
 
     let lastPct = -1;
     let writtenBytes = 0;
-    bufferTarget.on("write", ({ end }) => {
+    target.on("write", ({ end }) => {
       writtenBytes = Math.max(writtenBytes, end);
     });
 
@@ -349,6 +369,7 @@ async function handleOptimize(
       purpose,
       uplinkBps,
       hidden: pageHidden,
+      overlapped: stream,
       onTooSlow: () => {
         if (cancelled) return;
         abortedTooSlow = true;
@@ -380,17 +401,19 @@ async function handleOptimize(
       return;
     }
 
-    const buffer = bufferTarget.buffer;
-    if (!buffer || buffer.byteLength === 0) {
+    const buffer = bufferTarget?.buffer ?? undefined;
+    const totalSize = bufferTarget ? (buffer?.byteLength ?? 0) : writtenBytes;
+    if (totalSize === 0) {
       post({ type: "done", id, reason: "fallback", durationSec });
       return;
     }
 
     const structuralChange =
       reasons.includes("resolution") || reasons.includes("frame_rate") || reasons.includes("codec");
+    // A streamed output is mostly uploaded already, so any saving is worth keeping.
     const sizeAccepted = structuralChange
-      ? buffer.byteLength <= file.size * 1.15
-      : buffer.byteLength < file.size * 0.92;
+      ? totalSize <= file.size * 1.15
+      : totalSize < file.size * (stream ? 1 : 0.92);
 
     if (!sizeAccepted) {
       post({ type: "done", id, reason: "not_smaller", durationSec });
@@ -399,15 +422,8 @@ async function handleOptimize(
 
     post({ type: "progress", id, pct: 100 });
     post(
-      {
-        type: "done",
-        id,
-        reason: "optimized",
-        durationSec,
-        totalSize: buffer.byteLength,
-        buffer,
-      },
-      [buffer],
+      { type: "done", id, reason: "optimized", durationSec, totalSize, buffer },
+      buffer ? [buffer] : undefined,
     );
   } catch {
     post({
@@ -444,6 +460,6 @@ self.onmessage = (event: MessageEvent<OptimizerWorkerRequest>) => {
     return;
   }
   if (msg.type === "optimize") {
-    void handleOptimize(msg.id, msg.file, msg.purpose, msg.uplinkBps);
+    void handleOptimize(msg.id, msg.file, msg.purpose, msg.uplinkBps, msg.stream);
   }
 };

@@ -28,8 +28,6 @@ export const ONESHOT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_PROXY_CHUNK_CONCURRENCY = 6;
 /** Default parallel part workers for direct S3/R2 multipart uploads. */
 export const DEFAULT_S3_CHUNK_CONCURRENCY = 6;
-/** Streaming transcode-while-upload chunk flush size (4 MB). */
-export const STREAMING_ENCODE_CHUNK_BYTES = 4 * 1024 * 1024;
 
 export const MAX_VIDEO_DURATION_SEC = 300;
 export const VIDEO_DURATION_TOLERANCE_SEC = 5;

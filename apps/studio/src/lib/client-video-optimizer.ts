@@ -42,11 +42,10 @@ export interface ClientOptimizationOutcome {
   reason: ClientOptimizationReason;
 }
 
-export interface StreamOptimizationOutcome {
-  optimized: boolean;
-  totalSize: number;
-  durationSec: number | null;
-  reason: ClientOptimizationReason;
+/** Receives the compressed file while it is being encoded. */
+export interface OptimizedOutputSink {
+  write(position: number, data: Uint8Array): void;
+  toFile(totalSize: number, name: string, lastModified: number): File | null;
 }
 
 export class VideoDurationExceededError extends Error {
@@ -116,6 +115,11 @@ export function recordUploadedBytes(bytes: number): void {
   if (elapsedMs < METER_WINDOW_MS) return;
   recordUploadThroughput(meterWindow.bytes, elapsedMs);
   meterWindow = { startedAtMs: now, lastAtMs: now, bytes: 0 };
+}
+
+/** Drops the current sample, for when requests are waiting on something other than the network. */
+export function pauseUploadMeter(): void {
+  meterWindow = null;
 }
 
 export function getEstimatedUplinkBps(): number | null {
@@ -340,21 +344,7 @@ export function shouldOptimizeVideoInBrowser(
   return savedUploadSec === null || savedUploadSec > MIN_SAVED_UPLOAD_SEC;
 }
 
-/**
- * Streaming fMP4 transcode-while-upload is intentionally disabled: buffered hardware GPU
- * encoding (1 clip at a time, pipelined with 6-way parallel XHR upload of the previous clip)
- * avoids 100% -> 1% drain resets, avoids double-encode fallbacks, and verifies output size
- * before transmitting bytes.
- */
-export function shouldStreamOptimizeInBrowser(
-  _meta: BrowserVideoMetadata,
-  _fileSizeBytes: number,
-  _purpose: VideoUploadPurpose,
-): boolean {
-  return false;
-}
-
-function replaceExtension(fileName: string, ext: string): string {
+export function replaceExtension(fileName: string, ext: string): string {
   const base = fileName.replace(/\.[^/.]+$/, "");
   return `${base || "clip"}${ext}`;
 }
@@ -381,6 +371,8 @@ export async function optimizeVideoInBrowser(
     signal?: AbortSignal;
     uplinkBps?: number | null;
     onProgress?: (pct: number) => void;
+    /** Streams the output here while encoding. Ignored without Web Worker support. */
+    sink?: OptimizedOutputSink;
   },
 ): Promise<ClientOptimizationOutcome> {
   const base: Omit<ClientOptimizationOutcome, "reason"> = {
@@ -442,27 +434,31 @@ export async function optimizeVideoInBrowser(
           reject(new VideoDurationExceededError(data.durationSec));
           return;
         }
+        if (data.type === "chunk") {
+          options?.sink?.write(data.position, new Uint8Array(data.data));
+          return;
+        }
         if (data.type === "done") {
-          if (data.reason === "optimized" && data.buffer && data.buffer.byteLength > 0) {
-            const optimizedFile = new File([data.buffer], replaceExtension(file.name, ".mp4"), {
-              type: "video/mp4",
-              lastModified: file.lastModified,
-            });
-            finish({
-              file: optimizedFile,
-              optimized: true,
-              originalSizeBytes: file.size,
-              finalSizeBytes: optimizedFile.size,
-              durationSec: data.durationSec,
-              reason: "optimized",
-            });
-          } else {
-            finish({
-              ...base,
-              durationSec: data.durationSec,
-              reason: data.reason,
-            });
+          if (data.reason !== "optimized") {
+            finish({ ...base, durationSec: data.durationSec, reason: data.reason });
+            return;
           }
+          const name = replaceExtension(file.name, ".mp4");
+          const optimizedFile = data.buffer?.byteLength
+            ? new File([data.buffer], name, { type: "video/mp4", lastModified: file.lastModified })
+            : (options?.sink?.toFile(data.totalSize ?? 0, name, file.lastModified) ?? null);
+          if (!optimizedFile) {
+            finish({ ...base, durationSec: data.durationSec, reason: "fallback" });
+            return;
+          }
+          finish({
+            file: optimizedFile,
+            optimized: true,
+            originalSizeBytes: file.size,
+            finalSizeBytes: optimizedFile.size,
+            durationSec: data.durationSec,
+            reason: "optimized",
+          });
         }
       };
 
@@ -485,6 +481,7 @@ export async function optimizeVideoInBrowser(
         file,
         purpose,
         uplinkBps: options?.uplinkBps,
+        stream: Boolean(options?.sink),
       } satisfies OptimizerWorkerRequest);
     });
   }

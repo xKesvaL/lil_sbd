@@ -11,7 +11,7 @@ describe("encode watchdog", () => {
   });
 
   // A 2-minute, 354 MB phone clip on 800 KB/s: compressing saves ~340s of upload.
-  const start = () => {
+  const start = (options: { overlapped?: boolean } = {}) => {
     const onTooSlow = vi.fn();
     const watchdog = createEncodeWatchdog({
       fileSizeBytes: 354e6,
@@ -19,6 +19,7 @@ describe("encode watchdog", () => {
       purpose: "raw",
       uplinkBps: 6_400_000,
       onTooSlow,
+      ...options,
     });
     return { watchdog, onTooSlow };
   };
@@ -51,6 +52,19 @@ describe("encode watchdog", () => {
   it("raises the bar when the encoder's output is bigger than the target bitrate", () => {
     const { watchdog, onTooSlow } = start();
     encode(watchdog, 0.5, 200e6);
+    expect(onTooSlow).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a slower encode going while its output uploads at the same time", () => {
+    const { watchdog, onTooSlow } = start({ overlapped: true });
+    // 400s of encoding: too slow to do before uploading, quicker than the 442s original.
+    encode(watchdog, 0.3);
+    expect(onTooSlow).not.toHaveBeenCalled();
+  });
+
+  it("stops an overlapped encode that outlasts uploading the original", () => {
+    const { watchdog, onTooSlow } = start({ overlapped: true });
+    encode(watchdog, 0.15);
     expect(onTooSlow).toHaveBeenCalledOnce();
   });
 

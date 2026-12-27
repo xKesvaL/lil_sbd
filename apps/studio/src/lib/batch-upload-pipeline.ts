@@ -6,28 +6,13 @@ import {
   type UploadTransportKind,
   uploadMediaWithOptimization,
 } from "#/lib/chunked-uploader";
-import { acquireUploadWakeLock } from "#/lib/background-upload";
-import {
-  getEstimatedUplinkBps,
-  isWebCodecsSupported,
-  optimizeVideoInBrowser,
-  probeVideoMetadataFast,
-  shouldOptimizeVideoInBrowser,
-  VideoDurationExceededError,
-} from "#/lib/client-video-optimizer";
+import { getEstimatedUplinkBps } from "#/lib/client-video-optimizer";
 import { type StagedUploadFile, stageFilesForBatchUpload } from "#/lib/file-staging";
 import {
   clearForegroundBatch,
   publishForegroundBatch,
 } from "#/lib/studio-upload-store";
-import {
-  formatUploadBytes,
-  getMaxUploadBytes,
-  isDurationWithinLimit,
-  isVideoPurpose,
-  MAX_VIDEO_DURATION_SEC,
-  type UploadPurpose,
-} from "#/lib/upload-policy";
+import { formatUploadBytes, getMaxUploadBytes, type UploadPurpose } from "#/lib/upload-policy";
 
 export interface BatchUploadItemInput {
   file: File;
@@ -189,7 +174,7 @@ export function computeMonotonicItemPct(item: BatchUploadItemState): number {
     case "optimizing_device":
       return 2 + Math.round(stagePct * 0.33); // 2% -> 35%
     case "streaming_live":
-      return 2 + Math.round(stagePct * 0.88);
+      return 2 + Math.round(stagePct * 0.9);
     case "uploading":
       return usedClientOpt
         ? 35 + Math.round(stagePct * 0.57) // 35% -> 92%
@@ -427,7 +412,11 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
     batchAbort.signal.addEventListener("abort", onBatchAbort, { once: true });
 
     const maxBytes = getMaxUploadBytes(options.purpose);
-    let releaseUploadSlot: (() => void) | null = null;
+    let uploadSlot: Promise<() => void> | undefined;
+    // Releasing is idempotent, and also covers a slot that arrives after a cancel.
+    const releaseUploadSlot = () => {
+      void uploadSlot?.then((release) => release());
+    };
 
     try {
       if (batchAbort.signal.aborted || itemAbort.signal.aborted) {
@@ -455,202 +444,66 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
         );
       }
 
-      let uploadFile = file;
-      let optimizedOnDevice = false;
-      let durationSec = metaInput.clientDurationSec;
-
-      // Single-file uploads delegate straight to uploadMediaWithOptimization
-      if (totalCount === 1) {
-        const res = await uploadMediaWithOptimization<TResult>({
-          file,
-          purpose: options.purpose,
-          clientDurationSec: durationSec,
-          syncTrackId: options.syncTrackId,
-          vault: options.vault,
-          signal: itemAbort.signal,
-          onController: (ctrl) => {
-            itemSkipMap.set(item.id, () => ctrl.skipDeviceOptimization());
-          },
-          onProgress: (ev) => {
-            if (ev.stage === "optimizing_device") {
-              item.willOptimizeOnDevice = true;
-            }
-            item.stage =
-              ev.stage === "probing"
-                ? "probing"
-                : ev.stage === "optimizing_device"
-                  ? "optimizing_device"
-                  : ev.stage === "finalizing"
-                    ? "finalizing"
-                    : ev.stage === "optimizing_server"
-                      ? "optimizing_server"
-                      : "uploading";
-            item.stagePct = ev.stagePct;
-            item.uploadSizeBytes = ev.uploadSizeBytes;
-            item.uploadedBytes = ev.uploadedBytes;
-            item.speedBps = ev.speedBps ?? 0;
-            item.canSkip = ev.canSkipDeviceOptimization;
-            if (ev.phaseDetail !== undefined) item.phaseDetail = ev.phaseDetail;
-            if (ev.transport) item.transport = ev.transport;
-            updateMonotonicPct(item);
-            const label = options.formatLabel
-              ? options.formatLabel(0, 1, item.fileName, ev)
-              : `${item.fileName} — ${ev.label}`;
-            emitAll(label);
-          },
-        });
-        const hints = extractResultHints(res);
-        item.stage = "ready";
-        item.stagePct = 100;
-        item.monotonicPct = 100;
-        item.uploadedBytes = item.uploadSizeBytes;
-        item.speedBps = 0;
-        item.canSkip = false;
-        item.phaseDetail = null;
-        item.normalizingInBackground = hints.normalizingInBackground;
-        item.syncSummary = hints.syncSummary;
-        outcomes[index] = { index, originalName: item.fileName, ok: true, result: res };
-        options.onItemComplete?.(index, item.fileName, res);
-        emitAll(`${item.fileName} ready`);
-        return;
-      }
-
-      // Multi-file Stage 1: Fast Probe + calibrated GPU speed gate -> serialized 1-at-a-time GPU compression
-      if (isVideoPurpose(options.purpose)) {
-        const videoPurpose = options.purpose;
-        const probe = await probeVideoMetadataFast(file);
-        if (batchAbort.signal.aborted || itemAbort.signal.aborted) {
-          item.stage = "cancelled";
-          emitAll();
-          return;
-        }
-        if (!durationSec && probe.durationSec) {
-          durationSec = probe.durationSec;
-        }
-        if (!isDurationWithinLimit(durationSec)) {
-          throw new VideoDurationExceededError(durationSec ?? MAX_VIDEO_DURATION_SEC + 1);
-        }
-
-        const shouldOpt =
-          isWebCodecsSupported() &&
-          shouldOptimizeVideoInBrowser(probe, file.size, videoPurpose, getEstimatedUplinkBps());
-
-        if (shouldOpt) {
-          const releaseOpt = await acquireOptimizeSlot();
-          // Re-check after waiting: uploads that finished meanwhile may have updated the speed.
-          const uplinkBps = getEstimatedUplinkBps();
-          if (!shouldOptimizeVideoInBrowser(probe, file.size, videoPurpose, uplinkBps)) {
-            releaseOpt();
-            item.phaseDetail = "Fast upload (server will optimize in background)";
-          } else {
-            const optAbort = new AbortController();
-            const onCancel = () => optAbort.abort();
-            itemAbort.signal.addEventListener("abort", onCancel, { once: true });
-            itemSkipMap.set(item.id, () => optAbort.abort());
-            item.willOptimizeOnDevice = true;
-            item.stage = "optimizing_device";
-            item.stagePct = 0;
-            item.canSkip = true;
-            updateMonotonicPct(item);
-            emitAll();
-            // A screen that sleeps mid-encode would stall the compression.
-            const releaseWakeLock = acquireUploadWakeLock();
-
-            try {
-              const outcome = await optimizeVideoInBrowser(file, videoPurpose, {
-                signal: optAbort.signal,
-                uplinkBps,
-                onProgress: (pct) => {
-                  item.stage = "optimizing_device";
-                  item.stagePct = pct;
-                  updateMonotonicPct(item);
+      // A batch runs one encode at a time, and frees each upload slot as soon as the last
+      // byte lands so finalize and sync never block the next clip.
+      const sharedSlots: Partial<UploadMediaOptions> =
+        totalCount === 1
+          ? {}
+          : {
+              maxChunkConcurrency: chunkBudgetPerFile,
+              acquireEncodeSlot: acquireOptimizeSlot,
+              waitForUploadSlot: async ({ encoding, uploadSizeBytes }) => {
+                uploadSlot ??= acquireUploadSlot();
+                // A clip that is still compressing keeps showing that until a slot frees up.
+                if (!encoding) {
+                  item.stage = "queued";
+                  item.phaseDetail ||= "Waiting for upload slot...";
+                  item.uploadSizeBytes = uploadSizeBytes;
                   emitAll();
-                },
-              });
-              if (outcome.durationSec && !durationSec) durationSec = outcome.durationSec;
-              if (outcome.optimized) {
-                uploadFile = outcome.file;
-                optimizedOnDevice = true;
-                item.uploadSizeBytes = outcome.file.size;
-              } else if (outcome.reason === "too_slow") {
-                item.phaseDetail = "Fast upload (skipped slow compression — server will optimize)";
-              }
-            } finally {
-              releaseWakeLock();
-              item.canSkip = false;
-              itemSkipMap.delete(item.id);
-              itemAbort.signal.removeEventListener("abort", onCancel);
-              releaseOpt();
-            }
-          }
-        }
-      }
-
-      if (batchAbort.signal.aborted || itemAbort.signal.aborted) {
-        item.stage = "cancelled";
-        emitAll();
-        return;
-      }
-
-      // Multi-file Stage 2 (Full-Line-Rate Network Uplink) -> releases slot IMMEDIATELY on `onBytesUploaded`
-      // so Stage 3 (Server Finalize + Inline Sync) NEVER blocks the next take from uploading!
-      item.stage = "queued";
-      item.phaseDetail = item.phaseDetail || "Waiting for upload slot...";
-      emitAll();
-      releaseUploadSlot = await acquireUploadSlot();
-      if (batchAbort.signal.aborted || itemAbort.signal.aborted) {
-        item.stage = "cancelled";
-        emitAll();
-        return;
-      }
-      if (item.phaseDetail === "Waiting for upload slot...") {
-        item.phaseDetail = null;
-      }
+                }
+                await uploadSlot;
+              },
+            };
 
       const result = await uploadMediaWithOptimization<TResult>({
-        file: uploadFile,
+        ...sharedSlots,
+        file,
         purpose: options.purpose,
-        clientDurationSec: durationSec,
-        skipClientOptimization: true,
-        alreadyOptimizedOnDevice: optimizedOnDevice,
-        originalSizeBytesOverride: file.size,
-        maxChunkConcurrency: chunkBudgetPerFile,
+        clientDurationSec: metaInput.clientDurationSec,
         syncTrackId: options.syncTrackId,
         vault: options.vault,
         signal: itemAbort.signal,
-        onBytesUploaded: () => {
-          // Free the network slot the exact millisecond bytes finish transferring!
-          releaseUploadSlot?.();
-          releaseUploadSlot = null;
-        },
+        onBytesUploaded: releaseUploadSlot,
         onController: (ctrl) => {
-          itemSkipMap.set(item.id, () => ctrl.skipDeviceOptimization());
+          itemSkipMap.set(item.id, () => {
+            // In a batch, only skip a clip that is compressing right now, not queued ones.
+            if (totalCount === 1 || item.canSkip) ctrl.skipDeviceOptimization();
+          });
         },
         onProgress: (ev) => {
-          item.stage =
-            ev.stage === "optimizing_device"
-              ? "optimizing_device"
-              : ev.stage === "finalizing"
-                ? "finalizing"
-                : ev.stage === "optimizing_server"
-                  ? "optimizing_server"
-                  : "uploading";
+          if (ev.stage === "optimizing_device" || ev.stage === "streaming_live") {
+            item.willOptimizeOnDevice = true;
+          }
+          item.stage = ev.stage;
           item.stagePct = ev.stagePct;
           item.uploadSizeBytes = ev.uploadSizeBytes;
           item.uploadedBytes = ev.uploadedBytes;
           item.speedBps = ev.speedBps ?? 0;
           item.canSkip = ev.canSkipDeviceOptimization;
-          if (ev.phaseDetail !== undefined && ev.phaseDetail !== null) {
-            item.phaseDetail = ev.phaseDetail;
-          } else if (ev.stage === "finalizing") {
-            item.phaseDetail = null;
-          }
+          if (ev.phaseDetail !== undefined) item.phaseDetail = ev.phaseDetail;
           if (ev.transport) item.transport = ev.transport;
           updateMonotonicPct(item);
-          const label = options.formatLabel
-            ? options.formatLabel(index, totalCount, item.fileName, ev)
-            : `${index + 1}/${totalCount} ${item.fileName} — ${ev.label}`;
-          emitAll(label);
+          // Background stages of a batch must not take over the headline.
+          if (totalCount > 1 && (ev.stage === "probing" || ev.stage === "optimizing_device")) {
+            emitAll();
+            return;
+          }
+          const prefix = totalCount === 1 ? "" : `${index + 1}/${totalCount} `;
+          emitAll(
+            options.formatLabel
+              ? options.formatLabel(index, totalCount, item.fileName, ev)
+              : `${prefix}${item.fileName} — ${ev.label}`,
+          );
         },
       });
 
@@ -666,7 +519,7 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
       item.syncSummary = hints.syncSummary;
       outcomes[index] = { index, originalName: item.fileName, ok: true, result };
       options.onItemComplete?.(index, item.fileName, result);
-      emitAll();
+      emitAll(totalCount === 1 ? `${item.fileName} ready` : undefined);
     } catch (err) {
       if (isUploadAbortError(err) || batchAbort.signal.aborted || itemAbort.signal.aborted) {
         if (batchAbort.signal.aborted) cancelled = true;
@@ -687,8 +540,7 @@ export async function runPipelinedBatchUpload<TResult = unknown>(
       options.onItemError?.(index, item.fileName, message);
       emitAll();
     } finally {
-      releaseUploadSlot?.();
-      releaseUploadSlot = null;
+      releaseUploadSlot();
       itemSkipMap.delete(item.id);
       itemAbortMap.delete(item.id);
       batchAbort.signal.removeEventListener("abort", onBatchAbort);

@@ -221,7 +221,7 @@ function getStageMeta(item: BatchUploadItemState): {
       };
     case "streaming_live":
       return {
-        label: `Live Stream · ${pct}%`,
+        label: `Compress + Upload · ${pct}%`,
         barClass: "bg-gradient-to-r from-violet-500 via-primary to-cyan-400",
         pillClass: "border-cyan-400/45 bg-cyan-500/15 text-cyan-100",
         pct,
@@ -297,7 +297,7 @@ function ClipStepIndicator({ item }: { item: BatchUploadItemState }) {
       label: "Compress",
       state: compressDone
         ? "done"
-        : item.stage === "optimizing_device"
+        : item.stage === "optimizing_device" || item.stage === "streaming_live"
           ? "active"
           : "pending",
     });

@@ -18,6 +18,7 @@ import {
   appendUploadChunk,
   buildNormalizeArgs,
   createUploadSessionToken,
+  declareUploadSize,
   finalizeUploadSession,
   getUploadSessionStatus,
   getUploadStagingRoot,
@@ -605,6 +606,37 @@ describe("hybrid video upload & optimization pipeline", () => {
       const streamedRes = streamedFin.result as MasterUploadResult;
       const storedBytes = new Uint8Array(readFileSync(resolveLocalMediaPath(streamedRes.masterAudioPath)));
       expect(Buffer.compare(Buffer.from(storedBytes), Buffer.from(wavBytes))).toBe(0);
+    });
+
+    it("accepts a size declared after the first parts of a streaming session", async () => {
+      const wavPath = join(fixturesDir, "declared.wav");
+      runFfmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-ar", "48000", wavPath]);
+      const wavBytes = new Uint8Array(readFileSync(wavPath));
+      const { uploadId } = initUploadSession("user-a", {
+        purpose: "master",
+        fileName: "declared-master.wav",
+        totalSize: null,
+        mimeType: "audio/wav",
+      });
+      const append = (start: number, end: number) =>
+        appendUploadChunk("user-a", uploadId, start, wavBytes.subarray(start, end), {
+          allowOutOfOrder: true,
+        });
+      await append(1024, wavBytes.byteLength);
+
+      expect(() => declareUploadSize("user-a", uploadId, 1024)).toThrow("smaller");
+      expect(declareUploadSize("user-a", uploadId, wavBytes.byteLength)).toEqual({
+        totalSize: wavBytes.byteLength,
+      });
+      expect(() => declareUploadSize("user-a", uploadId, wavBytes.byteLength + 1)).toThrow(
+        "already declared",
+      );
+      await expect(finalizeUploadSession("user-a", uploadId)).rejects.toThrow();
+
+      await append(0, 1024);
+      await expect(finalizeUploadSession("user-a", uploadId)).resolves.toMatchObject({
+        status: "ready",
+      });
     });
 
     it("computes exact acoustic sync via FFT cross-correlation in < 50ms on a 4-minute master x 60s clip", () => {

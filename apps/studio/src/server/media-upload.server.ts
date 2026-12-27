@@ -1306,6 +1306,41 @@ export async function appendUploadChunk(
   };
 }
 
+/**
+ * Sets the size of a session that was opened without one because the file was
+ * still being compressed. Later chunks are bounds-checked against it.
+ */
+export function declareUploadSize(
+  userId: string,
+  uploadId: string,
+  totalSize: number,
+): { totalSize: number } {
+  assertUploadId(uploadId);
+
+  const entry = getOrHydrateActiveSession(userId, uploadId);
+  const meta = entry.meta;
+  if (meta.status !== "uploading") {
+    throw new UploadError(409, "Upload is no longer accepting data");
+  }
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+    throw new UploadError(400, "Invalid file size");
+  }
+  const maxBytes = getMaxUploadBytes(meta.purpose);
+  if (totalSize > maxBytes) {
+    throw new UploadError(413, `Upload exceeds maximum size (${formatUploadBytes(maxBytes)})`);
+  }
+  if (meta.totalSize !== null && meta.totalSize !== totalSize) {
+    throw new UploadError(409, "File size was already declared");
+  }
+  if (totalSize < (getNormalizedRanges(meta).at(-1)?.[1] ?? 0)) {
+    throw new UploadError(400, "File size is smaller than the data already received");
+  }
+
+  meta.totalSize = totalSize;
+  scheduleSessionMetaFlush(entry);
+  return { totalSize };
+}
+
 function replaceExtension(fileName: string, ext: string): string {
   const base = fileName.replace(/\.[^/.]+$/, "");
   return `${base || "clip"}${ext}`;

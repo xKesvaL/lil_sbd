@@ -5,6 +5,7 @@ import { MAX_UPLOAD_CHUNK_BYTES } from "#/lib/upload-policy";
 import {
   abortUploadSession,
   appendUploadChunk,
+  declareUploadSize,
   finalizeUploadSession,
   getUploadSessionStatus,
   uploadErrorToResponse,
@@ -72,6 +73,7 @@ async function readBoundedBody(request: Request, maxBytes: number): Promise<Uint
  * Chunked upload session endpoint.
  * - GET     status + server-side optimization progress
  * - PUT     append one raw binary chunk (`x-chunk-offset`, optional `x-chunk-mode: parallel`, `x-upload-token`)
+ * - PATCH   declare `{ totalSize }` for a session opened while the file was still being compressed
  * - POST    finalize (200 ready, or 202 while FFmpeg optimizes on the server; accepts optional `{ finalTotalSize }`)
  * - DELETE  abort and remove staged data
  */
@@ -118,6 +120,19 @@ export const Route = createFileRoute("/api/socials/uploads/$uploadId")({
           return Response.json(res);
         } catch (err) {
           return uploadErrorToResponse(err, "Chunk upload failed");
+        }
+      },
+
+      PATCH: async ({ request, params }) => {
+        const userId = await requireUserId(request, params.uploadId);
+        if (!userId) return unauthorized();
+        try {
+          const body = (await request.json().catch(() => null)) as { totalSize?: unknown } | null;
+          return Response.json(
+            declareUploadSize(userId, params.uploadId, Number(body?.totalSize)),
+          );
+        } catch (err) {
+          return uploadErrorToResponse(err, "Could not set the file size");
         }
       },
 

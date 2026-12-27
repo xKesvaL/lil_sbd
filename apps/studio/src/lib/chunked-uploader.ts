@@ -11,15 +11,19 @@ import {
 } from "#/lib/background-upload";
 import { LocalFileReadError, readChunkBlobSafely } from "#/lib/file-staging";
 import {
+  type ClientOptimizationOutcome,
   getEstimatedUplinkBps,
   isWebCodecsSupported,
   optimizeVideoInBrowser,
+  pauseUploadMeter,
   probeVideoMetadataFast,
   recordUploadedBytes,
   recordUploadThroughput,
+  replaceExtension,
   shouldOptimizeVideoInBrowser,
   VideoDurationExceededError,
 } from "#/lib/client-video-optimizer";
+import { type ChunkSource, fileChunkSource, StreamingOutput } from "#/lib/streaming-output";
 import {
   DEFAULT_PROXY_CHUNK_CONCURRENCY,
   DEFAULT_S3_CHUNK_CONCURRENCY,
@@ -34,12 +38,15 @@ import {
   ONESHOT_UPLOAD_MAX_BYTES,
   UPLOAD_CHUNK_BYTES,
   type UploadPurpose,
+  VIDEO_PROFILES,
 } from "#/lib/upload-policy";
 import { subscribeLiveUploadEvents } from "#/lib/use-studio-events";
 
 export type UploadStage =
   | "probing"
   | "optimizing_device"
+  /** Compressing on device while the finished parts already upload. */
+  | "streaming_live"
   | "uploading"
   | "optimizing_server"
   | "finalizing";
@@ -63,8 +70,6 @@ export interface UploadProgressEvent {
   transport?: UploadTransportKind;
   /** True while the user can skip on-device transcoding and upload the raw file. */
   canSkipDeviceOptimization: boolean;
-  /** True when streaming fMP4 chunks live while GPU is encoding (legacy, always false). */
-  streamingLive?: boolean;
   /** Live smoothed upload transfer speed in bytes/sec (when uploading). */
   speedBps?: number;
   originalSizeBytes: number;
@@ -83,12 +88,14 @@ export interface UploadMediaOptions {
   file: File;
   purpose: UploadPurpose;
   clientDurationSec?: number;
-  /** Skip client optimization stage (e.g. when already optimized by a batch pipeline stage). */
-  skipClientOptimization?: boolean;
-  /** Hint that the passed file was already optimized on device. */
-  alreadyOptimizedOnDevice?: boolean;
-  /** Original file size before pre-optimization (for accurate progress labels). */
-  originalSizeBytesOverride?: number;
+  /** Lets a batch run one on-device encode at a time. Resolves to the release function. */
+  acquireEncodeSlot?: () => Promise<() => void>;
+  /**
+   * Lets a batch limit how many files send bytes at once. May be called again after
+   * an abandoned stream, so it must hand out at most one slot per file. `encoding`
+   * is true when the upload would start while the file is still being compressed.
+   */
+  waitForUploadSlot?: (info: { encoding: boolean; uploadSizeBytes: number }) => Promise<void>;
   /** Optional cap on parallel proxy chunk workers (used by batch coordinator to share bandwidth). */
   maxChunkConcurrency?: number;
   /** Optional catalog track ID to run zero-RTT inline acoustic sync inside raw upload finalize. */
@@ -132,6 +139,12 @@ const FAST_CHUNK_THRESHOLD_MS = 2_000;
 const SLOW_CHUNK_THRESHOLD_MS = 12_000;
 const MAX_BACKOFF_MS = 30_000;
 const DIRECT_S3_CONCURRENCY = DEFAULT_S3_CHUNK_CONCURRENCY;
+/** Share of a compress-while-uploading progress bar that belongs to compression. */
+const COMPRESSION_PROGRESS_SHARE = 35;
+/** Start of a streamed MP4 that is uploaded last because the muxer rewrites it. */
+const STREAM_HEAD_BYTES = 64 * 1024;
+/** `direct` clips also get their `moov` written into space reserved at the start. */
+const STREAM_HEAD_BYTES_RESERVED_MOOV = 4 * 1024 * 1024;
 const CHECKPOINT_DB_NAME = "studio-upload-checkpoints-v1";
 const CHECKPOINT_STORE_NAME = "checkpoints";
 const CHECKPOINT_TTL_MS = 23 * 60 * 60 * 1000;
@@ -1550,6 +1563,26 @@ async function reconcileRemoteRanges(
   }
 }
 
+type ParallelUploadEmit = (
+  stage: UploadStage,
+  stagePct: number,
+  label: string,
+  extra?: {
+    phaseDetail?: string | null;
+    transport?: UploadTransportKind;
+    uploadSizeBytes?: number;
+    uploadedBytes?: number;
+  },
+) => void;
+
+type ParallelUploadResult =
+  | { handedOff: false }
+  | {
+      handedOff: true;
+      remainingRanges: Array<{ start: number; end: number }>;
+      completedBytes: number;
+    };
+
 /**
  * Adaptive zero-copy parallel foreground proxy chunk uploader (`x-chunk-mode: parallel` + `x-upload-token`).
  *
@@ -1557,12 +1590,13 @@ async function reconcileRemoteRanges(
  * - Dynamically adapts chunk size (2 MB -> 4 -> 8 -> 16 MB on fast links, down to 512 KB on slow links).
  * - Zero-copy `file.slice()` on desktop (safe handle detachment on mobile).
  * - Detects stalled sockets in 18s and retries cleanly with user-visible retry status.
+ * - A source that is still being written keeps idle workers waiting until it is sealed.
  * - Option 1 Mobile/PWA Handoff: if the user switches apps or locks the phone mid-upload,
  *   returns `{ handedOff: true, remainingRanges, completedBytes }` immediately so the caller
  *   can hand ONLY the remaining bytes to OS Background Fetch / zero-copy SW with zero IDB write.
  */
 async function uploadProxyChunksParallel(params: {
-  file: File;
+  source: ChunkSource;
   sessionUrl: string;
   uploadToken: string;
   initialChunkSize: number;
@@ -1570,28 +1604,13 @@ async function uploadProxyChunksParallel(params: {
   maxChunkSize: number;
   concurrency: number;
   allowBackgroundHandoff: boolean;
+  /** Where the upload's own progress starts on the bar, 0..100. */
+  stagePctFloor?: number;
   signal: AbortSignal;
-  emit: (
-    stage: UploadStage,
-    stagePct: number,
-    label: string,
-    extra?: {
-      phaseDetail?: string | null;
-      transport?: UploadTransportKind;
-      uploadSizeBytes?: number;
-      uploadedBytes?: number;
-    },
-  ) => void;
-}): Promise<
-  | { handedOff: false }
-  | {
-      handedOff: true;
-      remainingRanges: Array<{ start: number; end: number }>;
-      completedBytes: number;
-    }
-> {
+  emit: ParallelUploadEmit;
+}): Promise<ParallelUploadResult> {
   const {
-    file,
+    source,
     sessionUrl,
     uploadToken,
     initialChunkSize,
@@ -1599,22 +1618,26 @@ async function uploadProxyChunksParallel(params: {
     maxChunkSize,
     concurrency,
     allowBackgroundHandoff,
+    stagePctFloor = 0,
     signal,
     emit,
   } = params;
 
   const isMobile = isMobileUploadDevice();
   let currentChunkSize = Math.max(minChunkSize, Math.min(initialChunkSize, maxChunkSize));
-  let nextOffset = 0;
   let completedBytes = 0;
   const completedRanges: Array<[number, number]> = [];
-  const retryQueue: Array<{ start: number; end: number }> = [];
   const inFlightLoaded = new Map<number, number>();
   let chunkSeq = 0;
   let lastEmitMs = 0;
   let activeDetail: string | null = null;
+  /** Workers with nothing to send because the source is still being written. */
+  let idleWorkers = 0;
+  let wasSealed = source.isSealed();
+  let firstError: unknown = null;
 
-  // Internal abort controller used ONLY to interrupt foreground XHRs cleanly during mobile/PWA handoff
+  // Internal abort controller used ONLY to interrupt foreground XHRs cleanly during mobile/PWA
+  // handoff, or once another worker has failed for good.
   const handoffController = new AbortController();
   let handedOff = false;
 
@@ -1626,11 +1649,12 @@ async function uploadProxyChunksParallel(params: {
       !allowBackgroundHandoff ||
       handedOff ||
       signal.aborted ||
+      !source.isSealed() ||
       !isDocumentHidden()
     ) {
       return;
     }
-    const remainingBytes = Math.max(0, file.size - completedBytes);
+    const remainingBytes = Math.max(0, source.size() - completedBytes);
     // Only hand off if meaningful bytes remain (> 2 MB); tiny tail finishes faster directly
     if (remainingBytes > 2 * 1024 * 1024) {
       handedOff = true;
@@ -1642,6 +1666,12 @@ async function uploadProxyChunksParallel(params: {
     document.addEventListener("visibilitychange", onVisibilityHandoff);
   }
 
+  const toStagePct = (loadedBytes: number) => {
+    const fraction = loadedBytes / Math.max(1, source.size());
+    // Keep uploading capped at 99% until server acknowledges final chunk and transitions to finalizing/syncing
+    return Math.min(99, Math.round(stagePctFloor + (100 - stagePctFloor) * fraction));
+  };
+
   const reportProgress = (force = false, detailOverride?: string | null) => {
     if (detailOverride !== undefined) activeDetail = detailOverride;
     const now = Date.now();
@@ -1649,35 +1679,35 @@ async function uploadProxyChunksParallel(params: {
     lastEmitMs = now;
     let activeLoaded = 0;
     for (const v of inFlightLoaded.values()) activeLoaded += v;
-    const totalLoaded = Math.min(file.size, completedBytes + activeLoaded);
-    // Keep uploading capped at 99% until server acknowledges final chunk and transitions to finalizing/syncing
-    const pct = Math.min(99, Math.round((totalLoaded / file.size) * 100));
+    const totalLoaded = Math.min(source.size(), completedBytes + activeLoaded);
+    const pct = toStagePct(totalLoaded);
     emit("uploading", pct, `Uploading (${pct}%)...`, {
       phaseDetail: activeDetail,
       transport: "parallel_xhr",
-      uploadSizeBytes: file.size,
+      uploadSizeBytes: source.size(),
       uploadedBytes: totalLoaded,
     });
-  };
-
-  const claimNextRange = (): { start: number; end: number; id: number } | null => {
-    const retried = retryQueue.shift();
-    if (retried) {
-      return { ...retried, id: ++chunkSeq };
-    }
-    if (nextOffset >= file.size) return null;
-    const start = nextOffset;
-    const end = Math.min(file.size, start + currentChunkSize);
-    nextOffset = end;
-    return { start, end, id: ++chunkSeq };
   };
 
   const worker = async () => {
     while (true) {
       if (signal.aborted) throw makeAbortError();
-      if (handedOff) return;
-      const spec = claimNextRange();
-      if (!spec) break;
+      if (!wasSealed && source.isSealed()) {
+        wasSealed = true;
+        // The app may have been backgrounded while the file was still being written.
+        onVisibilityHandoff();
+      }
+      if (handedOff || firstError) return;
+      const range = source.claim(currentChunkSize);
+      if (!range) {
+        if (source.isSealed()) break;
+        idleWorkers++;
+        pauseUploadMeter();
+        await source.waitForData(handoffController.signal);
+        idleWorkers--;
+        continue;
+      }
+      const spec = { ...range, id: ++chunkSeq };
       let attempt = 0;
 
       while (true) {
@@ -1687,26 +1717,25 @@ async function uploadProxyChunksParallel(params: {
         // Only pause on mobile when background handoff isn't taking over; desktop tabs keep uploading at 100% speed!
         if (isMobile && !allowBackgroundHandoff) {
           await waitForPageVisible(handoffController.signal, () => {
-            const pct = Math.min(99, Math.round((completedBytes / file.size) * 100));
-            emit("uploading", pct, "Paused in background — resumes automatically...", {
+            const label = "Paused in background — resumes automatically...";
+            emit("uploading", toStagePct(completedBytes), label, {
               phaseDetail: "Paused while app is in background",
               transport: "parallel_xhr",
-              uploadSizeBytes: file.size,
+              uploadSizeBytes: source.size(),
               uploadedBytes: completedBytes,
             });
           });
         }
         await waitForOnline(handoffController.signal, () => {
-          const pct = Math.min(99, Math.round((completedBytes / file.size) * 100));
-          emit("uploading", pct, "Offline — waiting for connection...", {
+          emit("uploading", toStagePct(completedBytes), "Offline — waiting for connection...", {
             phaseDetail: "Waiting for internet connection...",
             transport: "parallel_xhr",
-            uploadSizeBytes: file.size,
+            uploadSizeBytes: source.size(),
             uploadedBytes: completedBytes,
           });
         });
 
-        const rawSlice = file.slice(spec.start, spec.end);
+        const rawSlice = source.slice(spec.start, spec.end);
         // Zero-copy File.slice() on desktop; safe detached memory Blob on mobile to prevent ERR_UPLOAD_FILE_CHANGED
         const blob = isMobile ? await readChunkBlobSafely(rawSlice) : rawSlice;
         const wasFullChunk = blob.size >= currentChunkSize;
@@ -1721,7 +1750,12 @@ async function uploadProxyChunksParallel(params: {
             blob,
             handoffController.signal,
             (loaded) => {
-              recordUploadedBytes(loaded - (inFlightLoaded.get(spec.id) ?? 0));
+              // Waiting on the encoder leaves the uplink partly idle, which would read as slow.
+              if (source.isSealed() || idleWorkers === 0) {
+                recordUploadedBytes(loaded - (inFlightLoaded.get(spec.id) ?? 0));
+              } else {
+                pauseUploadMeter();
+              }
               inFlightLoaded.set(spec.id, loaded);
               reportProgress(false, null);
             },
@@ -1741,7 +1775,7 @@ async function uploadProxyChunksParallel(params: {
             );
             inFlightLoaded.delete(spec.id);
             completedRanges.push([spec.start, spec.end]);
-            completedBytes = Math.min(file.size, completedBytes + blob.size);
+            completedBytes = Math.min(source.size(), completedBytes + blob.size);
             reportProgress(true, null);
             break;
           }
@@ -1776,7 +1810,7 @@ async function uploadProxyChunksParallel(params: {
           remoteRanges.some(([s, e]) => s <= spec.start && e >= spec.end)
         ) {
           completedRanges.push([spec.start, spec.end]);
-          completedBytes = Math.min(file.size, completedBytes + (spec.end - spec.start));
+          completedBytes = Math.min(source.size(), completedBytes + (spec.end - spec.start));
           reportProgress(true, null);
           break;
         }
@@ -1801,14 +1835,26 @@ async function uploadProxyChunksParallel(params: {
   };
 
   try {
-    const initialChunksEst = Math.max(1, Math.ceil(file.size / Math.max(1, initialChunkSize)));
-    const workerCount = Math.min(concurrency, initialChunksEst);
-    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    // A file that is still growing has no chunk count yet, so keep every worker available.
+    const workerCount = source.isSealed()
+      ? Math.min(concurrency, Math.max(1, Math.ceil(source.size() / Math.max(1, initialChunkSize))))
+      : concurrency;
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        try {
+          await worker();
+        } catch (err) {
+          firstError ??= err;
+          handoffController.abort();
+          throw firstError;
+        }
+      }),
+    );
 
     if (handedOff && !signal.aborted) {
       return {
         handedOff: true,
-        remainingRanges: computeRemainingRanges(completedRanges, file.size),
+        remainingRanges: computeRemainingRanges(completedRanges, source.size()),
         completedBytes,
       };
     }
@@ -1821,13 +1867,236 @@ async function uploadProxyChunksParallel(params: {
   }
 }
 
+interface ProxyUploadSession {
+  uploadId: string;
+  uploadToken: string | null;
+  chunkSize: number;
+  minChunkSize: number;
+  maxChunkSize: number;
+}
+
+const sessionUrlFor = (uploadId: string) =>
+  `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
+
+async function openProxyUploadSession(
+  request: Record<string, unknown>,
+  signal: AbortSignal,
+  onStatus?: (label: string, phaseDetail: string) => void,
+): Promise<ProxyUploadSession> {
+  const initResponse = await fetchJsonWithRetry<{
+    uploadId?: string;
+    uploadToken?: string;
+    chunkSize?: number;
+    minChunkSize?: number;
+    maxChunkSize?: number;
+    error?: string;
+  }>(
+    "/api/socials/uploads/init",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    },
+    {
+      signal,
+      maxRetries: MAX_INIT_RETRIES,
+      timeoutMs: 30_000,
+      fallbackError: "Could not start upload",
+      onRetry: (attempt, maxRetries, reason) => {
+        if (attempt === 1 && reason.status === null) return;
+        const label =
+          reason.status === 429
+            ? `Server busy (429) — retrying (${attempt}/${maxRetries})...`
+            : reason.status && reason.status >= 500
+              ? `Server hiccup (${reason.status}) — retrying (${attempt}/${maxRetries})...`
+              : `Reconnecting — starting upload (${attempt}/${maxRetries})...`;
+        onStatus?.(label, label);
+      },
+      onOffline: () => {
+        onStatus?.("Offline — waiting for connection...", "Waiting for internet connection...");
+      },
+    },
+  );
+
+  const initJson = initResponse.body;
+  if (!initResponse.ok || !initJson.uploadId) {
+    throw new Error(initJson.error || `Could not start upload (${initResponse.status})`);
+  }
+
+  const minChunkSize =
+    typeof initJson.minChunkSize === "number" && initJson.minChunkSize > 0
+      ? initJson.minChunkSize
+      : MIN_UPLOAD_CHUNK_BYTES;
+  const serverMaxChunk =
+    typeof initJson.maxChunkSize === "number" && initJson.maxChunkSize > 0
+      ? initJson.maxChunkSize
+      : MAX_ADAPTIVE_CHUNK_BYTES;
+  const maxChunkSize = Math.max(minChunkSize, Math.min(serverMaxChunk, MAX_ADAPTIVE_CHUNK_BYTES));
+  const initialChunkSize =
+    typeof initJson.chunkSize === "number" && initJson.chunkSize > 0
+      ? initJson.chunkSize
+      : UPLOAD_CHUNK_BYTES;
+
+  return {
+    uploadId: initJson.uploadId,
+    uploadToken: typeof initJson.uploadToken === "string" ? initJson.uploadToken : null,
+    chunkSize: Math.max(minChunkSize, Math.min(initialChunkSize, maxChunkSize)),
+    minChunkSize,
+    maxChunkSize,
+  };
+}
+
+interface LiveUpload {
+  output: StreamingOutput;
+  /** True once a session is being opened, so there is something to finish. */
+  isCommitted: () => boolean;
+  hasFailed: () => boolean;
+  session: Promise<ProxyUploadSession | null>;
+  result: Promise<ParallelUploadResult | null>;
+  /** Stops sending and deletes whatever reached the server. */
+  abandon: () => void;
+}
+
+/**
+ * Uploads a clip while it is still being compressed. The session is only opened
+ * once there are bytes to send, and gets its size when the encoder finishes.
+ */
+function startLiveUpload(params: {
+  output: StreamingOutput;
+  request: Record<string, unknown>;
+  concurrency: number;
+  allowBackgroundHandoff: boolean;
+  signal: AbortSignal;
+  waitForUploadSlot?: () => Promise<void>;
+  emit: ParallelUploadEmit;
+}): LiveUpload {
+  const { output } = params;
+  const abort = new AbortController();
+  const onCancel = () => abort.abort();
+  params.signal.addEventListener("abort", onCancel, { once: true });
+  let committed = false;
+  let failed = false;
+
+  const session = (async () => {
+    await output.waitForData(abort.signal);
+    if (abort.signal.aborted) return null;
+    await params.waitForUploadSlot?.();
+    if (abort.signal.aborted) return null;
+    committed = true;
+    // Not tied to `abort`, so an abandoned session is still known and can be deleted.
+    return openProxyUploadSession(params.request, params.signal);
+  })();
+
+  const result = session.then((opened) => {
+    if (!opened?.uploadToken || abort.signal.aborted) return null;
+    return uploadProxyChunksParallel({
+      source: output,
+      sessionUrl: sessionUrlFor(opened.uploadId),
+      uploadToken: opened.uploadToken,
+      initialChunkSize: opened.chunkSize,
+      minChunkSize: opened.minChunkSize,
+      maxChunkSize: opened.maxChunkSize,
+      concurrency: params.concurrency,
+      allowBackgroundHandoff: params.allowBackgroundHandoff,
+      stagePctFloor: COMPRESSION_PROGRESS_SHARE,
+      signal: abort.signal,
+      emit: params.emit,
+    });
+  });
+  // Errors surface when `result` is awaited; until then they only mark the stream unusable.
+  result.catch(() => {
+    failed = true;
+  });
+
+  return {
+    output,
+    isCommitted: () => committed,
+    hasFailed: () => failed,
+    session,
+    result,
+    abandon: () => {
+      params.signal.removeEventListener("abort", onCancel);
+      abort.abort();
+      session.then(
+        (opened) => opened && abortRemoteSession(opened.uploadId, opened.uploadToken),
+        () => {},
+      );
+    },
+  };
+}
+
+/**
+ * Declares the final size so the stream can send its last bytes. Returns `null`
+ * when the streamed data cannot be used and the upload has to start over.
+ */
+async function sealLiveUpload(
+  live: LiveUpload,
+  totalSize: number,
+  signal: AbortSignal,
+): Promise<ProxyUploadSession | null> {
+  if (!live.isCommitted() || !live.output.canFinish(totalSize)) return null;
+  try {
+    const session = await live.session;
+    if (!session?.uploadToken || live.hasFailed()) return null;
+    const res = await fetchJsonWithRetry<{ error?: string }>(
+      sessionUrlFor(session.uploadId),
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", "x-upload-token": session.uploadToken },
+        body: JSON.stringify({ totalSize }),
+      },
+      {
+        signal,
+        maxRetries: MAX_INIT_RETRIES,
+        timeoutMs: 30_000,
+        fallbackError: "Could not finish upload",
+      },
+    );
+    if (!res.ok) return null;
+    live.output.finish(totalSize);
+    return session;
+  } catch {
+    if (signal.aborted) throw makeAbortError();
+    return null;
+  }
+}
+
+/** Rejects as soon as `signal` aborts, handing a value that arrives later to `onLate`. */
+function untilAborted<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  onLate?: (value: T) => void,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let abandoned = false;
+    const onAbort = () => {
+      abandoned = true;
+      reject(makeAbortError());
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (abandoned) onLate?.(value);
+        else resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 /**
  * Unified hybrid media uploader for Raw Clips, B-Roll Vault, Direct Upload,
  * and Master Audio.
  *
  * 1. Instant Mediabunny header probe (~15ms on dedicated Probe Worker) + guardrails
  * 2. Hardware-only Web Worker GPU compression, stopped by the watchdog once it no longer
- *    beats uploading the original (judged per clip, nothing remembered)
+ *    beats uploading the original (judged per clip, nothing remembered). On local proxy
+ *    storage the output uploads while it is still being encoded.
  * 3. Zero-copy 6-way adaptive parallel foreground XHR (or 1-shot atomic <= 16 MB, or Direct R2/S3)
  *    with Option 1 zero-copy mobile/PWA background handoff on `visibilitychange: hidden`
  * 4. Instant finalize + 45s-capped inline acoustic sync + deferred background server FFmpeg
@@ -1836,7 +2105,6 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
   options: UploadMediaOptions,
 ): Promise<TResult> {
   const { file, purpose, onProgress, onController } = options;
-  const reportedOriginalSize = options.originalSizeBytesOverride ?? file.size;
 
   if (!hasAllowedExtension(file.name, purpose)) {
     throw new Error(
@@ -1859,6 +2127,8 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
   const skipController = new AbortController();
   let uploadId: string | null = null;
   let uploadToken: string | null = null;
+  let live: LiveUpload | null = null;
+  let streamed: ProxyUploadSession | null = null;
   const releaseWakeLock = acquireUploadWakeLock();
 
   let lastHiddenAtMs = isDocumentHidden() ? Date.now() : 0;
@@ -1904,7 +2174,6 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     label: string,
     extra?: {
       canSkipDeviceOptimization?: boolean;
-      streamingLive?: boolean;
       phaseDetail?: string | null;
       transport?: UploadTransportKind;
       uploadSizeBytes?: number;
@@ -1912,8 +2181,9 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     },
   ) => {
     const uploadedBytes = extra?.uploadedBytes ?? 0;
+    const sending = stage === "uploading" || stage === "streaming_live";
     const now = Date.now();
-    if (stage === "uploading" && uploadedBytes > lastSpeedSampleBytes) {
+    if (sending && uploadedBytes > lastSpeedSampleBytes) {
       if (lastSpeedSampleMs > 0) {
         const dtSec = (now - lastSpeedSampleMs) / 1000;
         if (dtSec >= 0.15) {
@@ -1932,12 +2202,11 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       stage,
       stagePct: Math.max(0, Math.min(100, Math.round(stagePct))),
       label,
-      phaseDetail: extra?.phaseDetail !== undefined ? extra.phaseDetail : persistentPhaseNote,
+      phaseDetail: extra?.phaseDetail ?? persistentPhaseNote,
       transport: extra?.transport,
       canSkipDeviceOptimization: extra?.canSkipDeviceOptimization ?? false,
-      streamingLive: false,
-      speedBps: stage === "uploading" ? smoothedSpeedBps : 0,
-      originalSizeBytes: reportedOriginalSize,
+      speedBps: sending ? smoothedSpeedBps : 0,
+      originalSizeBytes: file.size,
       uploadSizeBytes: extra?.uploadSizeBytes ?? file.size,
       uploadedBytes,
     });
@@ -1952,7 +2221,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
 
   try {
     let uploadFile = file;
-    let optimizedOnDevice = Boolean(options.alreadyOptimizedOnDevice);
+    let optimizedOnDevice = false;
     let clientDurationSec: number | undefined =
       options.clientDurationSec &&
       Number.isFinite(options.clientDurationSec) &&
@@ -1964,8 +2233,28 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
       1,
       Math.min(6, options.maxChunkConcurrency ?? DEFAULT_PROXY_CHUNK_CONCURRENCY),
     );
+    const allowBackgroundHandoff =
+      (isMobileUploadDevice() || isStandalonePwa()) &&
+      (canHandOffToBackgroundFetch() ||
+        (typeof navigator !== "undefined" && "serviceWorker" in navigator));
 
-    if (isVideoPurpose(purpose) && !options.skipClientOptimization) {
+    const sessionRequest = (
+      fileName: string,
+      totalSize: number | null,
+      mimeType: string,
+      optimized: boolean,
+    ) => ({
+      purpose,
+      fileName,
+      totalSize,
+      mimeType,
+      clientDurationSec: clientDurationSec ?? null,
+      optimizedOnDevice: optimized,
+      ...(purpose === "raw" && options.syncTrackId ? { syncTrackId: options.syncTrackId } : {}),
+      ...(purpose === "vault" && options.vault ? { vault: options.vault } : {}),
+    });
+
+    if (isVideoPurpose(purpose)) {
       emit("probing", 0, "Checking video...");
       const meta = await probeVideoMetadataFast(file);
       if (cancelController.signal.aborted) throw makeAbortError();
@@ -1977,172 +2266,223 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         throw new VideoDurationExceededError(clientDurationSec ?? MAX_VIDEO_DURATION_SEC + 1);
       }
 
-      const estimatedUplinkBps = getEstimatedUplinkBps();
-      const shouldOptimize =
+      let uplinkBps = getEstimatedUplinkBps();
+      let shouldOptimize =
         !skipController.signal.aborted &&
         isWebCodecsSupported() &&
-        shouldOptimizeVideoInBrowser(meta, file.size, purpose, estimatedUplinkBps);
+        shouldOptimizeVideoInBrowser(meta, file.size, purpose, uplinkBps);
 
-      if (shouldOptimize && !skipController.signal.aborted) {
-        emit("optimizing_device", 0, "Compressing on GPU (0%)...", {
-          canSkipDeviceOptimization: true,
-        });
+      let releaseEncodeSlot: (() => void) | undefined;
+      if (shouldOptimize && options.acquireEncodeSlot) {
+        releaseEncodeSlot = await untilAborted(
+          options.acquireEncodeSlot(),
+          cancelController.signal,
+          (release) => release(),
+        );
+        // Uploads that ran while this clip was queued may have updated the speed estimate.
+        uplinkBps = getEstimatedUplinkBps();
+        shouldOptimize = shouldOptimizeVideoInBrowser(meta, file.size, purpose, uplinkBps);
+        if (!shouldOptimize) {
+          persistentPhaseNote = "Fast upload (server will optimize in background)";
+        }
+      }
 
-        const optController = new AbortController();
-        const abortOpt = () => optController.abort();
-        cancelController.signal.addEventListener("abort", abortOpt, { once: true });
-        skipController.signal.addEventListener("abort", abortOpt, { once: true });
+      const optController = new AbortController();
+      const abortOpt = () => optController.abort();
+      cancelController.signal.addEventListener("abort", abortOpt, { once: true });
+      skipController.signal.addEventListener("abort", abortOpt, { once: true });
 
-        try {
-          const outcome = await optimizeVideoInBrowser(file, purpose, {
-            signal: optController.signal,
-            uplinkBps: estimatedUplinkBps,
-            onProgress: (pct) => {
-              emit("optimizing_device", pct, `Compressing on GPU (${pct}%)...`, {
-                canSkipDeviceOptimization: true,
+      let outcome: ClientOptimizationOutcome | null = null;
+      let liveBytes = 0;
+      try {
+        if (shouldOptimize && !skipController.signal.aborted) {
+          let encodePct = 0;
+          let encoding = true;
+          let liveDetail: string | null = null;
+          const profile = VIDEO_PROFILES[purpose];
+          const targetBytes =
+            ((clientDurationSec ?? 0) * (profile.targetVideoBitrate + profile.audioBitrate)) / 8;
+
+          const emitCompressing = () => {
+            if (!live || liveBytes === 0) {
+              emit("optimizing_device", encodePct, `Compressing on GPU (${encodePct}%)...`, {
+                canSkipDeviceOptimization: encoding,
               });
+              return;
+            }
+            const written = live.output.size();
+            const projectedBytes = Math.max(
+              liveBytes,
+              encodePct > 5 ? (written * 100) / encodePct : Math.max(written, targetBytes),
+            );
+            const pct = Math.round(
+              (encodePct * COMPRESSION_PROGRESS_SHARE) / 100 +
+                (liveBytes / projectedBytes) * (100 - COMPRESSION_PROGRESS_SHARE),
+            );
+            emit("streaming_live", pct, `Compressing & uploading (${pct}%)...`, {
+              canSkipDeviceOptimization: encoding,
+              phaseDetail: liveDetail,
+              transport: "parallel_xhr",
+              uploadSizeBytes: Math.round(projectedBytes),
+              uploadedBytes: liveBytes,
+            });
+          };
+
+          // Local proxy storage accepts ranges before the size is known; S3 does not.
+          if (cachedServerStrategy?.strategy === "proxy_chunked" && proxyConcurrency > 1) {
+            const { waitForUploadSlot } = options;
+            live = startLiveUpload({
+              output: new StreamingOutput(
+                purpose === "direct" ? STREAM_HEAD_BYTES_RESERVED_MOOV : STREAM_HEAD_BYTES,
+              ),
+              request: sessionRequest(replaceExtension(file.name, ".mp4"), null, "video/mp4", true),
+              concurrency: proxyConcurrency,
+              allowBackgroundHandoff,
+              signal: cancelController.signal,
+              waitForUploadSlot:
+                waitForUploadSlot &&
+                (() => waitForUploadSlot({ encoding: true, uploadSizeBytes: file.size })),
+              emit: (stage, stagePct, label, extra) => {
+                if (streamed) {
+                  emit(stage, stagePct, label, extra);
+                } else if (live) {
+                  liveBytes = extra?.uploadedBytes ?? liveBytes;
+                  liveDetail = extra?.phaseDetail ?? null;
+                  emitCompressing();
+                }
+              },
+            });
+          }
+
+          emitCompressing();
+          outcome = await optimizeVideoInBrowser(file, purpose, {
+            signal: optController.signal,
+            uplinkBps,
+            sink: live?.output,
+            onProgress: (pct) => {
+              encodePct = pct;
+              emitCompressing();
             },
           });
+          encoding = false;
+        }
+      } finally {
+        releaseEncodeSlot?.();
+        cancelController.signal.removeEventListener("abort", abortOpt);
+        skipController.signal.removeEventListener("abort", abortOpt);
+      }
 
-          if (cancelController.signal.aborted) throw makeAbortError();
-          if (outcome.durationSec && !clientDurationSec) {
-            clientDurationSec = outcome.durationSec;
-          }
-          if (outcome.optimized) {
-            uploadFile = outcome.file;
-            optimizedOnDevice = true;
-          } else if (outcome.reason === "too_slow") {
-            persistentPhaseNote = "Fast upload (skipped slow compression — server will optimize)";
-          }
-        } finally {
-          cancelController.signal.removeEventListener("abort", abortOpt);
-          skipController.signal.removeEventListener("abort", abortOpt);
+      if (cancelController.signal.aborted) throw makeAbortError();
+      if (outcome?.durationSec && !clientDurationSec) {
+        clientDurationSec = outcome.durationSec;
+      }
+      if (outcome?.optimized) {
+        uploadFile = outcome.file;
+        optimizedOnDevice = true;
+      } else if (outcome?.reason === "too_slow") {
+        persistentPhaseNote = "Fast upload (skipped slow compression — server will optimize)";
+      }
+
+      if (live) {
+        streamed = outcome?.optimized
+          ? await sealLiveUpload(live, uploadFile.size, cancelController.signal)
+          : null;
+        if (streamed) {
+          uploadId = streamed.uploadId;
+          uploadToken = streamed.uploadToken;
+          const pct = Math.min(
+            99,
+            Math.round(
+              COMPRESSION_PROGRESS_SHARE +
+                (liveBytes / uploadFile.size) * (100 - COMPRESSION_PROGRESS_SHARE),
+            ),
+          );
+          emit("uploading", pct, `Uploading (${pct}%)...`, {
+            transport: "parallel_xhr",
+            uploadSizeBytes: uploadFile.size,
+            uploadedBytes: liveBytes,
+          });
+        } else {
+          live.abandon();
+          live = null;
+          lastSpeedSampleMs = 0;
+          lastSpeedSampleBytes = 0;
+          smoothedSpeedBps = 0;
         }
       }
     }
 
     if (cancelController.signal.aborted) throw makeAbortError();
 
-    emit("uploading", 0, `Uploading (${formatUploadBytes(uploadFile.size)})...`, {
-      uploadSizeBytes: uploadFile.size,
-      uploadedBytes: 0,
-      transport: "parallel_xhr",
-    });
+    if (!streamed) {
+      await untilAborted(
+        options.waitForUploadSlot?.({ encoding: false, uploadSizeBytes: uploadFile.size }) ??
+          Promise.resolve(),
+        cancelController.signal,
+      );
 
-    // 1A. Direct-to-R2/S3 Upload (skips instantly with 0 RTT when local NVMe strategy is cached/primed!)
-    const directAttempt = await tryDirectS3MultipartUpload<TResult>({
-      file: uploadFile,
-      originalSizeBytes: reportedOriginalSize,
-      purpose,
-      clientDurationSec,
-      vault: options.vault,
-      signal: cancelController.signal,
-      onBytesUploaded: notifyBytesUploaded,
-      emit,
-    });
-    if (directAttempt.handled) {
-      notifyBytesUploaded();
-      return directAttempt.result;
-    }
+      emit("uploading", 0, `Uploading (${formatUploadBytes(uploadFile.size)})...`, {
+        uploadSizeBytes: uploadFile.size,
+        uploadedBytes: 0,
+        transport: "parallel_xhr",
+      });
 
-    // 1B. Single-Request Atomic Fast Path for <= 16 MB Proxy Uploads (1 HTTP RTT!)
-    if (uploadFile.size <= ONESHOT_UPLOAD_MAX_BYTES) {
-      const oneShot = await tryOneShotProxyUpload<TResult>({
+      // 1A. Direct-to-R2/S3 Upload (skips instantly with 0 RTT when local NVMe strategy is cached/primed!)
+      const directAttempt = await tryDirectS3MultipartUpload<TResult>({
         file: uploadFile,
+        originalSizeBytes: file.size,
         purpose,
         clientDurationSec,
-        optimizedOnDevice,
-        syncTrackId: options.syncTrackId,
         vault: options.vault,
         signal: cancelController.signal,
         onBytesUploaded: notifyBytesUploaded,
         emit,
       });
-      if (oneShot.handled) {
+      if (directAttempt.handled) {
         notifyBytesUploaded();
-        return oneShot.result;
+        return directAttempt.result;
+      }
+
+      // 1B. Single-Request Atomic Fast Path for <= 16 MB Proxy Uploads (1 HTTP RTT!)
+      if (uploadFile.size <= ONESHOT_UPLOAD_MAX_BYTES) {
+        const oneShot = await tryOneShotProxyUpload<TResult>({
+          file: uploadFile,
+          purpose,
+          clientDurationSec,
+          optimizedOnDevice,
+          syncTrackId: options.syncTrackId,
+          vault: options.vault,
+          signal: cancelController.signal,
+          onBytesUploaded: notifyBytesUploaded,
+          emit,
+        });
+        if (oneShot.handled) {
+          notifyBytesUploaded();
+          return oneShot.result;
+        }
       }
     }
 
-    // 1C. Proxy Chunked Session Init
-    const initResponse = await fetchJsonWithRetry<{
-      uploadId?: string;
-      uploadToken?: string;
-      chunkSize?: number;
-      minChunkSize?: number;
-      maxChunkSize?: number;
-      error?: string;
-    }>(
-      "/api/socials/uploads/init",
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          purpose,
-          fileName: uploadFile.name,
-          totalSize: uploadFile.size,
-          mimeType: uploadFile.type,
-          clientDurationSec: clientDurationSec ?? null,
-          optimizedOnDevice,
-          ...(purpose === "raw" && options.syncTrackId ? { syncTrackId: options.syncTrackId } : {}),
-          ...(purpose === "vault" && options.vault ? { vault: options.vault } : {}),
-        }),
-      },
-      {
-        signal: cancelController.signal,
-        maxRetries: MAX_INIT_RETRIES,
-        timeoutMs: 30_000,
-        fallbackError: "Could not start upload",
-        onRetry: (attempt, maxRetries, reason) => {
-          if (attempt === 1 && reason.status === null) return;
-          const label =
-            reason.status === 429
-              ? `Server busy (429) — retrying (${attempt}/${maxRetries})...`
-              : reason.status && reason.status >= 500
-                ? `Server hiccup (${reason.status}) — retrying (${attempt}/${maxRetries})...`
-                : `Reconnecting — starting upload (${attempt}/${maxRetries})...`;
+    // 1C. Proxy Chunked Session Init (a streamed upload already has its session)
+    const session =
+      streamed ??
+      (await openProxyUploadSession(
+        sessionRequest(uploadFile.name, uploadFile.size, uploadFile.type, optimizedOnDevice),
+        cancelController.signal,
+        (label, phaseDetail) => {
           emit("uploading", 0, label, {
-            phaseDetail: label,
+            phaseDetail,
             uploadSizeBytes: uploadFile.size,
             uploadedBytes: 0,
           });
         },
-        onOffline: () => {
-          emit("uploading", 0, "Offline — waiting for connection...", {
-            phaseDetail: "Waiting for internet connection...",
-            uploadSizeBytes: uploadFile.size,
-            uploadedBytes: 0,
-          });
-        },
-      },
-    );
+      ));
 
-    const initJson = initResponse.body;
-    if (!initResponse.ok || !initJson.uploadId) {
-      throw new Error(initJson.error || `Could not start upload (${initResponse.status})`);
-    }
-
-    uploadId = initJson.uploadId;
-    uploadToken = typeof initJson.uploadToken === "string" ? initJson.uploadToken : null;
-    const minChunkSize =
-      typeof initJson.minChunkSize === "number" && initJson.minChunkSize > 0
-        ? initJson.minChunkSize
-        : MIN_UPLOAD_CHUNK_BYTES;
-    const serverMaxChunk =
-      typeof initJson.maxChunkSize === "number" && initJson.maxChunkSize > 0
-        ? initJson.maxChunkSize
-        : MAX_ADAPTIVE_CHUNK_BYTES;
-    const maxAdaptiveChunkSize = Math.max(
-      minChunkSize,
-      Math.min(serverMaxChunk, MAX_ADAPTIVE_CHUNK_BYTES),
-    );
-    const initialChunkSize =
-      typeof initJson.chunkSize === "number" && initJson.chunkSize > 0
-        ? initJson.chunkSize
-        : UPLOAD_CHUNK_BYTES;
-    let currentChunkSize = Math.max(minChunkSize, Math.min(initialChunkSize, maxAdaptiveChunkSize));
-
-    const sessionUrl = `/api/socials/uploads/${encodeURIComponent(uploadId)}`;
+    uploadId = session.uploadId;
+    uploadToken = session.uploadToken;
+    const { minChunkSize, maxChunkSize: maxAdaptiveChunkSize } = session;
+    let currentChunkSize = session.chunkSize;
+    const sessionUrl = sessionUrlFor(uploadId);
 
     const emitFromBackgroundSnapshot = (snap: BackgroundUploadJobSnapshot) => {
       const mappedStage: UploadStage =
@@ -2168,24 +2508,22 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     // PRIMARY FAST PATH: Zero-copy adaptive parallel foreground XHR (6 concurrent streams, 60fps byte progress).
     // On mobile/installed PWA, automatically hands remaining byte ranges to OS Background Fetch / zero-copy SW
     // ONLY if the user backgrounds the app or locks the phone screen mid-upload!
-    if (uploadToken && proxyConcurrency > 1 && uploadFile.size > currentChunkSize) {
-      const allowBackgroundHandoff =
-        (isMobileUploadDevice() || isStandalonePwa()) &&
-        (canHandOffToBackgroundFetch() ||
-          (typeof navigator !== "undefined" && "serviceWorker" in navigator));
-
-      const parallelResult = await uploadProxyChunksParallel({
-        file: uploadFile,
-        sessionUrl,
-        uploadToken,
-        initialChunkSize: currentChunkSize,
-        minChunkSize,
-        maxChunkSize: maxAdaptiveChunkSize,
-        concurrency: proxyConcurrency,
-        allowBackgroundHandoff,
-        signal: cancelController.signal,
-        emit,
-      });
+    if (uploadToken && (streamed || (proxyConcurrency > 1 && uploadFile.size > currentChunkSize))) {
+      const parallelResult = streamed
+        ? await live!.result
+        : await uploadProxyChunksParallel({
+            source: fileChunkSource(uploadFile),
+            sessionUrl,
+            uploadToken,
+            initialChunkSize: currentChunkSize,
+            minChunkSize,
+            maxChunkSize: maxAdaptiveChunkSize,
+            concurrency: proxyConcurrency,
+            allowBackgroundHandoff,
+            signal: cancelController.signal,
+            emit,
+          });
+      if (!parallelResult) throw makeAbortError();
 
       if (parallelResult.handedOff && parallelResult.remainingRanges.length > 0) {
         // Option 1: Zero-copy OS Background Fetch handoff for remaining ranges ONLY (no IDB blob write!)
@@ -2195,7 +2533,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         if (canHandOffToBackgroundFetch()) {
           handedOffResult = await tryRunBackgroundFetchProxyUpload<TResult>({
             file: uploadFile,
-            originalSizeBytes: reportedOriginalSize,
+            originalSizeBytes: file.size,
             purpose,
             uploadId,
             uploadToken,
@@ -2212,7 +2550,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
         if (!handedOffResult.handled) {
           handedOffResult = await tryHandOffProxyUploadToServiceWorker<TResult>({
             file: uploadFile,
-            originalSizeBytes: reportedOriginalSize,
+            originalSizeBytes: file.size,
             purpose,
             uploadId,
             uploadToken,
@@ -2576,6 +2914,7 @@ export async function uploadMediaWithOptimization<TResult = unknown>(
     uploadId = null;
     return result;
   } catch (err) {
+    if (live && !streamed) live.abandon();
     if (uploadId && (isUploadAbortError(err) || cancelController.signal.aborted)) {
       abortRemoteSession(uploadId, uploadToken);
     }

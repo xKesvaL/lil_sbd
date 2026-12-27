@@ -41,8 +41,10 @@ export interface EncodeWatchdog {
 }
 
 /**
- * Calls `onTooSlow` once when finishing the encode would take longer than the
- * upload time it saves, or when the encoder stops making progress.
+ * Calls `onTooSlow` once when compressing no longer pays off, or when the encoder
+ * stops making progress. Encoding first and uploading after, it pays off while the
+ * remaining work is shorter than the upload time it saves. `overlapped` with the
+ * upload, the encoder only has to finish before the original could have.
  */
 export function createEncodeWatchdog(options: {
   fileSizeBytes: number;
@@ -50,6 +52,7 @@ export function createEncodeWatchdog(options: {
   purpose: VideoUploadPurpose;
   uplinkBps: number | null | undefined;
   hidden?: boolean;
+  overlapped?: boolean;
   onTooSlow: () => void;
 }): EncodeWatchdog {
   let hidden = false;
@@ -113,7 +116,12 @@ export function createEncodeWatchdog(options: {
       // Time already spent is gone either way; only the remaining work is compared.
       const remainingSec =
         (elapsedMs / 1000) * ((1 - fraction) / (fraction - baseline.fraction));
-      if (savedUploadSec !== null && remainingSec > savedUploadSec) abort();
+      if (savedUploadSec === null) return;
+      const tooSlow = options.overlapped
+        ? savedUploadSec <= 0 ||
+          remainingSec > (options.fileSizeBytes * 8) / options.uplinkBps!
+        : remainingSec > savedUploadSec;
+      if (tooSlow) abort();
     },
     setHidden,
     stop,
