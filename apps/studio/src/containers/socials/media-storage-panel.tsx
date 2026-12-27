@@ -48,6 +48,7 @@ import {
   type StorageStatsSummary,
 } from "./social-constants";
 import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 
 interface MediaStoragePanelProps {
   storageStats: StorageStatsSummary;
@@ -292,12 +293,17 @@ export function MediaStoragePanel({
       setPendingDeleteItems([]);
       await onRefreshDashboard();
 
+      trackStudioEvent("studio_storage_files_deleted", {
+        deleted_count: res.deletedKeys.length,
+        bytes_freed: res.bytesFreed,
+      });
       toast.success(
         singleName
           ? `Deleted "${singleName}" — freed ${formatBytes(res.bytesFreed)}.`
           : `Deleted ${res.deletedKeys.length} file(s) — freed ${formatBytes(res.bytesFreed)}.`,
       );
     } catch (err) {
+      captureStudioError(err, { source: "storage_panel", action: "delete_files" });
       toast.error(err instanceof Error ? err.message : "Could not delete media file");
     } finally {
       setIsDeleting(false);

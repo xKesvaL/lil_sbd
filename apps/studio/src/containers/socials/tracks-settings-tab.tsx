@@ -49,6 +49,7 @@ import type {
   PublishablePlatform,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import type {
   MonthlyUsageSummary,
   PlanEntitlements,
@@ -458,6 +459,9 @@ export function TracksSettingsTab({
         return next;
       });
       const failedCount = res.results.filter((r) => r.status === "failed").length;
+      trackStudioEvent("studio_readiness_probes_run", {
+        overall_ok: failedCount === 0,
+      });
       if (failedCount > 0) {
         toast.error(
           `${failedCount} live check${failedCount === 1 ? "" : "s"} failed — see details below.`,
@@ -470,6 +474,7 @@ export function TracksSettingsTab({
         );
       }
     } catch (err) {
+      captureStudioError(err, { source: "settings", action: "run_readiness_probes" });
       toast.error(err instanceof Error ? err.message : "Live health check failed");
     } finally {
       setIsProbingAll(false);
@@ -642,10 +647,16 @@ export function TracksSettingsTab({
         },
       });
       await onRefresh();
+      trackStudioEvent("studio_channel_connected", { platform: configuringPlatform });
       toast.success(`Saved ${PLATFORM_META[configuringPlatform].label} connection.`);
       setConfiguringPlatform(null);
       setSetupNoticePlatform(null);
     } catch (err) {
+      captureStudioError(err, {
+        source: "settings",
+        action: "save_connection",
+        extra: { platform: configuringPlatform },
+      });
       toast.error(err instanceof Error ? err.message : "Could not save connection");
     } finally {
       setIsSavingConnection(false);
@@ -672,9 +683,15 @@ export function TracksSettingsTab({
     try {
       await disconnectSocialAccountServerFn({ data: { platform: disconnectingPlatform } });
       await onRefresh();
+      trackStudioEvent("studio_channel_disconnected", { platform: disconnectingPlatform });
       toast.success(`Disconnected ${PLATFORM_META[disconnectingPlatform].label}`);
       setDisconnectingPlatform(null);
-    } catch {
+    } catch (err) {
+      captureStudioError(err, {
+        source: "settings",
+        action: "disconnect_channel",
+        extra: { platform: disconnectingPlatform },
+      });
       toast.error("Could not disconnect account");
     } finally {
       setIsDisconnecting(false);

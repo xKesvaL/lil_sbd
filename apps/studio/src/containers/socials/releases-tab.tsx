@@ -51,6 +51,7 @@ import type {
   SocialPostRecord,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import {
   deleteCampaignServerFn,
   generatePromoStoryCardServerFn,
@@ -441,8 +442,13 @@ export function ReleasesTab({
       setCreateDialogOpen(false);
       setSection("rollouts");
       await onRefresh();
+      trackStudioEvent("studio_release_campaign_created", {
+        campaign_type: rolloutType,
+        post_count: res.generatedPostsCount,
+      });
       toast.success(`Rollout created with ${res.generatedPostsCount} phase-aware scheduled slots.`);
     } catch (err) {
+      captureStudioError(err, { source: "releases", action: "create_rollout" });
       toast.error(err instanceof Error ? err.message : "Could not create rollout.");
     } finally {
       setCreatingRollout(false);
@@ -578,8 +584,13 @@ export function ReleasesTab({
         setSection("stories");
       }
       await onRefresh();
+      trackStudioEvent("studio_promo_story_generated", {
+        catalog_item_id: targetTrackId,
+        theme: storyTheme,
+      });
       toast.success(`Generated 1080×1920 Promo Story (${res.asset.badgeText}).`);
     } catch (err) {
+      captureStudioError(err, { source: "releases", action: "generate_promo_story" });
       toast.error(err instanceof Error ? err.message : "Story generation failed.");
     } finally {
       setGeneratingStory(false);
@@ -645,8 +656,12 @@ export function ReleasesTab({
       });
       setConfirmPublishStoryOpen(false);
       await onRefresh();
+      trackStudioEvent("studio_promo_story_published", {
+        catalog_item_id: selectedStoryTrack?.id ?? "unknown",
+      });
       toast.success("Published directly to Instagram Stories!");
     } catch (err) {
+      captureStudioError(err, { source: "releases", action: "publish_promo_story" });
       toast.error(err instanceof Error ? err.message : "IG Story publish failed.");
     } finally {
       setPublishingStory(false);

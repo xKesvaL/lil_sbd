@@ -59,6 +59,7 @@ import type {
   SocialPostRecord,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import {
   bulkShiftAutopilotQueueServerFn,
   createReviewLinkServerFn,
@@ -189,12 +190,17 @@ export function AutopilotQueueTab({
     try {
       const res = await bulkShiftAutopilotQueueServerFn({ data: { shiftDays } });
       await onRefresh();
+      trackStudioEvent("studio_queue_bulk_shifted", {
+        shift_days: shiftDays,
+        shifted_count: res.shiftedCount,
+      });
       toast.success(
         res.shiftedCount > 0
           ? `Shifted ${res.shiftedCount} queued post(s) by ${shiftDays > 0 ? `+${shiftDays}` : shiftDays} day(s).`
           : "No scheduled posts to shift.",
       );
     } catch (err) {
+      captureStudioError(err, { source: "autopilot_queue", action: "bulk_shift" });
       toast.error(err instanceof Error ? err.message : "Could not shift schedule");
     } finally {
       setIsBulkShifting(false);
@@ -317,12 +323,16 @@ export function AutopilotQueueTab({
     try {
       const res = await rebalanceAutopilotQueueServerFn();
       await onRefresh();
+      trackStudioEvent("studio_queue_rebalanced", {
+        rebalanced_count: res.rebalancedCount,
+      });
       toast.success(
         res.rebalancedCount > 0
           ? `Rebalanced ${res.rebalancedCount} queued post(s) across your cadence.`
           : "No approved posts in queue to rebalance.",
       );
-    } catch {
+    } catch (err) {
+      captureStudioError(err, { source: "autopilot_queue", action: "rebalance" });
       toast.error("Could not rebalance queue");
     } finally {
       setIsRebalancing(false);

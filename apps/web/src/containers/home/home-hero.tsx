@@ -21,6 +21,7 @@ import {
 import { Button } from "@lilsbd/ui/components/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@lilsbd/ui/components/card";
 import { useAudioStore } from "#/lib/audio-store.ts";
+import { trackWebEvent } from "#/lib/posthog";
 import { listenProviderOrder, providerConfig } from "@lilsbd/catalog/providers";
 import { sortedSongs } from "@lilsbd/catalog/songs";
 import { cn } from "@lilsbd/ui/lib/utils";
@@ -146,7 +147,21 @@ export const HomeHero = () => {
                   return (
                     <Button
                       key={provider}
-                      render={<a href={href} target="_blank" />}
+                      render={
+                        <a
+                          href={href}
+                          target="_blank"
+                          rel="noreferrer"
+                          onClick={() =>
+                            trackWebEvent("web_streaming_link_click", {
+                              provider,
+                              track_slug: currentSong.slug,
+                              track_title: currentSong.title,
+                              placement: "hero",
+                            })
+                          }
+                        />
+                      }
                       variant="outline"
                       size="icon-sm"
                       className={cn(className, "bg rounded-full")}

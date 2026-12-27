@@ -9,6 +9,7 @@ import { Link } from "@tanstack/react-router";
 import type { ReactNode } from "react";
 import { listenProviderOrder, providerConfig } from "@lilsbd/catalog/providers";
 import { latestSong } from "@lilsbd/catalog/songs";
+import { trackWebEvent } from "#/lib/posthog";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { buttonVariants } from "@lilsbd/ui/components/button";
 import {
@@ -33,10 +34,18 @@ type ActionRenderer = (props: {
   href: string;
   className: string;
   ariaLabel?: string;
+  provider?: string;
   children: ReactNode;
 }) => ReactNode;
 
-const renderExternalAction: ActionRenderer = ({ key, href, className, ariaLabel, children }) => (
+const renderExternalAction: ActionRenderer = ({
+  key,
+  href,
+  className,
+  ariaLabel,
+  provider,
+  children,
+}) => (
   <a
     key={key}
     href={href}
@@ -44,6 +53,14 @@ const renderExternalAction: ActionRenderer = ({ key, href, className, ariaLabel,
     rel="noreferrer"
     className={className}
     aria-label={ariaLabel}
+    onClick={() =>
+      trackWebEvent("web_streaming_link_click", {
+        provider: provider ?? "featured",
+        track_slug: latestSong?.slug,
+        track_title: latestSong?.title,
+        placement: "header",
+      })
+    }
   >
     {children}
   </a>
@@ -135,6 +152,7 @@ function ListenNowPanel({
         actionRenderer({
           key: `featured-${latestSong?.slug ?? "empty"}`,
           href: featuredHref,
+          provider: "spotify",
           className: cn(cardClassName, providerConfig.spotify.className),
           ariaLabel: latestSong?.title ?? "No release yet",
           children: cardContent,
@@ -153,6 +171,7 @@ function ListenNowPanel({
             return actionRenderer({
               key: `${provider}-${href}`,
               href,
+              provider,
               className: cn(
                 buttonVariants({ size: "lg" }),
                 "w-full justify-between border-0 px-4 shadow-[0_12px_40px_-22px_rgba(0,0,0,0.7)]",
@@ -292,7 +311,7 @@ export const Header = () => {
 
               <SheetFooter className="border-t border-border/60">
                 <ListenNowPanel
-                  actionRenderer={({ key, href, className, ariaLabel, children }) => (
+                  actionRenderer={({ key, href, provider, className, ariaLabel, children }) => (
                     <SheetClose
                       key={key}
                       render={
@@ -300,7 +319,15 @@ export const Header = () => {
                           type="button"
                           className={className}
                           aria-label={ariaLabel}
-                          onClick={() => window.open(href, "_blank", "noopener,noreferrer")}
+                          onClick={() => {
+                            trackWebEvent("web_streaming_link_click", {
+                              provider: provider ?? "featured",
+                              track_slug: latestSong?.slug,
+                              track_title: latestSong?.title,
+                              placement: "header",
+                            });
+                            window.open(href, "_blank", "noopener,noreferrer");
+                          }}
                         />
                       }
                     >

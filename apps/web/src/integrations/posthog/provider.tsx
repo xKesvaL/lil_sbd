@@ -1,20 +1,41 @@
-import posthog from 'posthog-js'
-import { PostHogProvider as BasePostHogProvider } from '@posthog/react'
-import type { ReactNode } from 'react'
+import { PostHogProvider as BasePostHogProvider } from "@posthog/react";
+import { useRouterState } from "@tanstack/react-router";
+import { type ReactNode, useEffect, useRef } from "react";
+import { initWebPostHog, posthog, trackWebPageview } from "#/lib/posthog";
 
-if (typeof window !== 'undefined' && import.meta.env.VITE_POSTHOG_KEY) {
-  posthog.init(import.meta.env.VITE_POSTHOG_KEY, {
-    api_host: import.meta.env.VITE_POSTHOG_HOST || 'https://us.i.posthog.com',
-    person_profiles: 'identified_only',
-    capture_pageview: false,
-    defaults: '2025-11-30',
-  })
+if (typeof window !== "undefined") {
+  initWebPostHog();
+}
+
+function WebPostHogPageviewTracker() {
+  const location = useRouterState({
+    select: (s) => ({
+      pathname: s.location.pathname,
+      searchStr: s.location.searchStr,
+    }),
+  });
+  const lastTrackedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    initWebPostHog();
+    const key = `${location.pathname}${location.searchStr}`;
+    if (lastTrackedRef.current === key) return;
+    lastTrackedRef.current = key;
+    trackWebPageview(location.pathname, location.searchStr);
+  }, [location.pathname, location.searchStr]);
+
+  return null;
 }
 
 interface PostHogProviderProps {
-  children: ReactNode
+  children: ReactNode;
 }
 
 export default function PostHogProvider({ children }: PostHogProviderProps) {
-  return <BasePostHogProvider client={posthog}>{children}</BasePostHogProvider>
+  return (
+    <BasePostHogProvider client={posthog}>
+      <WebPostHogPageviewTracker />
+      {children}
+    </BasePostHogProvider>
+  );
 }

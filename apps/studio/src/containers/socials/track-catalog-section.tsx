@@ -67,6 +67,7 @@ import {
   upsertCatalogItemServerFn,
 } from "#/server/socials";
 import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 
 export type TrackCatalogFilter = "all" | "needs_v3" | "missing_audio" | "bpm_locked";
 type ManualMarkerKind = Exclude<TrackSectionKind, "pre_drop">;
@@ -1464,13 +1465,15 @@ export function TrackCatalogSection({
       const res = await analyzeAllCatalogTracksServerFn({
         data: { forceReanalyze },
       });
+      trackStudioEvent("studio_track_analyzed", { queued_count: res.queuedCount });
       await onRefresh();
       toast.success(
         res.queuedCount > 0
           ? `Queued Audio Brain v3 analysis for ${res.queuedCount} track(s)`
           : "All tracks with audio are already up to date.",
       );
-    } catch {
+    } catch (err) {
+      captureStudioError(err, { source: "catalog", action: "analyze_all" });
       toast.error("Failed to queue track analysis");
     } finally {
       setIsAnalyzingAll(false);
@@ -1481,13 +1484,15 @@ export function TrackCatalogSection({
     setIsSyncing(true);
     try {
       const res = await syncLilSbdCatalogServerFn();
+      trackStudioEvent("studio_catalog_synced", { synced_count: res.syncedCount });
       await onRefresh();
       toast.success(
         res.syncedCount > 0
           ? `Imported ${res.syncedCount} release(s) from lilsbd.com.`
           : "All site tracks are already in your catalog.",
       );
-    } catch {
+    } catch (err) {
+      captureStudioError(err, { source: "catalog", action: "sync_site_releases" });
       toast.error("Failed to import site catalog");
     } finally {
       setIsSyncing(false);

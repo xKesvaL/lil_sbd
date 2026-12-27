@@ -7,6 +7,7 @@ import {
   Link,
   Scripts,
   useRouter,
+  useRouterState,
   type ErrorComponentProps,
 } from "@tanstack/react-router";
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
@@ -17,6 +18,11 @@ import { Toaster } from "@lilsbd/ui/components/sonner";
 import { TooltipProvider } from "@lilsbd/ui/components/tooltip";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { registerStudioServiceWorker } from "#/lib/background-upload";
+import {
+  captureStudioError,
+  initStudioPostHog,
+  trackStudioPageview,
+} from "#/lib/posthog";
 import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import appCss from "../styles.css?url";
 
@@ -85,6 +91,10 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
       : "An unexpected studio error occurred while loading data.";
   const isDev = import.meta.env.DEV;
 
+  useEffect(() => {
+    captureStudioError(error, { source: "studio_root_error_boundary" });
+  }, [error]);
+
   return (
     <div className="flex min-h-screen flex-col items-center justify-center p-6">
       <div
@@ -125,9 +135,17 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
 }
 
 function RootDocument({ children }: { children: React.ReactNode }) {
+  const location = useRouterState({ select: (s) => s.location });
+
   useEffect(() => {
     void registerStudioServiceWorker();
+    initStudioPostHog();
   }, []);
+
+  useEffect(() => {
+    initStudioPostHog();
+    trackStudioPageview(location.pathname, location.searchStr);
+  }, [location.pathname, location.searchStr]);
 
   return (
     <html lang="en" className="dark">

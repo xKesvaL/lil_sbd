@@ -9,6 +9,7 @@ import {
   useAudioStore,
 } from "@/lib/audio-store";
 import type { Track } from "@/lib/html-audio";
+import { captureWebError, trackWebEvent } from "#/lib/posthog";
 
 const MAX_ERROR_RETRIES = 3;
 const ERROR_RETRY_DELAY = 1000;
@@ -58,6 +59,7 @@ export function useAudioProvider({ tracks = [] }: { tracks?: Track[] } = {}) {
   const errorRetryCountRef = useRef<number>(0);
   const lastSeekTimeRef = useRef<number>(-1);
   const isLoadingTrackRef = useRef<boolean>(false);
+  const lastTrackedTrackIdRef = useRef<string | null>(null);
 
   const setState = useCallback(
     (
@@ -268,6 +270,19 @@ export function useAudioProvider({ tracks = [] }: { tracks?: Track[] } = {}) {
       const state = useAudioStore.getState();
       htmlAudio.setPlaybackRate(state.playbackRate);
 
+      if (state.currentTrack) {
+        const trackKey = String(state.currentTrack.id ?? state.currentTrack.url ?? "");
+        if (trackKey && lastTrackedTrackIdRef.current !== trackKey) {
+          lastTrackedTrackIdRef.current = trackKey;
+          trackWebEvent("web_audio_play", {
+            track_id: trackKey,
+            track_title: state.currentTrack.title ?? "Untitled track",
+            artist: state.currentTrack.artist,
+            source: "player",
+          });
+        }
+      }
+
       setState({
         isPlaying: true,
         isLoading: false,
@@ -317,6 +332,16 @@ export function useAudioProvider({ tracks = [] }: { tracks?: Track[] } = {}) {
         recoverable && errorRetryCountRef.current >= MAX_ERROR_RETRIES
           ? `Failed after ${MAX_ERROR_RETRIES} attempts: ${initialMessage}`
           : initialMessage;
+
+      const currentTrack = useAudioStore.getState().currentTrack;
+      captureWebError(new Error(finalMessage), {
+        source: "audio_player",
+        action: "playback_error",
+        extra: {
+          track_id: currentTrack?.id,
+          track_title: currentTrack?.title,
+        },
+      });
 
       setState({
         isPlaying: false,

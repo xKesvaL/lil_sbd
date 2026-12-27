@@ -22,6 +22,7 @@ import { getWorkspaceAnalyticsSummary } from "./analytics.server";
 import { dispatchOutboundWebhookEvent } from "./developer-api.server";
 import { createNotification } from "./notifications.server";
 import { recordJobMetric } from "./observability.server";
+import { captureServerPostHogError, captureServerPostHogEvent } from "./posthog.server";
 import { emitWorkspaceEvent } from "./realtime.server";
 import {
   analyzeAudioFile,
@@ -1227,6 +1228,23 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
     });
 
     recordJobMetric(job.jobType, "succeeded");
+    const startedMs = job.startedAt ? new Date(job.startedAt).getTime() : null;
+    captureServerPostHogEvent({
+      distinctId: job.userId,
+      workspaceId: job.workspaceId,
+      event: "studio_server_job_completed",
+      properties: {
+        job_id: job.id,
+        job_type: job.jobType,
+        post_id: job.postId ?? undefined,
+        catalog_item_id: job.catalogItemId ?? undefined,
+        attempts: job.attempts,
+        duration_ms: startedMs ? Math.max(0, Date.now() - startedMs) : undefined,
+        preset: typeof job.payload?.preset === "string" ? job.payload.preset : undefined,
+        pack_total_count:
+          typeof job.payload?.packTotalCount === "number" ? job.payload.packTotalCount : undefined,
+      },
+    });
     if (job.jobType === "render_video") {
       await createNotification({
         userId: job.userId,
@@ -1330,6 +1348,21 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
         postId: job.postId,
         retrying: shouldRetry,
         error: message,
+      },
+    });
+
+    captureServerPostHogError({
+      distinctId: job.userId,
+      workspaceId: job.workspaceId,
+      source: `job:${job.jobType}`,
+      error: err,
+      properties: {
+        job_id: job.id,
+        job_type: job.jobType,
+        post_id: job.postId ?? undefined,
+        attempts: job.attempts,
+        max_attempts: job.maxAttempts,
+        retrying: shouldRetry,
       },
     });
 

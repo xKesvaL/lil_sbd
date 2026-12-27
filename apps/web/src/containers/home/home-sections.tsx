@@ -30,6 +30,7 @@ import {
 } from "@lilsbd/ui/components/card";
 import { listenProviderOrder, providerConfig, type Song } from "@lilsbd/catalog/providers";
 import { socials } from "#/lib/socials.ts";
+import { trackWebEvent } from "#/lib/posthog";
 import { latestSong, sortedSongs } from "@lilsbd/catalog/songs";
 import { cn } from "@lilsbd/ui/lib/utils";
 
@@ -161,7 +162,7 @@ function getPreferredSongLink(song: Song | null | undefined) {
           : undefined;
 
     if (href) {
-      return { href, ...providerConfig[provider] };
+      return { href, provider, ...providerConfig[provider] };
     }
   }
 
@@ -245,6 +246,17 @@ export function HomeSections() {
                 href={getPreferredSongLink(latestSong)?.href}
                 target="_blank"
                 rel="noreferrer"
+                onClick={() => {
+                  const link = getPreferredSongLink(latestSong);
+                  if (link) {
+                    trackWebEvent("web_streaming_link_click", {
+                      provider: link.provider,
+                      track_slug: latestSong?.slug,
+                      track_title: latestSong?.title,
+                      placement: "home_music",
+                    });
+                  }
+                }}
                 className={cn(buttonVariants({ size: "lg" }), "w-full lg:w-auto")}
               >
                 <IconPlayerPlay />
@@ -299,6 +311,14 @@ export function HomeSections() {
                         href={primaryLink.href}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={() =>
+                          trackWebEvent("web_streaming_link_click", {
+                            provider: primaryLink.provider,
+                            track_slug: highlight.song?.slug,
+                            track_title: highlight.song?.title,
+                            placement: "home_music",
+                          })
+                        }
                         className={cn(
                           buttonVariants({ variant: "outline", size: "sm" }),
                           "shrink-0 rounded-full border-border/70 bg-background/65 backdrop-blur-sm",
@@ -397,6 +417,9 @@ export function HomeSections() {
             <div className="flex flex-wrap items-center gap-3">
               <a
                 href={socials.mailto}
+                onClick={() =>
+                  trackWebEvent("web_contact_click", { channel: "email", label: "Email Lil SBD" })
+                }
                 className={cn(buttonVariants({ size: "lg" }), "w-full sm:w-auto")}
               >
                 <IconMail />
@@ -432,6 +455,9 @@ export function HomeSections() {
                 href={href}
                 target="_blank"
                 rel="noreferrer"
+                onClick={() =>
+                  trackWebEvent("web_contact_click", { channel: "social", label })
+                }
                 className="flex items-center justify-between gap-3 rounded-[1.5rem] border border-border/60 bg-background/55 px-4 py-4 transition-colors hover:bg-background/75"
               >
                 <span className="flex items-center gap-3">

@@ -106,6 +106,7 @@ import {
   MAX_VIDEO_DURATION_SEC,
   MAX_VIDEO_INGEST_BYTES,
 } from "#/lib/upload-policy";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 
 interface RawUploadApiResult {
   storageKey: string;
@@ -586,6 +587,18 @@ function ReviewInboxCard({
           hookOverlayText,
         },
       });
+      trackStudioEvent("studio_post_rerender", {
+        post_id: post.id,
+        preset: targetPreset,
+        color_grade: targetColorGrade,
+        clip_count: postRawClips.length,
+        has_offset_override:
+          parsedOffset !== undefined || Object.keys(overrideClipOffsets).length > 0,
+        has_negative_offset:
+          (parsedOffset !== undefined && parsedOffset < 0) ||
+          Object.values(overrideClipOffsets).some((v) => v < 0),
+        burn_hook_overlay: burnHookOverlay,
+      });
       await onRefresh();
       toast.success(
         overrideColorGrade
@@ -593,6 +606,11 @@ function ReviewInboxCard({
           : `Re-rendering with "${PRESET_LABELS[targetPreset].label}" preset...`,
       );
     } catch (err) {
+      captureStudioError(err, {
+        source: "review_card",
+        action: "rerender",
+        extra: { post_id: post.id },
+      });
       toast.error(err instanceof Error ? err.message : "Could not start re-render");
     } finally {
       setIsRerendering(false);
@@ -611,9 +629,19 @@ function ReviewInboxCard({
             : null,
         },
       });
+      trackStudioEvent("studio_post_approved", {
+        post_id: post.id,
+        platforms: [...platforms],
+        custom_slot: Boolean(scheduledForLocal),
+      });
       await onRefresh();
       toast.success(`Approved! Auto-scheduled for ${formatSlot(res.scheduledFor, studioTz)}`);
     } catch (err) {
+      captureStudioError(err, {
+        source: "review_card",
+        action: "approve",
+        extra: { post_id: post.id },
+      });
       toast.error(err instanceof Error ? err.message : "Could not approve post");
     } finally {
       setIsApproving(false);
@@ -632,6 +660,11 @@ function ReviewInboxCard({
       await saveChanges(true);
       const res = await publishPostNowServerFn({
         data: { postId: post.id, platforms: publishTargets },
+      });
+      trackStudioEvent("studio_post_publish_now", {
+        post_id: post.id,
+        platforms: [...publishTargets],
+        outcome: res.allSucceeded ? "all_succeeded" : res.anySucceeded ? "partial" : "failed",
       });
       await onRefresh();
       setConfirmPublishOpen(false);
@@ -673,10 +706,12 @@ function ReviewInboxCard({
     setIsDiscarding(true);
     try {
       await deleteSocialPostServerFn({ data: { id: post.id } });
+      trackStudioEvent("studio_post_discarded", { post_id: post.id, status: post.status });
       await onRefresh();
       setConfirmDiscardOpen(false);
       toast.success("Discarded draft");
-    } catch {
+    } catch (err) {
+      captureStudioError(err, { source: "review_card", action: "discard", extra: { post_id: post.id } });
       toast.error("Could not delete draft");
     } finally {
       setIsDiscarding(false);
@@ -695,6 +730,7 @@ function ReviewInboxCard({
     try {
       const res = await rerollPostCopyServerFn({ data: { postId: post.id } });
       await onRefresh();
+      trackStudioEvent("studio_post_reroll_copy", { post_id: post.id, source: res.source });
       toast.success(
         res.source === "gemini"
           ? "Generated fresh copy with AI Director"
@@ -740,8 +776,14 @@ function ReviewInboxCard({
     try {
       await rerollPostEditServerFn({ data: { postId: post.id } });
       await onRefresh();
+      trackStudioEvent("studio_post_reroll_edit", { post_id: post.id });
       toast.success("Picking an alternate cut & re-rendering...");
     } catch (err) {
+      captureStudioError(err, {
+        source: "review_card",
+        action: "reroll_edit",
+        extra: { post_id: post.id },
+      });
       toast.error(err instanceof Error ? err.message : "Could not re-roll edit");
     } finally {
       setIsRerendering(false);
@@ -767,8 +809,14 @@ function ReviewInboxCard({
         },
       });
       await onRefresh();
+      trackStudioEvent("studio_post_shuffle_cuts", { post_id: post.id });
       toast.success("Shuffling multi-take angle cuts & re-rendering...");
     } catch (err) {
+      captureStudioError(err, {
+        source: "review_card",
+        action: "shuffle_cuts",
+        extra: { post_id: post.id },
+      });
       toast.error(err instanceof Error ? err.message : "Could not shuffle cuts");
     } finally {
       setIsRerendering(false);
@@ -788,12 +836,21 @@ function ReviewInboxCard({
         },
       });
       await onRefresh();
+      trackStudioEvent("studio_post_saved_to_vault", {
+        post_id: post.id,
+        already_existed: res.alreadyExisted,
+      });
       toast.success(
         res.alreadyExisted
           ? "Clip is already saved & protected in your B-Roll Vault."
           : "Saved clip to B-Roll Vault (exempt from auto-cleanup).",
       );
     } catch (err) {
+      captureStudioError(err, {
+        source: "review_card",
+        action: "save_to_vault",
+        extra: { post_id: post.id },
+      });
       toast.error(err instanceof Error ? err.message : "Could not save clip to Vault");
     } finally {
       setIsSavingToVault(false);
@@ -3212,6 +3269,7 @@ export function CreateReviewTab({
         }
       }
       const res = await approveAllReviewPostsServerFn();
+      trackStudioEvent("studio_posts_approved_all", { approved_count: res.approvedCount });
       await onRefresh();
       setConfirmApproveAllOpen(false);
       toast.success(
@@ -3253,6 +3311,10 @@ export function CreateReviewTab({
       syncConfidence: c.syncConfidence,
     }));
 
+    const hasNegativeOffset = rawClipPayloads.some(
+      (c) => typeof c.detectedOffsetSec === "number" && c.detectedOffsetSec < 0,
+    );
+
     if (behavior === "pack" && rawClipPayloads.length <= 6) {
       const res = await createContentPackServerFn({
         data: {
@@ -3263,6 +3325,16 @@ export function CreateReviewTab({
           platforms: selectedPlatforms,
           fullAutopilot,
         },
+      });
+      trackStudioEvent("studio_content_pack_queued", {
+        clip_count: rawClipPayloads.length,
+        requested_pack_count: packCount,
+        created_count: res.count,
+        preset: selectedPreset,
+        platforms: [...selectedPlatforms],
+        full_autopilot: fullAutopilot,
+        has_negative_offset: hasNegativeOffset,
+        source: "upload",
       });
       toast.success(
         `Queued Content Pack: ${res.count} distinct videos from ${rawClipPayloads.length} synced clip${rawClipPayloads.length > 1 ? "s" : ""} of ${targetTrack.title}.`,
@@ -3279,6 +3351,15 @@ export function CreateReviewTab({
           platforms: selectedPlatforms,
           fullAutopilot,
         },
+      });
+      trackStudioEvent("studio_auto_edit_queued", {
+        mode: "mashup",
+        clip_count: rawClipPayloads.length,
+        preset: selectedPreset,
+        platforms: [...selectedPlatforms],
+        full_autopilot: fullAutopilot,
+        has_negative_offset: hasNegativeOffset,
+        source: "upload",
       });
       toast.success(
         fullAutopilot
@@ -3301,6 +3382,15 @@ export function CreateReviewTab({
       });
       created++;
     }
+    trackStudioEvent("studio_auto_edit_queued", {
+      mode: "single_take",
+      clip_count: created,
+      preset: selectedPreset,
+      platforms: [...selectedPlatforms],
+      full_autopilot: fullAutopilot,
+      has_negative_offset: hasNegativeOffset,
+      source: "upload",
+    });
     toast.success(
       fullAutopilot
         ? `Queued ${created} clip(s) on Full Autopilot.`
@@ -3318,9 +3408,23 @@ export function CreateReviewTab({
         stagedSyncSession.behavior,
         stagedSyncSession.clips,
       );
+      trackStudioEvent("studio_pre_edit_sync_confirmed", {
+        clip_count: stagedSyncSession.clips.length,
+        behavior: stagedSyncSession.behavior,
+        manual_adjusted_count: stagedSyncSession.clips.filter((c) => c.method === "manual").length,
+        has_negative_offset: stagedSyncSession.clips.some((c) => c.detectedOffsetSec < 0),
+      });
       clearStagedSyncSession();
       await onRefresh();
     } catch (err) {
+      captureStudioError(err, {
+        source: "pre_edit_sync",
+        action: "confirm",
+        extra: {
+          clip_count: stagedSyncSession.clips.length,
+          behavior: stagedSyncSession.behavior,
+        },
+      });
       toast.error(err instanceof Error ? err.message : "Could not queue synced edit");
     } finally {
       setIsSubmittingStagedSync(false);
@@ -3368,6 +3472,17 @@ export function CreateReviewTab({
     setUploadFooterNote(null);
     let createdCount = 0;
     let hadFailures = false;
+    const batchStartedAtMs = Date.now();
+    const batchTotalBytes = videoFiles.reduce((acc, f) => acc + f.size, 0);
+    const outputBehaviorForTrack = useAutoEdit ? multiFileBehavior : "direct";
+    trackStudioEvent("studio_upload_batch_started", {
+      ingest_mode: useAutoEdit ? "auto_edit" : "direct_upload",
+      output_behavior: outputBehaviorForTrack,
+      file_count: videoFiles.length,
+      total_bytes: batchTotalBytes,
+      track_id: useAutoEdit ? selectedTrack?.id ?? null : null,
+      verify_sync_first: useAutoEdit ? verifySyncBeforeEdit : false,
+    });
     const isContentPack = useAutoEdit && multiFileBehavior === "pack" && videoFiles.length <= 6;
     const isMultiTakeMashup =
       useAutoEdit &&
@@ -3499,6 +3614,22 @@ export function CreateReviewTab({
           .map((c, idx) => (c.needsManualSync ? `Angle ${idx + 1}` : null))
           .filter((v): v is string => Boolean(v));
 
+        trackStudioEvent("studio_upload_batch_completed", {
+          ingest_mode: "auto_edit",
+          output_behavior: multiFileBehavior,
+          file_count: uploadedTakes.length,
+          total_bytes: batchTotalBytes,
+          duration_ms: Date.now() - batchStartedAtMs,
+          bg_norm_count: uploadedTakes.filter(
+            (t) =>
+              batch.outcomes.find((o) => o.index === t.index)?.result?.normalizingInBackground ===
+              true,
+          ).length,
+          inline_sync_count: uploadedTakes.filter((t) => Boolean(t.inlineSync)).length,
+          manual_sync_needed_count: lowAudioAngles.length,
+          has_negative_offset: stagedClips.some((c) => c.detectedOffsetSec < 0),
+        });
+
         if (verifySyncBeforeEdit || lowAudioAngles.length > 0) {
           // Attach instant 0ms local ObjectURLs for PreEditSyncStudio previews!
           clearStagedSyncSession();
@@ -3520,6 +3651,12 @@ export function CreateReviewTab({
             trackAnalysis,
             behavior: multiFileBehavior,
             clips: previewClips,
+          });
+          trackStudioEvent("studio_pre_edit_sync_opened", {
+            clip_count: previewClips.length,
+            behavior: multiFileBehavior,
+            unresolved_count: lowAudioAngles.length,
+            has_negative_offset: previewClips.some((c) => c.detectedOffsetSec < 0),
           });
           toast.info(
             lowAudioAngles.length > 0
@@ -3586,16 +3723,39 @@ export function CreateReviewTab({
       if (creatorTopicNote.trim()) {
         setCreatorTopicNote("");
       }
+      trackStudioEvent("studio_direct_upload_created", {
+        content_mode: contentMode,
+        file_count: createdCount,
+        use_ai_copy: useCreatorAiCopy,
+      });
       toast.success(`Added ${createdCount} clip(s) to Review Inbox.`);
     } catch (err) {
       if (isUploadAbortError(err)) {
+        trackStudioEvent("studio_upload_batch_cancelled", {
+          ingest_mode: useAutoEdit ? "auto_edit" : "direct_upload",
+          file_count: videoFiles.length,
+          elapsed_ms: Date.now() - batchStartedAtMs,
+        });
         toast.info(
           createdCount > 0
             ? `Upload cancelled (${createdCount} clip${createdCount > 1 ? "s" : ""} already queued).`
             : "Upload cancelled.",
         );
       } else {
-        toast.error(err instanceof Error ? err.message : "Upload failed");
+        const message = err instanceof Error ? err.message : "Upload failed";
+        trackStudioEvent("studio_upload_batch_failed", {
+          ingest_mode: useAutoEdit ? "auto_edit" : "direct_upload",
+          output_behavior: outputBehaviorForTrack,
+          file_count: videoFiles.length,
+          elapsed_ms: Date.now() - batchStartedAtMs,
+          error: message,
+        });
+        captureStudioError(err, {
+          source: "upload_batch",
+          action: outputBehaviorForTrack,
+          extra: { file_count: videoFiles.length, total_bytes: batchTotalBytes },
+        });
+        toast.error(message);
       }
     } finally {
       uploadAbortRef.current = null;

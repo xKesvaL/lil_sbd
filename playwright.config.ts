@@ -38,6 +38,8 @@ const isolatedBaseEnv: Record<string, string> = {
   DISCORD_CLIENT_ID: "",
   DISCORD_CLIENT_SECRET: "",
   AUTH_COOKIE_DOMAIN: "",
+  VITE_POSTHOG_KEY: "",
+  POSTHOG_API_KEY: "",
 };
 
 export default defineConfig({

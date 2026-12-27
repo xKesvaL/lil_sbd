@@ -39,6 +39,7 @@ import { Tabs, TabsList, TabsTrigger } from "@lilsbd/ui/components/tabs";
 import { signIn, signUp } from "@lilsbd/auth/client";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { WorkspaceAvatar } from "#/containers/socials/studio-ui";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import { getAuthSessionServerFn } from "#/server/socials";
 
 const loginSearchSchema = z.object({
@@ -151,9 +152,12 @@ function AdminLoginPage() {
           password,
         });
         if (res.error) {
-          setFormError(res.error.message || "Could not create account.");
+          const msg = res.error.message || "Could not create account.";
+          trackStudioEvent("studio_auth_failed", { mode: "signup", error: msg });
+          setFormError(msg);
           return;
         }
+        trackStudioEvent("studio_auth_signup", { method: "email" });
         toast.success("Account created. Entering studio...");
         await navigate({ href: safeRedirect });
       } else {
@@ -162,14 +166,20 @@ function AdminLoginPage() {
           password,
         });
         if (res.error) {
-          setFormError(res.error.message || "Invalid email or password.");
+          const msg = res.error.message || "Invalid email or password.";
+          trackStudioEvent("studio_auth_failed", { mode: "signin", error: msg });
+          setFormError(msg);
           return;
         }
+        trackStudioEvent("studio_auth_signin", { method: "email" });
         toast.success("Signed in to Social Autopilot Studio");
         await navigate({ href: safeRedirect });
       }
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "Authentication failed.");
+      const msg = err instanceof Error ? err.message : "Authentication failed.";
+      trackStudioEvent("studio_auth_failed", { mode, error: msg });
+      captureStudioError(err, { source: "login_form", action: mode });
+      setFormError(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -180,19 +190,23 @@ function AdminLoginPage() {
     setFormError(null);
     setFieldErrors({});
     setOauthProviderPending(provider);
+    trackStudioEvent("studio_auth_oauth_started", { provider });
     try {
       const res = await signIn.social({
         provider,
         callbackURL: safeRedirect,
       });
       if (res && "error" in res && res.error) {
-        setFormError(res.error.message || `Could not sign in with ${provider}.`);
+        const msg = res.error.message || `Could not sign in with ${provider}.`;
+        trackStudioEvent("studio_auth_failed", { mode: "oauth", provider, error: msg });
+        setFormError(msg);
         setOauthProviderPending(null);
       }
     } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : `Could not start ${provider} sign-in.`,
-      );
+      const msg = err instanceof Error ? err.message : `Could not start ${provider} sign-in.`;
+      trackStudioEvent("studio_auth_failed", { mode: "oauth", provider, error: msg });
+      captureStudioError(err, { source: "login_oauth", action: provider });
+      setFormError(msg);
       setOauthProviderPending(null);
     }
   };

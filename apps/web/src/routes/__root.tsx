@@ -1,7 +1,14 @@
 import { IconArrowLeft } from "@tabler/icons-react";
 import { TanStackDevtools } from "@tanstack/react-devtools";
 import type { QueryClient } from "@tanstack/react-query";
-import { createRootRouteWithContext, HeadContent, Link, Scripts } from "@tanstack/react-router";
+import {
+  createRootRouteWithContext,
+  type ErrorComponentProps,
+  HeadContent,
+  Link,
+  Scripts,
+} from "@tanstack/react-router";
+import { useEffect } from "react";
 import { TanStackRouterDevtoolsPanel } from "@tanstack/react-router-devtools";
 import { audioPlayerTracks, latestSong } from "@lilsbd/catalog/songs";
 import { buttonVariants } from "@lilsbd/ui/components/button";
@@ -13,6 +20,7 @@ import { AudioProvider } from "#/components/audio/player.tsx";
 import { Footer } from "#/components/layout/footer.tsx";
 import { Header } from "#/components/layout/Header.tsx";
 import DarkVeil from "#/components/react-bits/dark-veil.tsx";
+import { captureWebError } from "#/lib/posthog";
 import PostHogProvider from "../integrations/posthog/provider";
 import TanStackQueryDevtools from "../integrations/tanstack-query/devtools";
 import appCss from "../styles.css?url";
@@ -124,8 +132,40 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
     };
   },
   notFoundComponent: NotFound,
+  errorComponent: WebErrorBoundary,
   shellComponent: RootDocument,
 });
+
+function WebErrorBoundary({ error, reset }: ErrorComponentProps) {
+  useEffect(() => {
+    captureWebError(error, { source: "react_error_boundary" });
+  }, [error]);
+
+  return (
+    <section className="kcontainer section flex min-h-[60vh] flex-col items-start justify-center gap-5">
+      <div className="border bg-background/50 px-2.5 py-1 text-xs font-medium tracking-widest uppercase">
+        Error
+      </div>
+      <h1 className="text-4xl font-bold italic md:text-5xl">Something went wrong</h1>
+      <p className="max-w-xl text-base text-muted-foreground">
+        An unexpected error occurred while loading this page. Try again or return to the homepage.
+      </p>
+      <div className="mt-2 flex flex-wrap gap-3">
+        <button
+          type="button"
+          onClick={() => reset()}
+          className={buttonVariants({ size: "lg" })}
+        >
+          Try again
+        </button>
+        <Link to="/" className={buttonVariants({ size: "lg", variant: "outline" })}>
+          <IconArrowLeft data-icon="inline-start" />
+          Back to home
+        </Link>
+      </div>
+    </section>
+  );
+}
 
 function NotFound() {
   return (

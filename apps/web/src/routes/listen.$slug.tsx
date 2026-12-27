@@ -17,6 +17,7 @@ import { Badge } from "@lilsbd/ui/components/badge";
 import { Button, buttonVariants } from "@lilsbd/ui/components/button";
 import { Card, CardContent } from "@lilsbd/ui/components/card";
 import { useAudioStore } from "#/lib/audio-store";
+import { trackWebEvent } from "#/lib/posthog";
 import { listenProviderOrder, providerConfig } from "@lilsbd/catalog/providers";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { getSmartLinkTrackServerFn } from "#/server/smart-link";
@@ -104,6 +105,12 @@ function SmartLinkPage() {
       togglePlay();
       return;
     }
+    trackWebEvent("web_audio_play", {
+      track_id: track.slug,
+      track_title: track.title,
+      artist: track.artists.join(" & "),
+      source: "smart_link",
+    });
     setCurrentTrack({
       id: track.slug,
       url: track.audioPreviewUrl,
@@ -117,6 +124,7 @@ function SmartLinkPage() {
   const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
+      trackWebEvent("web_smart_link_copied", { track_slug: track.slug });
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
@@ -274,7 +282,17 @@ function SmartLinkPage() {
                     className="w-full justify-between"
                     nativeButton={false}
                     render={
-                      <a href={track.links.preSaveUrl} target="_blank" rel="noreferrer" />
+                      <a
+                        href={track.links.preSaveUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={() =>
+                          trackWebEvent("web_presave_click", {
+                            track_slug: track.slug,
+                            track_title: track.title,
+                          })
+                        }
+                      />
                     }
                   >
                     <span className="inline-flex items-center gap-2 font-semibold">
@@ -296,6 +314,14 @@ function SmartLinkPage() {
                         href={href}
                         target="_blank"
                         rel="noreferrer"
+                        onClick={() =>
+                          trackWebEvent("web_streaming_link_click", {
+                            provider,
+                            track_slug: track.slug,
+                            track_title: track.title,
+                            placement: "smart_link",
+                          })
+                        }
                         className={cn(
                           buttonVariants({ size: "lg" }),
                           className,
@@ -338,6 +364,14 @@ function SmartLinkPage() {
                     href={href}
                     target="_blank"
                     rel="noreferrer"
+                    onClick={() =>
+                      trackWebEvent("web_streaming_link_click", {
+                        provider,
+                        track_slug: track.slug,
+                        track_title: track.title,
+                        placement: "smart_link",
+                      })
+                    }
                     className={cn(
                       buttonVariants({ size: "lg" }),
                       className,

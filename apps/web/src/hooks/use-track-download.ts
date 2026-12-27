@@ -1,5 +1,6 @@
 import posthog from "posthog-js";
 import { useEffect, useRef, useState } from "react";
+import { captureWebError } from "#/lib/posthog";
 import {
   type DownloadFormat,
   type DownloadMode,
@@ -68,6 +69,7 @@ export function useTrackDownload({ onStarted }: { onStarted?: (info: StartedInfo
     }
 
     console.error("[Download] Failed", error);
+    captureWebError(error, { source: "free_download", action: "download_track" });
     setStatus({ state: "error" });
   }
 

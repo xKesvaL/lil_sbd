@@ -62,6 +62,7 @@ import {
   putMediaObject,
   tryNormalizeStorageKey,
 } from "./media-storage.server";
+import { captureServerPostHogError, captureServerPostHogEvent } from "./posthog.server";
 import { emitWorkspaceEvent } from "./realtime.server";
 
 // ============================================================================
@@ -1883,6 +1884,7 @@ function scheduleBackgroundNormalization(params: {
   const taskPromise = enqueueNormalization(async () => {
     // Let any sibling uploads in a multi-clip batch finish probing & inline audio sync first
     await waitForActiveFinalizesToSettle();
+    const normStartMs = Date.now();
     activeJobs.set(bgJobId, { proc: null, cancelled: false });
     const tempOutput = join(getScratchDir(), `${bgJobId}.mp4`);
     let localSource: { localPath: string; isTemporary: boolean } | null = null;
@@ -2020,8 +2022,32 @@ function scheduleBackgroundNormalization(params: {
         },
       });
 
+      captureServerPostHogEvent({
+        distinctId: params.userId,
+        workspaceId: params.workspaceId,
+        event: "studio_server_bg_normalization_completed",
+        properties: {
+          purpose: params.purpose,
+          duration_ms: Date.now() - normStartMs,
+          normalized_bytes: stored.sizeBytes,
+          migrated_rows: migratedRowCount,
+          is_hdr: Boolean(params.probe.isHdr),
+        },
+      });
+
       return stored.key;
-    } catch {
+    } catch (normErr) {
+      captureServerPostHogError({
+        distinctId: params.userId,
+        workspaceId: params.workspaceId,
+        source: "background_normalization",
+        error: normErr,
+        properties: {
+          purpose: params.purpose,
+          duration_ms: Date.now() - normStartMs,
+          file_name: params.fileName,
+        },
+      });
       // Original uploaded media remains valid and playable; graceful fallback
       return params.originalStorageKey;
     } finally {
@@ -2117,6 +2143,7 @@ export async function finalizeUploadSession(
     // Run ffprobe AND zero-RTT inline acoustic sync concurrently when `syncTrackId` is set!
     let probe: UploadedVideoProbe;
     let inlineSync: { sync: InlineRawSyncPayload; trackAnalysis: TrackAudioAnalysis } | null = null;
+    const finalizeStartMs = Date.now();
     activeFinalizeCount++;
     try {
       const [probed, synced] = await Promise.all([
@@ -2167,6 +2194,21 @@ export async function finalizeUploadSession(
       meta.error = null;
       writeMetaSync(meta);
       removeFileQuietly(source);
+      captureServerPostHogEvent({
+        distinctId: meta.userId,
+        workspaceId: meta.workspaceId,
+        event: "studio_server_upload_finalized",
+        properties: {
+          purpose: meta.purpose,
+          size_bytes: meta.totalSize,
+          duration_sec: probe.durationSec,
+          normalizing_in_background: false,
+          finalize_duration_ms: Date.now() - finalizeStartMs,
+          sync_method: inlineSync?.sync.method,
+          sync_offset_sec: inlineSync?.sync.offsetSec,
+          sync_confidence: inlineSync?.sync.confidence,
+        },
+      });
       return { status: "ready", result };
     }
 
@@ -2218,6 +2260,23 @@ export async function finalizeUploadSession(
           probe,
         });
       }
+
+      captureServerPostHogEvent({
+        distinctId: meta.userId,
+        workspaceId: meta.workspaceId,
+        event: "studio_server_upload_finalized",
+        properties: {
+          purpose: meta.purpose,
+          size_bytes: meta.totalSize,
+          duration_sec: probe.durationSec,
+          normalizing_in_background: true,
+          normalization_reasons: reasons,
+          finalize_duration_ms: Date.now() - finalizeStartMs,
+          sync_method: inlineSync?.sync.method,
+          sync_offset_sec: inlineSync?.sync.offsetSec,
+          sync_confidence: inlineSync?.sync.confidence,
+        },
+      });
 
       return { status: "ready", result };
     }

@@ -97,6 +97,12 @@ import {
   useStudioDirtyGuard,
   WorkspaceAvatar,
 } from "#/containers/socials/studio-ui";
+import {
+  captureStudioError,
+  identifyStudioUser,
+  resetStudioPostHogUser,
+  trackStudioEvent,
+} from "#/lib/posthog";
 import { usePwaUpdate } from "#/lib/pwa-update";
 import { useStudioEvents } from "#/lib/use-studio-events";
 import {
@@ -138,7 +144,10 @@ export const Route = createFileRoute("/socials")({
     }
   },
   pendingComponent: StudioPageSkeleton,
-  errorComponent: ({ error, reset }) => <StudioRouteErrorFallback error={error} reset={reset} />,
+  errorComponent: ({ error, reset }) => {
+    captureStudioError(error, { source: "socials_route_error_boundary" });
+    return <StudioRouteErrorFallback error={error} reset={reset} />;
+  },
   component: SocialAutopilotStudioShell,
 });
 
@@ -206,6 +215,35 @@ function SocialAutopilotStudioLayout() {
   const [installDismissed, setInstallDismissed] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const pwaUpdate = usePwaUpdate();
+
+  // Identify authenticated user + active workspace group in PostHog
+  useEffect(() => {
+    if (!data.user?.id) return;
+    identifyStudioUser({
+      userId: data.user.id,
+      email: data.user.email,
+      name: data.user.name,
+      workspaceId: data.activeWorkspace?.id ?? null,
+      workspaceName: data.activeWorkspace?.name ?? data.profile.stageName ?? null,
+      workspaceKind: data.activeWorkspace?.kind ?? null,
+      planTier: data.organization?.planTier ?? null,
+    });
+  }, [
+    data.user?.id,
+    data.user?.email,
+    data.user?.name,
+    data.activeWorkspace?.id,
+    data.activeWorkspace?.name,
+    data.activeWorkspace?.kind,
+    data.profile.stageName,
+    data.organization?.planTier,
+  ]);
+
+  useEffect(() => {
+    if (pwaUpdate.updateAvailable && pwaUpdate.updateSource) {
+      trackStudioEvent("studio_pwa_update_available", { source: pwaUpdate.updateSource });
+    }
+  }, [pwaUpdate.updateAvailable, pwaUpdate.updateSource]);
 
   // Workspace creation modal state
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
@@ -280,9 +318,11 @@ function SocialAutopilotStudioLayout() {
     try {
       dirtyGuard?.clearAllDirty();
       await switchWorkspaceServerFn({ data: { workspaceId } });
+      trackStudioEvent("studio_workspace_switched", { workspace_id: workspaceId });
       await router.invalidate();
       toast.success("Switched workspace");
     } catch (err) {
+      captureStudioError(err, { source: "workspace", action: "switch" });
       toast.error(err instanceof Error ? err.message : "Could not switch workspace");
     } finally {
       setIsSwitchingWorkspace(false);
@@ -315,9 +355,11 @@ function SocialAutopilotStudioLayout() {
       setCreateWorkspaceOpen(false);
       setNewWsName("");
       setNewWsVoice("");
+      trackStudioEvent("studio_workspace_created", { kind: newWsKind, default_mode: newWsMode });
       await router.invalidate();
       toast.success(`Created workspace "${res.workspace.name}"`);
     } catch (err) {
+      captureStudioError(err, { source: "workspace", action: "create" });
       toast.error(err instanceof Error ? err.message : "Could not create workspace");
     } finally {
       setIsCreatingWorkspace(false);
@@ -383,6 +425,7 @@ function SocialAutopilotStudioLayout() {
     try {
       await installPrompt.prompt();
       const choice = await installPrompt.userChoice;
+      trackStudioEvent("studio_pwa_installed", { outcome: choice.outcome });
       if (choice.outcome === "accepted") {
         toast.success("Studio installed to your home screen!");
       }
@@ -418,11 +461,14 @@ function SocialAutopilotStudioLayout() {
     setIsSigningOut(true);
     try {
       dirtyGuard?.clearAllDirty();
+      trackStudioEvent("studio_auth_signout", {});
       await signOut();
+      resetStudioPostHogUser();
       toast.success("Signed out of studio");
       setConfirmSignOutOpen(false);
       await navigate({ to: "/login", search: { reason: "signed_out" } });
-    } catch {
+    } catch (err) {
+      captureStudioError(err, { source: "auth", action: "signout" });
       toast.error("Could not sign out");
       setIsSigningOut(false);
     }
@@ -982,6 +1028,9 @@ function SocialAutopilotStudioLayout() {
                 variant="outline"
                 disabled={pwaUpdate.isApplyingUpdate}
                 onClick={() => {
+                  trackStudioEvent("studio_pwa_update_applied", {
+                    source: pwaUpdate.updateSource,
+                  });
                   dirtyGuard?.clearAllDirty();
                   void pwaUpdate.applyUpdate();
                 }}

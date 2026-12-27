@@ -52,6 +52,7 @@ import {
   runPipelinedBatchUpload,
 } from "#/lib/batch-upload-pipeline";
 import { MAX_VIDEO_DURATION_SEC } from "#/lib/upload-policy";
+import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import {
   bulkUpdateBrollClipsServerFn,
@@ -755,12 +756,18 @@ export function BrollVaultTab({
             : "Upload cancelled.",
         );
       } else if (uploaded > 0 && failed === 0) {
+        trackStudioEvent("studio_vault_upload_completed", { file_count: uploaded });
         toast.success(
           `Added ${uploaded} clip${uploaded > 1 ? "s" : ""} to B-Roll Vault (protected from auto-cleanup).`,
         );
       } else if (uploaded > 0 && failed > 0) {
+        trackStudioEvent("studio_vault_upload_completed", { file_count: uploaded });
         toast.warning(`Uploaded ${uploaded} clip(s); ${failed} failed — see details below.`);
       } else {
+        captureStudioError(new Error(perFileResults[0]?.error || "Vault upload failed"), {
+          source: "broll_vault",
+          action: "upload_clips",
+        });
         toast.error(perFileResults[0]?.error || "Vault upload failed");
       }
     } finally {
@@ -807,6 +814,10 @@ export function BrollVaultTab({
         },
       });
       await onRefresh();
+      trackStudioEvent("studio_vault_fill_batch_queued", {
+        count: res.createdCount,
+        clip_style: clipStyle,
+      });
       const msg = `Queued ${res.createdCount} Vault draft${res.createdCount > 1 ? "s" : ""} into Review Inbox.`;
       setLastQueuedBanner(msg);
       toast.success(msg, {
@@ -816,6 +827,7 @@ export function BrollVaultTab({
         },
       });
     } catch (err) {
+      captureStudioError(err, { source: "broll_vault", action: "generate_fill_batch" });
       toast.error(err instanceof Error ? err.message : "Could not generate Vault batch");
     } finally {
       setIsGenerating(false);
@@ -839,6 +851,9 @@ export function BrollVaultTab({
         },
       });
       await onRefresh();
+      trackStudioEvent("studio_vault_recycle_queued", {
+        catalog_item_id: item.catalogItemId,
+      });
       const msg = `Queued fresh "${item.trackTitle}" (${res.dropLabel}) cut into Review Inbox.`;
       setLastQueuedBanner(msg);
       toast.success(msg, {
@@ -848,6 +863,7 @@ export function BrollVaultTab({
         },
       });
     } catch (err) {
+      captureStudioError(err, { source: "broll_vault", action: "recycle_evergreen" });
       toast.error(err instanceof Error ? err.message : "Could not recycle track");
     } finally {
       setRecyclingId(null);

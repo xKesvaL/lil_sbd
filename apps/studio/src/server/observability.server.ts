@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { captureServerPostHogError } from "./posthog.server";
 
 export type LogLevel = "info" | "warn" | "error";
 
@@ -81,8 +82,23 @@ export function logStructuredEvent(
   }
 
   const line = JSON.stringify(entry);
-  if (level === "error") console.error(line);
-  else if (level === "warn") console.warn(line);
+  if (level === "error") {
+    console.error(line);
+    captureServerPostHogError({
+      distinctId: details?.userId,
+      workspaceId: details?.workspaceId,
+      source: event,
+      error:
+        typeof details?.meta?.error === "string"
+          ? details.meta.error
+          : `Server error event: ${event}`,
+      properties: {
+        correlation_id: details?.correlationId,
+        duration_ms: details?.durationMs,
+        ...(details?.meta ?? {}),
+      },
+    });
+  } else if (level === "warn") console.warn(line);
   else console.log(line);
   return entry;
 }

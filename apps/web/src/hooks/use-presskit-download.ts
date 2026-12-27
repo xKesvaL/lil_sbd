@@ -1,5 +1,6 @@
 import posthog from "posthog-js";
 import { useEffect, useRef, useState } from "react";
+import { captureWebError } from "#/lib/posthog";
 import {
   collectPressKitFiles,
   getZipArchiveName,
@@ -58,6 +59,11 @@ export function usePressKitDownload() {
     }
 
     console.error("[PressKit Download] Failed", error);
+    captureWebError(error, {
+      source: "presskit_download",
+      action: "download_presskit",
+      extra: { target: targetName },
+    });
     setStatus({ state: "error", targetName });
   }
 
