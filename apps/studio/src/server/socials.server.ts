@@ -78,10 +78,16 @@ import {
   recordAuditLog,
 } from "./entitlements.server";
 import {
+  applyWeeklyAiSyncImport,
+  createGrowthExperiment,
   getWorkspaceAnalyticsSummary,
   recordPostMetricsSnapshot,
   syncWorkspaceAnalyticsSnapshots,
+  updateDirectorConfig,
+  updateFeatureIdeaStatus,
+  updateGrowthExperimentStatus,
 } from "./analytics.server";
+import type { WeeklyAiSyncPayload } from "./socials.schemas";
 import {
   exportWorkspaceComplianceBundle,
   listWorkspaceAuditLogs,
@@ -4776,6 +4782,7 @@ export async function recordManualPostMetricsImpl(data: {
   comments?: number;
   shares?: number;
   saves?: number;
+  downstreamClicks?: number;
   completionRatePct?: number | null;
 }) {
   const { session, workspace } = await requireWorkspaceSessionImpl();
@@ -4797,6 +4804,7 @@ export async function recordManualPostMetricsImpl(data: {
     comments: data.comments,
     shares: data.shares,
     saves: data.saves,
+    downstreamClicks: data.downstreamClicks,
     completionRatePct: data.completionRatePct,
   });
 }
@@ -4804,6 +4812,111 @@ export async function recordManualPostMetricsImpl(data: {
 export async function syncWorkspaceAnalyticsImpl() {
   const { session, workspace } = await requireWorkspaceSessionImpl();
   return syncWorkspaceAnalyticsSnapshots(session.user.id, workspace.id);
+}
+
+export async function createGrowthExperimentImpl(data: {
+  title: string;
+  hypothesis: string;
+  variable: "pacing_preset" | "content_mode" | "hook_style" | "cta_type" | "platform_focus";
+  controlValue: string;
+  challengerValue: string;
+  targetPlatform?: SocialPlatform | null;
+  targetSamplePosts?: number;
+  targetMinViews?: number;
+  activateImmediately?: boolean;
+  source?: "auto_director" | "weekly_ai_sync" | "manual";
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return createGrowthExperiment({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    ...data,
+  });
+}
+
+export async function updateGrowthExperimentStatusImpl(data: {
+  experimentId: string;
+  status:
+    | "active"
+    | "queued"
+    | "completed_winner"
+    | "completed_inconclusive"
+    | "retired_guardrail"
+    | "archived";
+  resultSummary?: string;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return updateGrowthExperimentStatus({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    ...data,
+  });
+}
+
+export async function updateFeatureIdeaStatusImpl(data: {
+  ideaId: string;
+  status: "backlog" | "planned" | "shipped" | "dismissed";
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return updateFeatureIdeaStatus({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    ...data,
+  });
+}
+
+export async function updateDirectorConfigImpl(data: {
+  exploreRatioPct?: number;
+  minSamplePosts?: number;
+  minViewsThreshold?: number;
+  preferredPreset?: EditPreset | null;
+  preferredContentMode?: ContentMode | null;
+  preferredHookStyle?:
+    | "curiosity"
+    | "contrarian"
+    | "tutorial"
+    | "pov"
+    | "showcase"
+    | "direct_drop"
+    | "story"
+    | "other"
+    | null;
+  preferredCtaType?:
+    | "bio_link"
+    | "stream_now"
+    | "pre_save"
+    | "free_download"
+    | "comment_prompt"
+    | "follow"
+    | "none"
+    | null;
+  directorNotes?: string;
+  unretireVariant?: {
+    variable: "pacing_preset" | "content_mode" | "hook_style" | "cta_type" | "platform_focus";
+    value: string;
+  };
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return updateDirectorConfig({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    ...data,
+  });
+}
+
+export async function applyWeeklyAiSyncImpl(data: {
+  rawAiResponse: string;
+  payload: WeeklyAiSyncPayload;
+  activateFirstExperiment?: boolean;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  return applyWeeklyAiSyncImport({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    rawAiResponse: data.rawAiResponse,
+    payload: data.payload,
+    activateFirstExperiment: data.activateFirstExperiment,
+  });
 }
 
 // ============================================================================

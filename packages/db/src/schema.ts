@@ -409,6 +409,63 @@ export interface EditRecipeFxEvent {
   intensity: number;
 }
 
+export type ExperimentVariable =
+  | "pacing_preset"
+  | "content_mode"
+  | "hook_style"
+  | "cta_type"
+  | "platform_focus";
+
+export type ExperimentStatus =
+  | "active"
+  | "queued"
+  | "completed_winner"
+  | "completed_inconclusive"
+  | "retired_guardrail"
+  | "archived";
+
+export type ExperimentSource = "auto_director" | "weekly_ai_sync" | "manual";
+
+export type HookStyleTag =
+  | "curiosity"
+  | "contrarian"
+  | "tutorial"
+  | "pov"
+  | "showcase"
+  | "direct_drop"
+  | "story"
+  | "other";
+
+export type CtaTypeTag =
+  | "bio_link"
+  | "stream_now"
+  | "pre_save"
+  | "free_download"
+  | "comment_prompt"
+  | "follow"
+  | "none";
+
+export type FeatureIdeaCategory = "editing" | "marketing_growth";
+export type FeatureIdeaImpact = "high" | "medium" | "low";
+export type FeatureIdeaEffort = "low" | "medium" | "high";
+export type FeatureIdeaStatus = "backlog" | "planned" | "shipped" | "dismissed";
+
+export interface RetiredVariantEntry {
+  variable: ExperimentVariable;
+  value: string;
+  reason: string;
+  retiredAt: string;
+}
+
+export interface DirectorAppliedBias {
+  preferredPreset?: EditPreset | null;
+  preferredContentMode?: ContentMode | null;
+  preferredHookStyle?: HookStyleTag | null;
+  preferredCtaType?: CtaTypeTag | null;
+  exploreRatioPct?: number;
+  directorNotes?: string;
+}
+
 export interface PostEditRecipe {
   mode: EditMode;
   preset: EditPreset;
@@ -423,6 +480,14 @@ export interface PostEditRecipe {
   hookOverlayText?: string;
   segments: EditRecipeSegment[];
   fxEvents: EditRecipeFxEvent[];
+  experimentMeta?: {
+    experimentId?: string;
+    arm: "exploit" | "explore";
+    variable?: ExperimentVariable;
+    variantValue?: string;
+    hookStyle?: HookStyleTag;
+    ctaType?: CtaTypeTag;
+  };
   aiDirector?: {
     source: "gemini" | "deterministic_fallback";
     model?: string;
@@ -875,9 +940,101 @@ export const postMetricsSnapshots = pgTable("post_metrics_snapshots", {
   comments: integer("comments").notNull().default(0),
   shares: integer("shares").notNull().default(0),
   saves: integer("saves").notNull().default(0),
+  downstreamClicks: integer("downstream_clicks").notNull().default(0),
   watchTimeSec: doublePrecision("watch_time_sec"),
   completionRatePct: doublePrecision("completion_rate_pct"),
   capturedAt: timestamp("captured_at").notNull().defaultNow(),
+});
+
+export const directorConfigs = pgTable("director_configs", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .unique()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  exploreRatioPct: integer("explore_ratio_pct").notNull().default(20),
+  minSamplePosts: integer("min_sample_posts").notNull().default(5),
+  minViewsThreshold: integer("min_views_threshold").notNull().default(1000),
+  preferredPreset: text("preferred_preset").$type<EditPreset | null>(),
+  preferredContentMode: text("preferred_content_mode").$type<ContentMode | null>(),
+  preferredHookStyle: text("preferred_hook_style").$type<HookStyleTag | null>(),
+  preferredCtaType: text("preferred_cta_type").$type<CtaTypeTag | null>(),
+  retiredVariants: jsonb("retired_variants").$type<RetiredVariantEntry[]>().notNull().default([]),
+  directorNotes: text("director_notes").notNull().default(""),
+  lastWeeklySyncAt: timestamp("last_weekly_sync_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const weeklyAiDigests = pgTable("weekly_ai_digests", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  weekStartDate: timestamp("week_start_date").notNull(),
+  weekEndDate: timestamp("week_end_date").notNull(),
+  bottleneckDiagnosis: text("bottleneck_diagnosis").notNull(),
+  sampleSizeWarning: text("sample_size_warning"),
+  keepFormulaSummary: text("keep_formula_summary").notNull(),
+  appliedBias: jsonb("applied_bias").$type<DirectorAppliedBias>().notNull().default({}),
+  rawAiResponse: text("raw_ai_response").notNull().default(""),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const growthExperiments = pgTable("growth_experiments", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  hypothesis: text("hypothesis").notNull(),
+  variable: text("variable").$type<ExperimentVariable>().notNull(),
+  controlValue: text("control_value").notNull(),
+  challengerValue: text("challenger_value").notNull(),
+  targetPlatform: text("target_platform").$type<SocialPlatform | null>(),
+  status: text("status").$type<ExperimentStatus>().notNull().default("queued"),
+  targetSamplePosts: integer("target_sample_posts").notNull().default(5),
+  targetMinViews: integer("target_min_views").notNull().default(2500),
+  source: text("source").$type<ExperimentSource>().notNull().default("manual"),
+  weeklyDigestId: text("weekly_digest_id").references(() => weeklyAiDigests.id, {
+    onDelete: "set null",
+  }),
+  resultSummary: text("result_summary"),
+  startedAt: timestamp("started_at"),
+  completedAt: timestamp("completed_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const saasFeatureIdeas = pgTable("saas_feature_ideas", {
+  id: text("id").primaryKey(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  weeklyDigestId: text("weekly_digest_id").references(() => weeklyAiDigests.id, {
+    onDelete: "set null",
+  }),
+  category: text("category").$type<FeatureIdeaCategory>().notNull(),
+  title: text("title").notNull(),
+  rationale: text("rationale").notNull(),
+  impact: text("impact").$type<FeatureIdeaImpact>().notNull().default("medium"),
+  effort: text("effort").$type<FeatureIdeaEffort>().notNull().default("medium"),
+  priorityScore: integer("priority_score").notNull().default(50),
+  status: text("status").$type<FeatureIdeaStatus>().notNull().default("backlog"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
 export const referralCodes = pgTable("referral_codes", {
@@ -974,6 +1131,10 @@ export type NotificationRecord = typeof notifications.$inferSelect;
 export type ReviewLinkRecord = typeof reviewLinks.$inferSelect;
 export type ReviewCommentRecord = typeof reviewComments.$inferSelect;
 export type PostMetricsSnapshotRecord = typeof postMetricsSnapshots.$inferSelect;
+export type DirectorConfigRecord = typeof directorConfigs.$inferSelect;
+export type WeeklyAiDigestRecord = typeof weeklyAiDigests.$inferSelect;
+export type GrowthExperimentRecord = typeof growthExperiments.$inferSelect;
+export type SaasFeatureIdeaRecord = typeof saasFeatureIdeas.$inferSelect;
 export type ReferralCodeRecord = typeof referralCodes.$inferSelect;
 export type ApiKeyRecord = typeof apiKeys.$inferSelect;
 export type OutboundWebhookRecord = typeof outboundWebhooks.$inferSelect;

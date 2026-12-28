@@ -4,8 +4,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vite-plus/test";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import { socialConnections, socialPosts, user } from "@lilsbd/db/schema";
 import {
+  applyWeeklyAiSyncImport,
+  createGrowthExperiment,
   getWorkspaceAnalyticsSummary,
   recordPostMetricsSnapshot,
+  resolveDirectorSlotAssignment,
   syncWorkspaceAnalyticsSnapshots,
 } from "./analytics.server";
 import {
@@ -273,8 +276,12 @@ describe("Phase 3 — Realtime SSE, Notifications, Approval Links, Analytics & P
     expect(summary.totalViews).toBe(160_000);
     expect(summary.trackedPostsCount).toBe(2);
     expect(summary.publishedPostsCount).toBe(2);
-    expect(summary.winningPreset).toBe("hard");
-    expect(summary.closedLoopPromptHint).toContain("hard");
+    // Sample-size gate: 2 tracked posts must NOT prematurely declare a winning preset
+    expect(summary.winningPreset).toBeNull();
+    expect(summary.directorState.status).toBe("gathering_baseline");
+    expect(summary.directorState.sampleGate.isMet).toBe(false);
+    expect(summary.directorState.leadingPresetCandidate?.preset).toBe("hard");
+    expect(summary.closedLoopPromptHint).toContain("Gathering baseline");
     expect(summary.closedLoopPromptHint).toContain("Wait for the 220 BPM switch");
 
     const musicMode = summary.modeComparison.find((m) => m.mode === "music");
@@ -633,5 +640,186 @@ describe("Phase 3 — Realtime SSE, Notifications, Approval Links, Analytics & P
     });
     expect(refAfter.signupsCount).toBe(1);
     expect(refAfter.creditsAwarded).toBe(REFERRAL_BONUS_RENDERS);
+  });
+
+  it("enforces sample-size gate, modular building-block attribution, 80/20 Explore vs Exploit slots, safety guardrails, and Weekly AI Sync import", async () => {
+    const userId = `u-p3-exp-${randomUUID()}`;
+    await db.insert(user).values({
+      id: userId,
+      name: "Experiment Director",
+      email: `${userId}@example.com`,
+    });
+    const ctx = await ensureWorkspaceContext(userId);
+
+    // 1. Create 6 tracked Music posts: 3 strong "hard" posts + 3 tanking "subtle" posts
+    const postIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const id = randomUUID();
+      postIds.push(id);
+      const isStrong = i < 3;
+      await db.insert(socialPosts).values({
+        id,
+        userId,
+        workspaceId: ctx.workspace.id,
+        title: isStrong ? `Hard Zaag Drop #${i + 1}` : `Subtle Ambient Cut #${i + 1}`,
+        contentMode: "music",
+        status: "posted",
+        reviewStatus: "published",
+        postedAt: new Date(),
+        onScreenHookEn: isStrong ? `Wait for the 210 BPM switch #${i + 1}` : "",
+        captionEn: isStrong ? "Out everywhere — stream on Spotify" : "New snippet",
+        platforms: ["instagram_reels"],
+        editRecipe: {
+          mode: "single_take",
+          preset: isStrong ? "hard" : "subtle",
+          masterStartSec: 30,
+          masterEndSec: 46,
+          audioHeadroomDb: -1.5,
+          burnHookOverlay: isStrong,
+          hookOverlayText: isStrong ? `Wait for the 210 BPM switch #${i + 1}` : undefined,
+          segments: [],
+          fxEvents: [],
+        },
+      });
+
+      await recordPostMetricsSnapshot({
+        userId,
+        workspaceId: ctx.workspace.id,
+        postId: id,
+        platform: "instagram_reels",
+        views: isStrong ? 20_000 : 1_200, // Rolling avg = 10,600; subtle avg = 1,200 (< 55% baseline -> auto-retired!)
+        likes: isStrong ? 1_800 : 60,
+        shares: isStrong ? 250 : 5,
+        saves: isStrong ? 310 : 8,
+        downstreamClicks: isStrong ? 90 : 2,
+        completionRatePct: isStrong ? 66 : 32,
+      });
+    }
+
+    const summary = await getWorkspaceAnalyticsSummary(userId, ctx.workspace.id);
+    // Sample gate met (6 >= 5 posts and 63,600 >= 1,000 views) -> winningPreset declared!
+    expect(summary.directorState.sampleGate.isMet).toBe(true);
+    expect(summary.winningPreset).toBe("hard");
+    expect(summary.totalDownstreamClicks).toBe(276);
+    expect(summary.clickThroughRatePct).toBeGreaterThan(0);
+
+    // Safety guardrail auto-retired the tanking "subtle" preset
+    const subtleBlock = summary.buildingBlocks.presets.find((b) => b.value === "subtle");
+    expect(subtleBlock?.guardrailStatus).toBe("retired");
+    expect(summary.directorState.guardrailAlerts.some((a) => a.value === "subtle")).toBe(true);
+    expect(
+      summary.directorState.config.retiredVariants.some(
+        (r) => r.variable === "pacing_preset" && r.value === "subtle",
+      ),
+    ).toBe(true);
+
+    // Auto-suggested experiment detects 0% Creator Brand Mode
+    expect(summary.directorState.autoSuggestedExperiment?.variable).toBe("content_mode");
+    expect(summary.directorState.autoSuggestedExperiment?.challengerValue).toBe("creator_brand");
+
+    // 2. Import a BYO-AI Weekly Sync reply -> persists digest, updates bias, queues experiments & logs ranked feature ideas
+    const syncRes = await applyWeeklyAiSyncImport({
+      userId,
+      workspaceId: ctx.workspace.id,
+      rawAiResponse: "Full weekly AI reply prose...",
+      activateFirstExperiment: true,
+      payload: {
+        schemaVersion: 1,
+        bottleneckDiagnosis: "Creator Brand Mode is at 0% and subtle edits tank retention.",
+        sampleSizeWarning: null,
+        keepFormulaSummary: "Keep hard pacing with curiosity hooks for 80% of slots.",
+        directorBias: {
+          preferredPreset: "hard",
+          preferredContentMode: "music",
+          preferredHookStyle: "curiosity",
+          preferredCtaType: "stream_now",
+          exploreRatioPct: 20,
+          directorNotes: "Avoid subtle edits; test punchy challenger next.",
+        },
+        experiments: [
+          {
+            title: "Test punchy pacing on 20% Explore slots",
+            hypothesis: "Punchy pacing may preserve completion while cutting visual fatigue.",
+            variable: "pacing_preset",
+            controlValue: "hard",
+            challengerValue: "punchy",
+            targetPlatform: null,
+            targetSamplePosts: 5,
+            targetMinViews: 5000,
+          },
+          {
+            title: "Test Creator Brand Mode studio clips",
+            hypothesis: "Talking-head studio tips raise saves and bio link clicks.",
+            variable: "content_mode",
+            controlValue: "music",
+            challengerValue: "creator_brand",
+            targetPlatform: "tiktok",
+            targetSamplePosts: 5,
+            targetMinViews: 2500,
+          },
+        ],
+        featureIdeas: [
+          {
+            category: "editing",
+            title: "Automated 2-second kinetic hook caption templates",
+            rationale: "Videos with explicit curiosity hooks averaged 16x higher views.",
+            impact: "high",
+            effort: "low",
+          },
+          {
+            category: "marketing_growth",
+            title: "Per-video smart-link UTM attribution",
+            rationale: "Connect downstream clicks directly to each hook & CTA.",
+            impact: "high",
+            effort: "medium",
+          },
+        ],
+      },
+    });
+    expect(syncRes.experimentsQueued).toBe(2);
+    expect(syncRes.ideasLogged).toBe(2);
+
+    const afterSync = await getWorkspaceAnalyticsSummary(userId, ctx.workspace.id);
+    expect(afterSync.latestWeeklyDigest?.bottleneckDiagnosis).toContain("Creator Brand Mode");
+    expect(afterSync.experiments.filter((e) => e.status === "active")).toHaveLength(1);
+    expect(afterSync.experiments.filter((e) => e.status === "queued")).toHaveLength(1);
+    expect(afterSync.featureIdeas).toHaveLength(2);
+    expect(afterSync.featureIdeas[0]!.priorityScore).toBeGreaterThan(
+      afterSync.featureIdeas[1]!.priorityScore,
+    );
+
+    // 3. Verify 80/20 Director slot assignment (at 6 existing posts -> slot 7 is Exploit; insert 3 more posts -> 9 posts -> slot 10 is Explore!)
+    const slot7 = await resolveDirectorSlotAssignment(userId, ctx.workspace.id);
+    expect(slot7.arm).toBe("exploit");
+    expect(slot7.presetOverride).toBe("hard");
+
+    for (let j = 0; j < 3; j++) {
+      await db.insert(socialPosts).values({
+        id: randomUUID(),
+        userId,
+        workspaceId: ctx.workspace.id,
+        title: `Queued Slot ${j + 1}`,
+        contentMode: "music",
+        status: "ready",
+        platforms: ["instagram_reels"],
+      });
+    }
+    const slot10 = await resolveDirectorSlotAssignment(userId, ctx.workspace.id);
+    expect(slot10.arm).toBe("explore");
+    expect(slot10.presetOverride).toBe("punchy");
+    expect(slot10.experimentId).toBeTruthy();
+
+    // 4. Manual experiment creation queues when an active experiment is already running
+    const queuedManual = await createGrowthExperiment({
+      userId,
+      workspaceId: ctx.workspace.id,
+      title: "Test comment prompt CTA",
+      hypothesis: "Question CTAs double comment rate.",
+      variable: "cta_type",
+      controlValue: "stream_now",
+      challengerValue: "comment_prompt",
+      activateImmediately: true,
+    });
+    expect(queuedManual.status).toBe("queued");
   });
 });

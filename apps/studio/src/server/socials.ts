@@ -1,14 +1,20 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
+  applyWeeklyAiSyncInputSchema,
   approveReviewPostInputSchema,
   createAutoEditPostInputSchema,
   createAutopilotDraftInputSchema,
   createContentPackInputSchema,
+  createGrowthExperimentInputSchema,
   previewSyncRawClipsInputSchema,
+  recordManualPostMetricsInputSchema,
   rerenderPostInputSchema,
   setPostCoverFrameInputSchema,
   updateArtistProfileInputSchema,
+  updateDirectorConfigInputSchema,
+  updateFeatureIdeaStatusInputSchema,
+  updateGrowthExperimentStatusInputSchema,
   updateReviewPostInputSchema,
   updateTrackAudioMetadataInputSchema,
 } from "./socials.schemas";
@@ -1027,24 +1033,7 @@ export const getAnalyticsGrowthDashboardServerFn = createServerFn({ method: "GET
 );
 
 export const recordManualPostMetricsServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string().min(1),
-      platform: z.enum([
-        "instagram_reels",
-        "instagram_carousel",
-        "instagram_story",
-        "tiktok",
-        "youtube_shorts",
-      ]),
-      views: z.number().int().min(0),
-      likes: z.number().int().min(0).optional(),
-      comments: z.number().int().min(0).optional(),
-      shares: z.number().int().min(0).optional(),
-      saves: z.number().int().min(0).optional(),
-      completionRatePct: z.number().min(0).max(100).nullable().optional(),
-    }),
-  )
+  .validator(recordManualPostMetricsInputSchema)
   .handler(async ({ data }) => {
     const { recordManualPostMetricsImpl } = await import("./socials.server");
     return recordManualPostMetricsImpl({
@@ -1059,6 +1048,41 @@ export const syncWorkspaceAnalyticsServerFn = createServerFn({ method: "POST" })
     return syncWorkspaceAnalyticsImpl();
   },
 );
+
+export const createGrowthExperimentServerFn = createServerFn({ method: "POST" })
+  .validator(createGrowthExperimentInputSchema)
+  .handler(async ({ data }) => {
+    const { createGrowthExperimentImpl } = await import("./socials.server");
+    return createGrowthExperimentImpl(data);
+  });
+
+export const updateGrowthExperimentStatusServerFn = createServerFn({ method: "POST" })
+  .validator(updateGrowthExperimentStatusInputSchema)
+  .handler(async ({ data }) => {
+    const { updateGrowthExperimentStatusImpl } = await import("./socials.server");
+    return updateGrowthExperimentStatusImpl(data);
+  });
+
+export const updateFeatureIdeaStatusServerFn = createServerFn({ method: "POST" })
+  .validator(updateFeatureIdeaStatusInputSchema)
+  .handler(async ({ data }) => {
+    const { updateFeatureIdeaStatusImpl } = await import("./socials.server");
+    return updateFeatureIdeaStatusImpl(data);
+  });
+
+export const updateDirectorConfigServerFn = createServerFn({ method: "POST" })
+  .validator(updateDirectorConfigInputSchema)
+  .handler(async ({ data }) => {
+    const { updateDirectorConfigImpl } = await import("./socials.server");
+    return updateDirectorConfigImpl(data);
+  });
+
+export const applyWeeklyAiSyncServerFn = createServerFn({ method: "POST" })
+  .validator(applyWeeklyAiSyncInputSchema)
+  .handler(async ({ data }) => {
+    const { applyWeeklyAiSyncImpl } = await import("./socials.server");
+    return applyWeeklyAiSyncImpl(data);
+  });
 
 // ============================================================================
 // 12. Phase 4 — Stripe Billing, Developer API Keys, Webhooks & Compliance Export

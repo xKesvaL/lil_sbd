@@ -10,13 +10,19 @@ import type {
 import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import type { BatchUploadController, BatchUploadSnapshot } from "#/lib/batch-upload-pipeline";
 import {
+  applyWeeklyAiSyncInputSchema,
   approveReviewPostInputSchema,
   createAutoEditPostInputSchema,
   createAutopilotDraftInputSchema,
   createContentPackInputSchema,
+  createGrowthExperimentInputSchema,
   previewSyncRawClipsInputSchema,
+  recordManualPostMetricsInputSchema,
   rerenderPostInputSchema,
   updateArtistProfileInputSchema,
+  updateDirectorConfigInputSchema,
+  updateFeatureIdeaStatusInputSchema,
+  updateGrowthExperimentStatusInputSchema,
   updateReviewPostInputSchema,
 } from "#/server/socials.schemas";
 
@@ -59,6 +65,30 @@ const mockUpdateArtistProfile = vi.fn(async (input: { data: unknown }) => {
   updateArtistProfileInputSchema.parse(input.data);
   return { ok: true };
 });
+const mockApplyWeeklyAiSync = vi.fn(async (input: { data: unknown }) => {
+  applyWeeklyAiSyncInputSchema.parse(input.data);
+  return { digestId: "digest-1", experimentsQueued: 1, ideasLogged: 2 };
+});
+const mockCreateGrowthExperiment = vi.fn(async (input: { data: unknown }) => {
+  createGrowthExperimentInputSchema.parse(input.data);
+  return { id: "exp-1", status: "active" };
+});
+const mockUpdateGrowthExperimentStatus = vi.fn(async (input: { data: unknown }) => {
+  updateGrowthExperimentStatusInputSchema.parse(input.data);
+  return { id: "exp-1", status: "completed_winner" };
+});
+const mockUpdateFeatureIdeaStatus = vi.fn(async (input: { data: unknown }) => {
+  updateFeatureIdeaStatusInputSchema.parse(input.data);
+  return { id: "idea-1", status: "planned" };
+});
+const mockUpdateDirectorConfig = vi.fn(async (input: { data: unknown }) => {
+  updateDirectorConfigInputSchema.parse(input.data);
+  return { id: "cfg-1" };
+});
+const mockRecordManualPostMetrics = vi.fn(async (input: { data: unknown }) => {
+  recordManualPostMetricsInputSchema.parse(input.data);
+  return { id: "snap-1" };
+});
 
 vi.mock("#/lib/batch-upload-pipeline", async (importOriginal) => {
   const actual = await importOriginal<typeof import("#/lib/batch-upload-pipeline")>();
@@ -87,12 +117,15 @@ vi.mock("@tanstack/react-router", () => ({
 vi.mock("#/server/socials", () => ({
   analyzeAllCatalogTracksServerFn: vi.fn(),
   analyzeCatalogTrackServerFn: vi.fn(),
+  applyWeeklyAiSyncServerFn: (input: { data: unknown }) => mockApplyWeeklyAiSync(input),
   approveAllReviewPostsServerFn: vi.fn(),
   approveReviewPostServerFn: (input: { data: unknown }) => mockApproveReviewPost(input),
   createAutoEditPostServerFn: (input: { data: unknown }) => mockCreateAutoEditPost(input),
   createAutopilotDraftServerFn: (input: { data: unknown }) => mockCreateAutopilotDraft(input),
   createContentPackServerFn: (input: { data: unknown }) => mockCreateContentPack(input),
+  createGrowthExperimentServerFn: (input: { data: unknown }) => mockCreateGrowthExperiment(input),
   createHashtagPresetServerFn: vi.fn(),
+  createReviewLinkServerFn: vi.fn(),
   deleteCampaignServerFn: vi.fn(),
   deleteCatalogItemServerFn: vi.fn(),
   deleteHashtagPresetServerFn: vi.fn(),
@@ -106,21 +139,28 @@ vi.mock("#/server/socials", () => ({
   publishPostNowServerFn: vi.fn(),
   publishPromoStoryToInstagramServerFn: vi.fn(),
   rebalanceAutopilotQueueServerFn: vi.fn(),
+  recordManualPostMetricsServerFn: (input: { data: unknown }) => mockRecordManualPostMetrics(input),
   rerenderPostServerFn: (input: { data: unknown }) => mockRerenderPost(input),
   rerollPostCopyServerFn: vi.fn(),
   rerollPostEditServerFn: vi.fn(),
   retryFailedPublishServerFn: vi.fn(),
+  revokeReviewLinkServerFn: vi.fn(),
   runMediaCleanupNowServerFn: vi.fn(),
   runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
   saveRawClipToVaultServerFn: vi.fn(),
   sendWeeklyDigestNowServerFn: vi.fn(),
   syncLilSbdCatalogServerFn: vi.fn().mockResolvedValue({ syncedCount: 0 }),
+  syncWorkspaceAnalyticsServerFn: vi.fn().mockResolvedValue({ syncedCount: 0, checkedCount: 0, errors: [] }),
   testDiscordWebhookServerFn: vi.fn(),
   testSocialConnectionServerFn: vi.fn(),
   toggleCampaignChecklistItemServerFn: vi.fn(),
   updateArtistProfileServerFn: (input: { data: unknown }) => mockUpdateArtistProfile(input),
   updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
+  updateDirectorConfigServerFn: (input: { data: unknown }) => mockUpdateDirectorConfig(input),
+  updateFeatureIdeaStatusServerFn: (input: { data: unknown }) => mockUpdateFeatureIdeaStatus(input),
+  updateGrowthExperimentStatusServerFn: (input: { data: unknown }) =>
+    mockUpdateGrowthExperimentStatus(input),
   updateHashtagPresetServerFn: vi.fn(),
   updateReviewPostServerFn: (input: { data: unknown }) => mockUpdateReviewPost(input),
   updateTrackAudioMetadataServerFn: vi.fn(),
@@ -128,6 +168,9 @@ vi.mock("#/server/socials", () => ({
   upsertCatalogItemServerFn: vi.fn(),
   upsertSocialConnectionServerFn: vi.fn(),
 }));
+
+import { AnalyticsGrowthTab } from "./analytics-growth-tab";
+import type { WorkspaceAnalyticsSummary } from "#/server/analytics.server";
 
 import { AutopilotQueueTab } from "./autopilot-queue-tab";
 import { CreateReviewTab } from "./create-review-tab";
@@ -1794,5 +1837,302 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     };
     expect(saved.data.defaultContentMode).toBe("creator_brand");
     expect(saved.data.alwaysPreviewSync).toBe(true);
+  });
+
+  it("renders AnalyticsGrowthTab with baseline-gathering gate, activates auto-suggested Creator Brand experiment, and runs the 2-step BYO-AI Weekly Sync flow with Zod validation", async () => {
+    mockApplyWeeklyAiSync.mockClear();
+    mockCreateGrowthExperiment.mockClear();
+
+    const partialAnalytics: WorkspaceAnalyticsSummary = {
+      totalViews: 4200,
+      totalLikes: 220,
+      totalComments: 12,
+      totalShares: 18,
+      totalSaves: 19,
+      totalDownstreamClicks: 0,
+      clickThroughRatePct: null,
+      engagementRatePct: 6.4,
+      avgCompletionRatePct: null,
+      trackedPostsCount: 2,
+      publishedPostsCount: 3,
+      platformBreakdown: [
+        {
+          platform: "instagram_reels",
+          postsTracked: 2,
+          views: 4200,
+          likes: 220,
+          comments: 12,
+          shares: 18,
+          saves: 19,
+          downstreamClicks: 0,
+          engagementRatePct: 6.4,
+          avgCompletionRatePct: null,
+        },
+      ],
+      modeComparison: [
+        {
+          mode: "music",
+          postsTracked: 2,
+          totalViews: 4200,
+          avgViewsPerPost: 2100,
+          engagementRatePct: 6.4,
+          avgCompletionRatePct: null,
+          downstreamClicks: 0,
+          shareOfViewsPct: 100,
+        },
+        {
+          mode: "creator_brand",
+          postsTracked: 0,
+          totalViews: 0,
+          avgViewsPerPost: 0,
+          engagementRatePct: 0,
+          avgCompletionRatePct: null,
+          downstreamClicks: 0,
+          shareOfViewsPct: 0,
+        },
+      ],
+      topPosts: [
+        {
+          postId: "p-1",
+          title: "PHONKYZAAG Drop",
+          contentMode: "music",
+          editPreset: "hard",
+          hookStyle: "curiosity",
+          ctaType: "stream_now",
+          hookText: "Wait for the 200 BPM switch",
+          totalViews: 2600,
+          downstreamClicks: 0,
+          engagementRatePct: 6.8,
+          avgCompletionRatePct: null,
+          platforms: ["instagram_reels"],
+          experimentArm: null,
+        },
+      ],
+      winningPreset: null,
+      closedLoopPromptHint: "Gathering baseline (2/5 tracked posts).",
+      directorState: {
+        status: "gathering_baseline",
+        sampleGate: {
+          minTrackedPosts: 5,
+          minVariantPosts: 3,
+          minViewsThreshold: 1000,
+          currentTrackedPosts: 2,
+          currentTotalViews: 4200,
+          postsRemaining: 3,
+          progressPct: 40,
+          isMet: false,
+        },
+        rollingBaseline: {
+          postsInWindow: 2,
+          avgViewsPerPost: 2100,
+          avgEngagementRatePct: 6.4,
+          avgCompletionRatePct: null,
+          avgCtrPct: null,
+        },
+        winningPreset: null,
+        leadingPresetCandidate: { preset: "hard", avgViews: 2100, postsTracked: 2 },
+        exploitRatioPct: 80,
+        exploreRatioPct: 20,
+        nextSlotArm: "exploit",
+        nextSlotSummary: "Baseline gathering (2/5 tracked posts).",
+        config: {
+          exploreRatioPct: 20,
+          minSamplePosts: 5,
+          minViewsThreshold: 1000,
+          preferredPreset: null,
+          preferredContentMode: null,
+          preferredHookStyle: null,
+          preferredCtaType: null,
+          directorNotes: "",
+          lastWeeklySyncAt: null,
+          retiredVariants: [],
+        },
+        guardrailAlerts: [],
+        autoSuggestedExperiment: {
+          title: "Test Creator Brand Mode (0% baseline)",
+          hypothesis: "Creator Brand Mode is sitting at 0% of tracked output.",
+          variable: "content_mode",
+          controlValue: "music",
+          challengerValue: "creator_brand",
+          targetPlatform: null,
+          targetSamplePosts: 5,
+          targetMinViews: 2500,
+        },
+      },
+      buildingBlocks: {
+        presets: [
+          {
+            variable: "pacing_preset",
+            value: "hard",
+            label: "Hard",
+            postsTracked: 2,
+            totalViews: 4200,
+            avgViews: 2100,
+            engagementRatePct: 6.4,
+            avgCompletionRatePct: null,
+            downstreamClicks: 0,
+            ctrPct: null,
+            baselineDeltaPct: 0,
+            guardrailStatus: "insufficient_sample",
+            guardrailReason: null,
+          },
+        ],
+        modes: [],
+        hookStyles: [],
+        ctaTypes: [],
+      },
+      experiments: [],
+      latestWeeklyDigest: null,
+      weeklyDigestsCount: 0,
+      featureIdeas: [],
+      weeklyTelemetry7d: {
+        workspaceName: "LIL SBD",
+        windowStartIso: "2026-12-21T00:00:00.000Z",
+        windowEndIso: "2026-12-28T00:00:00.000Z",
+        sampleGate: {
+          minTrackedPosts: 5,
+          minViewsThreshold: 1000,
+          trackedPostsTotal: 2,
+          trackedPosts7d: 2,
+          totalViewsTotal: 4200,
+          totalViews7d: 4200,
+          isSampleSufficient: false,
+        },
+        overallTotals: {
+          views: 4200,
+          engagementRatePct: 6.4,
+          avgCompletionRatePct: null,
+          downstreamClicks: 0,
+          publishedPostsCount: 3,
+          trackedPostsCount: 2,
+        },
+        window7dTotals: {
+          views: 4200,
+          likes: 220,
+          comments: 12,
+          shares: 18,
+          saves: 19,
+          downstreamClicks: 0,
+          engagementRatePct: 6.4,
+          avgCompletionRatePct: null,
+          trackedPostsCount: 2,
+        },
+        directorPolicy: {
+          status: "gathering_baseline",
+          exploreRatioPct: 20,
+          exploitRatioPct: 80,
+          winningPreset: null,
+          leadingPresetCandidate: "hard",
+          preferredPreset: null,
+          preferredContentMode: null,
+          preferredHookStyle: null,
+          preferredCtaType: null,
+          retiredVariants: [],
+        },
+        platformBreakdown: [],
+        modeComparison: [],
+        buildingBlocks: { presets: [], hookStyles: [], ctaTypes: [] },
+        activeExperiments: [],
+        recentPosts7d: [],
+      },
+    };
+
+    const onRefresh = vi.fn(async () => {});
+    render(
+      <AnalyticsGrowthTab
+        workspaceName="LIL SBD"
+        posts={[]}
+        analytics={partialAnalytics}
+        reviewLinks={[]}
+        referral={{
+          id: "ref-1",
+          code: "LILSBD-123456",
+          organizationId: "org-1",
+          ownerUserId: "u-1",
+          signupsCount: 0,
+          creditsAwarded: 0,
+          createdAt: NOW,
+        }}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    // 1. Sample-size gate prevents premature winner declaration & partial metrics render cleanly
+    expect(screen.getByText(/Gathering Baseline \(2\/5 posts\)/i)).toBeTruthy();
+    expect(screen.queryByText(/Winning Preset:/i)).toBeNull();
+    expect(screen.getByText(/Creator Brand \(0%\)/i)).toBeTruthy();
+    expect(screen.queryByText(/NaN/)).toBeNull();
+
+    // 2. Activate auto-suggested Creator Brand experiment (validated via createGrowthExperimentInputSchema)
+    fireEvent.click(screen.getByRole("button", { name: /Activate 20% Test/i }));
+    await waitFor(() => {
+      expect(mockCreateGrowthExperiment).toHaveBeenCalledTimes(1);
+    });
+
+    // 3. Open Weekly AI Sync 2-step dialog, verify formatting error feedback, then apply valid reply
+    fireEvent.click(screen.getByRole("button", { name: /^Weekly AI Sync$/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Weekly AI Sync \(BYO-AI Loop\)/i)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Next: Paste Reply/i }));
+    const textarea = await screen.findByLabelText(/Paste your AI's full response/i);
+
+    // Malformed reply -> clear error message, confirm disabled
+    fireEvent.change(textarea, { target: { value: "Just some prose without JSON." } });
+    expect(await screen.findByText(/No JSON block found/i)).toBeTruthy();
+    const confirmBtn = screen.getByRole("button", { name: /Confirm & Apply Sync/i }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(true);
+
+    // Valid reply -> preview renders & confirm calls applyWeeklyAiSyncServerFn (validated via applyWeeklyAiSyncInputSchema)
+    const validReply = `Here is your weekly breakdown.\n\n\`\`\`json\n${JSON.stringify({
+      schemaVersion: 1,
+      bottleneckDiagnosis: "Only 2 tracked posts and 0% Creator Brand coverage.",
+      sampleSizeWarning: "Wait for 5 tracked posts before locking a preset.",
+      keepFormulaSummary: "Keep hard drop showcases for 80% of slots.",
+      directorBias: {
+        preferredPreset: "hard",
+        preferredContentMode: "music",
+        exploreRatioPct: 20,
+        directorNotes: "Test Creator Brand clips on 20% of slots.",
+      },
+      experiments: [
+        {
+          title: "Test Creator Brand Mode opener",
+          hypothesis: "Creator Brand clips lift saves.",
+          variable: "content_mode",
+          controlValue: "music",
+          challengerValue: "creator_brand",
+          targetPlatform: "tiktok",
+          targetSamplePosts: 5,
+          targetMinViews: 2500,
+        },
+      ],
+      featureIdeas: [
+        {
+          category: "editing",
+          title: "First-2-second hook caption presets",
+          rationale: "Improve completion rate.",
+          impact: "high",
+          effort: "low",
+        },
+        {
+          category: "marketing_growth",
+          title: "Per-post smart-link UTM tracking",
+          rationale: "Measure downstream clicks.",
+          impact: "high",
+          effort: "medium",
+        },
+      ],
+    })}\n\`\`\``;
+
+    fireEvent.change(textarea, { target: { value: validReply } });
+    expect(await screen.findByText(/Preview of Changes Ready to Apply/i)).toBeTruthy();
+    expect(confirmBtn.disabled).toBe(false);
+
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(mockApplyWeeklyAiSync).toHaveBeenCalledTimes(1);
+    });
   });
 });

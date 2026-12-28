@@ -18,7 +18,10 @@ import {
   workspaces,
 } from "@lilsbd/db/schema";
 import { recordAuditLog, recordUsageEvent } from "./entitlements.server";
-import { getWorkspaceAnalyticsSummary } from "./analytics.server";
+import {
+  type DirectorSlotAssignment,
+  resolveDirectorSlotAssignment,
+} from "./analytics.server";
 import { dispatchOutboundWebhookEvent } from "./developer-api.server";
 import { createNotification } from "./notifications.server";
 import { recordJobMetric } from "./observability.server";
@@ -549,14 +552,13 @@ export function ensureDefaultJobHandlersRegistered(): void {
         typeof job.payload?.variationSeed === "number" ? job.payload.variationSeed : undefined;
 
       let aiDirectionResult: Awaited<ReturnType<typeof directClipWithGemini>> | null = null;
+      const directorSlot: DirectorSlotAssignment | null = job.workspaceId
+        ? await resolveDirectorSlotAssignment(job.userId, job.workspaceId).catch(() => null)
+        : null;
+
       if (!skipAiDirector) {
         await setProgress(48, "AI Director analyzing clip framing & cuts...");
-        const closedLoopHint =
-          job.workspaceId
-            ? await getWorkspaceAnalyticsSummary(job.userId, job.workspaceId)
-                .then((a) => a.closedLoopPromptHint)
-                .catch(() => null)
-            : null;
+        const closedLoopHint = directorSlot?.closedLoopPromptHint ?? null;
         aiDirectionResult = await directClipWithGemini({
           rawClipStorageKeyOrPath: primarySynced.storageKey,
           clipDurationSec: primarySynced.durationSec,
@@ -589,6 +591,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
           },
           preferredPreset:
             (job.payload?.preset as EditPreset | undefined) ||
+            directorSlot?.presetOverride ||
             profile?.defaultEditPreset ||
             "punchy",
           profileGeminiModel: profile?.geminiModel,
@@ -617,7 +620,11 @@ export function ensureDefaultJobHandlersRegistered(): void {
       );
       const preset =
         (job.payload?.preset as EditPreset | undefined) ||
+        (directorSlot?.arm === "explore" && directorSlot.presetOverride
+          ? directorSlot.presetOverride
+          : undefined) ||
         aiDirectionResult?.direction.recommendedPreset ||
+        directorSlot?.presetOverride ||
         post.editRecipe?.preset ||
         profile?.defaultEditPreset ||
         "punchy";
@@ -702,6 +709,17 @@ export function ensureDefaultJobHandlersRegistered(): void {
         };
       } else if (post.editRecipe?.aiDirector) {
         recipe.aiDirector = post.editRecipe.aiDirector;
+      }
+
+      if (directorSlot) {
+        recipe.experimentMeta = {
+          arm: directorSlot.arm,
+          ...(directorSlot.experimentId ? { experimentId: directorSlot.experimentId } : {}),
+          ...(directorSlot.variable ? { variable: directorSlot.variable } : {}),
+          ...(directorSlot.variantValue ? { variantValue: directorSlot.variantValue } : {}),
+        };
+      } else if (post.editRecipe?.experimentMeta) {
+        recipe.experimentMeta = post.editRecipe.experimentMeta;
       }
 
       const rawVaultSource = job.payload?.vaultSource as

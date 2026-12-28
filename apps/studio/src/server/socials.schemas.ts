@@ -228,3 +228,157 @@ export const updateArtistProfileInputSchema = z.object({
   discordWebhookUrl: z.string().optional(),
   copyTemplates: copyTemplatesConfigSchema.optional(),
 });
+
+// ============================================================================
+// Analytics, Experimentation Engine & Weekly BYO-AI Sync Schemas
+// ============================================================================
+
+export const socialPlatformSchema = z.enum([
+  "instagram_reels",
+  "instagram_carousel",
+  "instagram_story",
+  "tiktok",
+  "youtube_shorts",
+]);
+
+export const experimentVariableSchema = z.enum([
+  "pacing_preset",
+  "content_mode",
+  "hook_style",
+  "cta_type",
+  "platform_focus",
+]);
+
+export const experimentStatusSchema = z.enum([
+  "active",
+  "queued",
+  "completed_winner",
+  "completed_inconclusive",
+  "retired_guardrail",
+  "archived",
+]);
+
+export const hookStyleTagSchema = z.enum([
+  "curiosity",
+  "contrarian",
+  "tutorial",
+  "pov",
+  "showcase",
+  "direct_drop",
+  "story",
+  "other",
+]);
+
+export const ctaTypeTagSchema = z.enum([
+  "bio_link",
+  "stream_now",
+  "pre_save",
+  "free_download",
+  "comment_prompt",
+  "follow",
+  "none",
+]);
+
+export const featureIdeaCategorySchema = z.enum(["editing", "marketing_growth"]);
+export const featureIdeaImpactSchema = z.enum(["high", "medium", "low"]);
+export const featureIdeaEffortSchema = z.enum(["low", "medium", "high"]);
+export const featureIdeaStatusSchema = z.enum(["backlog", "planned", "shipped", "dismissed"]);
+
+export const recordManualPostMetricsInputSchema = z.object({
+  postId: z.string().min(1),
+  platform: socialPlatformSchema,
+  views: z.number().int().min(0),
+  likes: z.number().int().min(0).optional(),
+  comments: z.number().int().min(0).optional(),
+  shares: z.number().int().min(0).optional(),
+  saves: z.number().int().min(0).optional(),
+  downstreamClicks: z.number().int().min(0).optional(),
+  completionRatePct: z.number().min(0).max(100).nullable().optional(),
+});
+
+export const createGrowthExperimentInputSchema = z.object({
+  title: z.string().min(3).max(120),
+  hypothesis: z.string().min(5).max(400),
+  variable: experimentVariableSchema,
+  controlValue: z.string().min(1).max(60),
+  challengerValue: z.string().min(1).max(60),
+  targetPlatform: socialPlatformSchema.nullable().optional(),
+  targetSamplePosts: z.number().int().min(3).max(30).default(5),
+  targetMinViews: z.number().int().min(100).max(1_000_000).default(2500),
+  activateImmediately: z.boolean().optional(),
+  source: z.enum(["auto_director", "weekly_ai_sync", "manual"]).optional(),
+});
+
+export const updateGrowthExperimentStatusInputSchema = z.object({
+  experimentId: z.string().min(1),
+  status: experimentStatusSchema,
+  resultSummary: z.string().max(400).optional(),
+});
+
+export const updateFeatureIdeaStatusInputSchema = z.object({
+  ideaId: z.string().min(1),
+  status: featureIdeaStatusSchema,
+});
+
+export const updateDirectorConfigInputSchema = z.object({
+  exploreRatioPct: z.number().int().min(0).max(50).optional(),
+  minSamplePosts: z.number().int().min(3).max(20).optional(),
+  minViewsThreshold: z.number().int().min(200).max(100_000).optional(),
+  preferredPreset: editPresetSchema.nullable().optional(),
+  preferredContentMode: z.enum(["music", "creator_brand"]).nullable().optional(),
+  preferredHookStyle: hookStyleTagSchema.nullable().optional(),
+  preferredCtaType: ctaTypeTagSchema.nullable().optional(),
+  directorNotes: z.string().max(600).optional(),
+  unretireVariant: z
+    .object({
+      variable: experimentVariableSchema,
+      value: z.string().min(1),
+    })
+    .optional(),
+});
+
+export const weeklyAiSyncExperimentSchema = z.object({
+  title: z.string().min(3).max(120),
+  hypothesis: z.string().min(5).max(400),
+  variable: experimentVariableSchema,
+  controlValue: z.string().min(1).max(60),
+  challengerValue: z.string().min(1).max(60),
+  targetPlatform: socialPlatformSchema.nullable().optional(),
+  targetSamplePosts: z.number().int().min(3).max(20).default(5),
+  targetMinViews: z.number().int().min(100).max(500_000).default(2500),
+});
+
+export const weeklyAiSyncFeatureIdeaSchema = z.object({
+  category: featureIdeaCategorySchema,
+  title: z.string().min(3).max(120),
+  rationale: z.string().min(5).max(500),
+  impact: featureIdeaImpactSchema,
+  effort: featureIdeaEffortSchema,
+});
+
+export const weeklyAiSyncPayloadSchema = z.object({
+  schemaVersion: z.literal(1).default(1),
+  bottleneckDiagnosis: z.string().min(5).max(1200),
+  sampleSizeWarning: z.string().max(600).nullable().optional(),
+  keepFormulaSummary: z.string().min(5).max(800),
+  directorBias: z
+    .object({
+      preferredPreset: editPresetSchema.nullable().optional(),
+      preferredContentMode: z.enum(["music", "creator_brand"]).nullable().optional(),
+      preferredHookStyle: hookStyleTagSchema.nullable().optional(),
+      preferredCtaType: ctaTypeTagSchema.nullable().optional(),
+      exploreRatioPct: z.number().int().min(0).max(50).optional(),
+      directorNotes: z.string().max(600).optional(),
+    })
+    .default({}),
+  experiments: z.array(weeklyAiSyncExperimentSchema).max(3).default([]),
+  featureIdeas: z.array(weeklyAiSyncFeatureIdeaSchema).max(10).default([]),
+});
+
+export type WeeklyAiSyncPayload = z.infer<typeof weeklyAiSyncPayloadSchema>;
+
+export const applyWeeklyAiSyncInputSchema = z.object({
+  rawAiResponse: z.string().min(10).max(40_000),
+  payload: weeklyAiSyncPayloadSchema,
+  activateFirstExperiment: z.boolean().default(true),
+});

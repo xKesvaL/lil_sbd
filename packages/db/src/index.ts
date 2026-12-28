@@ -564,10 +564,87 @@ CREATE TABLE IF NOT EXISTS "post_metrics_snapshots" (
   "comments" integer DEFAULT 0 NOT NULL,
   "shares" integer DEFAULT 0 NOT NULL,
   "saves" integer DEFAULT 0 NOT NULL,
+  "downstream_clicks" integer DEFAULT 0 NOT NULL,
   "watch_time_sec" double precision,
   "completion_rate_pct" double precision,
   "captured_at" timestamp DEFAULT now() NOT NULL
 );
+
+ALTER TABLE "post_metrics_snapshots" ADD COLUMN IF NOT EXISTS "downstream_clicks" integer DEFAULT 0 NOT NULL;
+
+CREATE TABLE IF NOT EXISTS "director_configs" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text NOT NULL UNIQUE REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "explore_ratio_pct" integer DEFAULT 20 NOT NULL,
+  "min_sample_posts" integer DEFAULT 5 NOT NULL,
+  "min_views_threshold" integer DEFAULT 1000 NOT NULL,
+  "preferred_preset" text,
+  "preferred_content_mode" text,
+  "preferred_hook_style" text,
+  "preferred_cta_type" text,
+  "retired_variants" jsonb DEFAULT '[]'::jsonb NOT NULL,
+  "director_notes" text DEFAULT '' NOT NULL,
+  "last_weekly_sync_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "weekly_ai_digests" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "week_start_date" timestamp NOT NULL,
+  "week_end_date" timestamp NOT NULL,
+  "bottleneck_diagnosis" text NOT NULL,
+  "sample_size_warning" text,
+  "keep_formula_summary" text NOT NULL,
+  "applied_bias" jsonb DEFAULT '{}'::jsonb NOT NULL,
+  "raw_ai_response" text DEFAULT '' NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "growth_experiments" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "title" text NOT NULL,
+  "hypothesis" text NOT NULL,
+  "variable" text NOT NULL,
+  "control_value" text NOT NULL,
+  "challenger_value" text NOT NULL,
+  "target_platform" text,
+  "status" text DEFAULT 'queued' NOT NULL,
+  "target_sample_posts" integer DEFAULT 5 NOT NULL,
+  "target_min_views" integer DEFAULT 2500 NOT NULL,
+  "source" text DEFAULT 'manual' NOT NULL,
+  "weekly_digest_id" text REFERENCES "weekly_ai_digests"("id") ON DELETE SET NULL,
+  "result_summary" text,
+  "started_at" timestamp,
+  "completed_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "saas_feature_ideas" (
+  "id" text PRIMARY KEY NOT NULL,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "weekly_digest_id" text REFERENCES "weekly_ai_digests"("id") ON DELETE SET NULL,
+  "category" text NOT NULL,
+  "title" text NOT NULL,
+  "rationale" text NOT NULL,
+  "impact" text DEFAULT 'medium' NOT NULL,
+  "effort" text DEFAULT 'medium' NOT NULL,
+  "priority_score" integer DEFAULT 50 NOT NULL,
+  "status" text DEFAULT 'backlog' NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "weekly_ai_digests_workspace_created_idx" ON "weekly_ai_digests" ("workspace_id", "created_at");
+CREATE INDEX IF NOT EXISTS "growth_experiments_workspace_status_idx" ON "growth_experiments" ("workspace_id", "status", "created_at");
+CREATE INDEX IF NOT EXISTS "saas_feature_ideas_workspace_status_idx" ON "saas_feature_ideas" ("workspace_id", "status", "priority_score");
 
 CREATE TABLE IF NOT EXISTS "referral_codes" (
   "id" text PRIMARY KEY NOT NULL,
