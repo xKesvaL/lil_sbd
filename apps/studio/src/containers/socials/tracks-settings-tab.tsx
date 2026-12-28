@@ -157,7 +157,7 @@ const PLATFORM_SETUP_GUIDES: Record<
     idPlaceholder: "auto",
     tokenLabel: "Meta Access Token",
     helperText:
-      "Works in Meta App Development Mode without App Review. Use 1-click OAuth or paste a token with instagram_basic, instagram_content_publish, pages_show_list, pages_read_engagement, and business_management.",
+      "Works in Meta App Development Mode without App Review. Use 1-click OAuth or paste a token with instagram_basic, instagram_content_publish, instagram_manage_insights, pages_show_list, pages_read_engagement, and business_management.",
     oauthEnvHint: "META_APP_ID & META_APP_SECRET",
   },
   tiktok: {
@@ -165,7 +165,7 @@ const PLATFORM_SETUP_GUIDES: Record<
     idPlaceholder: "auto",
     tokenLabel: "TikTok OAuth Access Token",
     helperText:
-      "Default mode is Inbox Draft Push (video.upload scope), which delivers the rendered .mp4 straight to your TikTok app notifications.",
+      "Default mode is Inbox Draft Push (video.upload scope) and requests video.list (Display API) so Analytics & Growth can sync views, likes, comments, and shares.",
     oauthEnvHint: "TIKTOK_CLIENT_KEY & TIKTOK_CLIENT_SECRET",
   },
   youtube_shorts: {

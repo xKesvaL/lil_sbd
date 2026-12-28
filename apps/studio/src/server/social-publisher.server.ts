@@ -1109,7 +1109,7 @@ function withConnectionRefreshLock(
   return run;
 }
 
-async function ensureFreshTikTokToken(
+export async function ensureFreshTikTokToken(
   connection: SocialConnectionRecord,
   options?: { forceRefresh?: boolean },
 ): Promise<string> {
@@ -1482,7 +1482,7 @@ async function publishToTikTok(
 // 3. YouTube Shorts Publisher (YouTube Data API v3 Resumable Upload)
 // ============================================================================
 
-async function ensureFreshYouTubeToken(
+export async function ensureFreshYouTubeToken(
   connection: SocialConnectionRecord,
   options?: { forceRefresh?: boolean },
 ): Promise<string> {

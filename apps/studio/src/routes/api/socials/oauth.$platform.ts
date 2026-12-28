@@ -161,7 +161,7 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
             authUrl.searchParams.set("redirect_uri", redirectUri);
             authUrl.searchParams.set(
               "scope",
-              "instagram_basic,instagram_content_publish,pages_show_list,pages_read_engagement,business_management",
+              "instagram_basic,instagram_content_publish,instagram_manage_insights,pages_show_list,pages_read_engagement,business_management",
             );
             authUrl.searchParams.set("response_type", "code");
             authUrl.searchParams.set("state", stateNonce);
@@ -193,7 +193,7 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
             const authUrl = new URL("https://www.tiktok.com/v2/auth/authorize/");
             authUrl.searchParams.set("client_key", clientKey);
             authUrl.searchParams.set("redirect_uri", redirectUri);
-            authUrl.searchParams.set("scope", "user.info.basic,video.upload,video.publish");
+            authUrl.searchParams.set("scope", "user.info.basic,video.upload,video.publish,video.list");
             authUrl.searchParams.set("response_type", "code");
             authUrl.searchParams.set("state", stateNonce);
 
@@ -370,6 +370,8 @@ export const Route = createFileRoute("/api/socials/oauth/$platform")({
                 externalAccountId: igAcct.id,
                 accessToken: encryptedAccess,
                 tokenExpiresAt: expiresAt,
+                scopes:
+                  "instagram_basic,instagram_content_publish,instagram_manage_insights,pages_show_list,pages_read_engagement,business_management",
                 metadata: { igPageId: pageWithIg.id },
               });
             });

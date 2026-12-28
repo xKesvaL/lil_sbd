@@ -1,4 +1,5 @@
 import {
+  IconAlertTriangle,
   IconChartBar,
   IconCheck,
   IconCopy,
@@ -18,6 +19,7 @@ import {
   IconTrash,
   IconTrophy,
   IconUserStar,
+  IconX,
 } from "@tabler/icons-react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { toast } from "sonner";
@@ -123,6 +125,7 @@ export function AnalyticsGrowthTab({
 }: AnalyticsGrowthTabProps) {
   const idPrefix = useId();
   const [isSyncing, setIsSyncing] = useState(false);
+  const [syncErrors, setSyncErrors] = useState<string[]>([]);
 
   // Log Metrics Dialog state
   const [logDialogOpen, setLogDialogOpen] = useState(false);
@@ -218,16 +221,35 @@ export function AnalyticsGrowthTab({
 
   const handleSyncAnalytics = async () => {
     setIsSyncing(true);
+    setSyncErrors([]);
     try {
       const res = await syncWorkspaceAnalyticsServerFn();
       await onRefresh();
-      toast.success(
-        res.syncedCount > 0
-          ? `Synced live metrics for ${res.syncedCount} post(s).`
-          : "No newly published YouTube or Instagram metrics available to sync yet.",
-      );
+      const errs = res.errors ?? [];
+      if (errs.length > 0) {
+        setSyncErrors(errs);
+      }
+
+      if (res.syncedCount > 0 && errs.length === 0) {
+        toast.success(`Synced live metrics for ${res.syncedCount} channel post(s).`);
+      } else if (res.syncedCount > 0 && errs.length > 0) {
+        toast.warning(
+          `Synced ${res.syncedCount} post(s), with ${errs.length} channel issue${errs.length === 1 ? "" : "s"}.`,
+          { description: errs[0] },
+        );
+      } else if (errs.length > 0) {
+        toast.error("Channel sync failed", { description: errs[0] });
+      } else if ((res.checkedCount ?? 0) === 0) {
+        toast.info(
+          "No published YouTube, Instagram, or TikTok posts found to sync yet. Use Log Metrics for manually posted clips.",
+        );
+      } else {
+        toast.info("No newly published YouTube, Instagram, or TikTok metrics available to sync yet.");
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not sync analytics");
+      const message = err instanceof Error ? err.message : "Could not sync analytics";
+      setSyncErrors([message]);
+      toast.error(message);
     } finally {
       setIsSyncing(false);
     }
@@ -371,6 +393,37 @@ export function AnalyticsGrowthTab({
           </div>
         </div>
 
+        {/* Sync Diagnostics Banner (shown whenever a channel API returns an error or missing scope) */}
+        {syncErrors.length > 0 ? (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 rounded-[4px] border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs text-amber-100"
+          >
+            <div className="flex items-start gap-2.5">
+              <IconAlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-300" />
+              <div className="space-y-1">
+                <p className="font-semibold text-amber-100">
+                  Channel sync reported {syncErrors.length} issue{syncErrors.length === 1 ? "" : "s"}
+                </p>
+                <ul className="list-disc space-y-0.5 pl-4 text-amber-200/90">
+                  {syncErrors.map((err) => (
+                    <li key={err}>{err}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Dismiss sync issues"
+              onClick={() => setSyncErrors([])}
+              className="shrink-0 text-amber-200 hover:bg-amber-500/20 hover:text-amber-100"
+            >
+              <IconX className="size-3.5" />
+            </Button>
+          </div>
+        ) : null}
+
         {/* 5-Column Hairline KPI Ledger */}
         <div className="grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
           {[
@@ -503,7 +556,7 @@ export function AnalyticsGrowthTab({
                 </EmptyMedia>
                 <EmptyTitle>No channel metrics yet</EmptyTitle>
                 <EmptyDescription>
-                  Sync connected YouTube or Instagram channels, or log a manual TikTok snapshot.
+                  Sync connected YouTube, Instagram, or TikTok channels, or log a manual snapshot.
                 </EmptyDescription>
               </EmptyHeader>
               {posts.length > 0 ? (

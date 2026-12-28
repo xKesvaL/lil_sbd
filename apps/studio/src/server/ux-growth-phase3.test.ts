@@ -300,8 +300,299 @@ describe("Phase 3 — Realtime SSE, Notifications, Approval Links, Analytics & P
 
     const synced = await syncWorkspaceAnalyticsSnapshots(userId, ctx.workspace.id);
     expect(synced.syncedCount).toBe(1);
+    expect(synced.checkedCount).toBe(1);
+    expect(synced.errors).toEqual([]);
     const updatedSummary = await getWorkspaceAnalyticsSummary(userId, ctx.workspace.id);
     expect(updatedSummary.totalViews).toBe(215_000);
+  });
+
+  it("refreshes expired YouTube tokens on 401, syncs IG Reels via v22.0 views metric, and reports missing IG insights permissions", async () => {
+    const prevGoogleId = process.env.GOOGLE_CLIENT_ID;
+    const prevGoogleSecret = process.env.GOOGLE_CLIENT_SECRET;
+    process.env.GOOGLE_CLIENT_ID = "test-google-client-id";
+    process.env.GOOGLE_CLIENT_SECRET = "test-google-client-secret";
+
+    try {
+      const userId = `u-p3-sync-fix-${randomUUID()}`;
+      await db.insert(user).values({
+        id: userId,
+        name: "Sync Fix Artist",
+        email: `${userId}@example.com`,
+      });
+      const ctx = await ensureWorkspaceContext(userId);
+
+      // Insert 22 draft posts so we verify published posts are not cut off by a naive slice(0, 20)
+      await db.insert(socialPosts).values(
+        Array.from({ length: 22 }, (_, i) => ({
+          id: randomUUID(),
+          userId,
+          workspaceId: ctx.workspace.id,
+          title: `Draft Clip ${i + 1}`,
+          status: "idea" as const,
+          reviewStatus: "needs_review" as const,
+          platforms: ["instagram_reels" as const],
+        })),
+      );
+
+      const publishedPostId = randomUUID();
+      await db.insert(socialPosts).values({
+        id: publishedPostId,
+        userId,
+        workspaceId: ctx.workspace.id,
+        title: "Published Multi-Channel Short",
+        status: "posted",
+        reviewStatus: "published",
+        postedAt: new Date(),
+        platforms: ["youtube_shorts", "instagram_reels", "tiktok"],
+        platformDeliveries: {
+          youtube_shorts: {
+            status: "published",
+            externalPostId: "yt-refresh-vid",
+            updatedAt: new Date().toISOString(),
+          },
+          instagram_reels: {
+            status: "published",
+            externalPostId: "ig-reel-999",
+            updatedAt: new Date().toISOString(),
+          },
+          tiktok: {
+            status: "published",
+            externalPostId: "tt-vid-777",
+            updatedAt: new Date().toISOString(),
+          },
+        },
+      });
+
+      await db.insert(socialConnections).values([
+        {
+          id: randomUUID(),
+          userId,
+          workspaceId: ctx.workspace.id,
+          platform: "youtube_shorts",
+          accountName: "@RefreshYT",
+          externalAccountId: "yt-ch-refresh",
+          accessToken: encryptSecret("stale-yt-token"),
+          refreshToken: encryptSecret("valid-yt-refresh-token"),
+          tokenExpiresAt: new Date(Date.now() + 60 * 60_000), // Looks fresh, but YouTube returns 401
+        },
+        {
+          id: randomUUID(),
+          userId,
+          workspaceId: ctx.workspace.id,
+          platform: "instagram_reels",
+          accountName: "@ig_artist",
+          externalAccountId: "ig-acct-1",
+          accessToken: encryptSecret("ig-token-live"),
+        },
+        {
+          id: randomUUID(),
+          userId,
+          workspaceId: ctx.workspace.id,
+          platform: "tiktok",
+          accountName: "TikTok Artist",
+          externalAccountId: "tt-open-1",
+          accessToken: encryptSecret("tt-token-live"),
+          scopes: "user.info.basic,video.upload,video.publish,video.list",
+        },
+      ]);
+
+      const requestedUrls: string[] = [];
+      let ytCalls = 0;
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        requestedUrls.push(url);
+
+        if (url.includes("oauth2.googleapis.com/token")) {
+          return Response.json({ access_token: "fresh-yt-token", expires_in: 3600 });
+        }
+        if (url.includes("googleapis.com/youtube/v3/videos")) {
+          ytCalls++;
+          const authHeader = (init?.headers as Record<string, string> | undefined)?.Authorization;
+          if (authHeader === "Bearer stale-yt-token") {
+            return Response.json(
+              { error: { code: 401, message: "Invalid Credentials" } },
+              { status: 401 },
+            );
+          }
+          expect(authHeader).toBe("Bearer fresh-yt-token");
+          return Response.json({
+            items: [{ statistics: { viewCount: "12000", likeCount: "900", commentCount: "40" } }],
+          });
+        }
+        if (url.includes("graph.facebook.com/v22.0/ig-reel-999/insights")) {
+          expect(url).toContain("metric=views,likes,comments,shares,saved");
+          return Response.json({
+            data: [
+              { name: "views", values: [{ value: 18500 }] },
+              { name: "likes", values: [{ value: 1400 }] },
+              { name: "comments", values: [{ value: 55 }] },
+              { name: "shares", values: [{ value: 210 }] },
+              { name: "saved", values: [{ value: 320 }] },
+            ],
+          });
+        }
+        if (url.includes("open.tiktokapis.com/v2/video/query")) {
+          return Response.json({
+            data: {
+              videos: [
+                {
+                  id: "tt-vid-777",
+                  view_count: 9500,
+                  like_count: 720,
+                  comment_count: 25,
+                  share_count: 80,
+                },
+              ],
+            },
+            error: { code: "ok" },
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      }) as typeof fetch;
+
+      const synced = await syncWorkspaceAnalyticsSnapshots(userId, ctx.workspace.id);
+      expect(synced.syncedCount).toBe(3);
+      expect(synced.checkedCount).toBe(3);
+      expect(synced.errors).toEqual([]);
+      expect(ytCalls).toBe(2);
+
+      const summary = await getWorkspaceAnalyticsSummary(userId, ctx.workspace.id);
+      expect(summary.totalViews).toBe(12000 + 18500 + 9500);
+      expect(summary.totalSaves).toBe(320);
+
+      // Now simulate missing instagram_manage_insights permission from Meta Graph API
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("graph.facebook.com/v22.0/ig-reel-999/insights")) {
+          return Response.json(
+            {
+              error: {
+                code: 10,
+                message: "(#10) Application does not have permission for this action",
+              },
+            },
+            { status: 403 },
+          );
+        }
+        if (url.includes("googleapis.com/youtube/v3/videos")) {
+          return Response.json({
+            items: [{ statistics: { viewCount: "12500", likeCount: "910", commentCount: "41" } }],
+          });
+        }
+        return Response.json({ data: { videos: [] }, error: { code: "ok" } });
+      }) as typeof fetch;
+
+      const partial = await syncWorkspaceAnalyticsSnapshots(userId, ctx.workspace.id);
+      expect(partial.syncedCount).toBe(1);
+      expect(partial.errors).toHaveLength(1);
+      expect(partial.errors[0]).toContain("instagram_manage_insights");
+    } finally {
+      if (prevGoogleId === undefined) delete process.env.GOOGLE_CLIENT_ID;
+      else process.env.GOOGLE_CLIENT_ID = prevGoogleId;
+      if (prevGoogleSecret === undefined) delete process.env.GOOGLE_CLIENT_SECRET;
+      else process.env.GOOGLE_CLIENT_SECRET = prevGoogleSecret;
+    }
+  });
+
+  it("auto-matches TikTok inbox_ready drafts via /v2/video/list/ and flags missing video.list scope", async () => {
+    const userId = `u-p3-tt-inbox-${randomUUID()}`;
+    await db.insert(user).values({
+      id: userId,
+      name: "TikTok Inbox Artist",
+      email: `${userId}@example.com`,
+    });
+    const ctx = await ensureWorkspaceContext(userId);
+
+    const inboxPostId = randomUUID();
+    const pushedAt = new Date();
+    await db.insert(socialPosts).values({
+      id: inboxPostId,
+      userId,
+      workspaceId: ctx.workspace.id,
+      title: "DON'T ZAAG Drop Test",
+      captionEn: "Testing this 210 BPM zaag kick live",
+      status: "posted",
+      reviewStatus: "published",
+      postedAt: pushedAt,
+      platforms: ["tiktok"],
+      platformDeliveries: {
+        tiktok: {
+          status: "inbox_ready",
+          externalPostId: "v_inbox_publish_id_123",
+          externalUrl: "https://www.tiktok.com/tiktokstudio/content",
+          updatedAt: pushedAt.toISOString(),
+        },
+      },
+    });
+
+    const connId = randomUUID();
+    await db.insert(socialConnections).values({
+      id: connId,
+      userId,
+      workspaceId: ctx.workspace.id,
+      platform: "tiktok",
+      accountName: "Lil SBD",
+      externalAccountId: "tt-open-inbox",
+      accessToken: encryptSecret("tt-token-old-scopes"),
+      scopes: "user.info.basic,video.upload,video.publish",
+    });
+
+    // 1. Without video.list scope, reports actionable scope error without calling TikTok API
+    const fetchSpy = vi.fn();
+    globalThis.fetch = fetchSpy as typeof fetch;
+    const missingScopeRes = await syncWorkspaceAnalyticsSnapshots(userId, ctx.workspace.id);
+    expect(missingScopeRes.syncedCount).toBe(0);
+    expect(missingScopeRes.errors[0]).toContain("video.list");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // 2. After reconnecting with video.list, matches inbox_ready post via /v2/video/list/
+    await db
+      .update(socialConnections)
+      .set({ scopes: "user.info.basic,video.upload,video.publish,video.list" })
+      .where(eq(socialConnections.id, connId));
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      expect(url).toContain("open.tiktokapis.com/v2/video/list/");
+      return Response.json({
+        data: {
+          videos: [
+            {
+              id: "7456789012345678901",
+              title: "DON'T ZAAG Drop Test",
+              video_description: "DON'T ZAAG Drop Test #uptempo #hardcore",
+              create_time: Math.floor((pushedAt.getTime() + 60_000) / 1000),
+              share_url: "https://www.tiktok.com/@lilsbd/video/7456789012345678901",
+              view_count: 14200,
+              like_count: 1180,
+              comment_count: 42,
+              share_count: 95,
+            },
+          ],
+        },
+        error: { code: "ok" },
+      });
+    }) as typeof fetch;
+
+    const synced = await syncWorkspaceAnalyticsSnapshots(userId, ctx.workspace.id);
+    expect(synced.syncedCount).toBe(1);
+    expect(synced.errors).toEqual([]);
+
+    const [updatedPost] = await db
+      .select()
+      .from(socialPosts)
+      .where(eq(socialPosts.id, inboxPostId))
+      .limit(1);
+    expect(updatedPost?.platformDeliveries?.tiktok?.status).toBe("published");
+    expect(updatedPost?.platformDeliveries?.tiktok?.externalPostId).toBe("7456789012345678901");
+    expect(updatedPost?.platformDeliveries?.tiktok?.externalUrl).toBe(
+      "https://www.tiktok.com/@lilsbd/video/7456789012345678901",
+    );
+
+    const summary = await getWorkspaceAnalyticsSummary(userId, ctx.workspace.id);
+    expect(summary.totalViews).toBe(14200);
+    expect(summary.totalLikes).toBe(1180);
+    expect(summary.totalShares).toBe(95);
   });
 
   it("generates PLG referral codes, blocks self-redemption, and awards bonus render credits", async () => {
