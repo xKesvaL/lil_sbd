@@ -73,7 +73,7 @@ import {
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
-import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect, StudioStamp } from "./studio-ui";
 
 interface BrollVaultTabProps {
   profile: ArtistProfileRecord;
@@ -201,7 +201,7 @@ function VaultClipCard({
   };
 
   return (
-    <div className="flex flex-col justify-between gap-3 border border-border/75 bg-card/55 p-3 backdrop-blur-md">
+    <div className="flex flex-col justify-between gap-3 rounded-[4px] border border-border bg-card p-3 transition-colors hover:border-rule-strong">
       <div className="space-y-2.5">
         {/* Preview Media */}
         <div className="relative overflow-hidden border border-border/80 bg-black">
@@ -917,43 +917,43 @@ export function BrollVaultTab({
       ) : null}
 
       {/* ====================================================================
-          TOP DAM BAR: LIBRARY / EVERGREEN TABS + FILL NEXT 2 WEEKS SHEET CTA
+          TOP DAM SUB-NAV BAR: LIBRARY / EVERGREEN TABS + ACTIONS
           ==================================================================== */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card/75 px-4 py-3">
-        <div className="inline-flex rounded-lg border border-border/75 bg-background/70 p-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
+        <div className="-mb-px flex items-center gap-1">
           <button
             type="button"
             onClick={() => setVaultViewTab("library")}
             className={cn(
-              "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
               vaultViewTab === "library"
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:text-foreground",
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
             )}
           >
-            <IconFolder className="size-3.5" />
+            <IconFolder className={cn("size-4", vaultViewTab === "library" && "text-violet-300")} />
             <span>Footage Library ({brollClips.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setVaultViewTab("evergreen")}
             className={cn(
-              "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
+              "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
               vaultViewTab === "evergreen"
-                ? "bg-primary text-primary-foreground"
-                : "text-muted-foreground hover:text-foreground",
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
             )}
           >
-            <IconRecycle className="size-3.5" />
+            <IconRecycle className={cn("size-4", vaultViewTab === "evergreen" && "text-violet-300")} />
             <span>Evergreen Recycle ({recycleItems.length})</span>
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 pb-2">
           <Button
             type="button"
             size="sm"
-            variant="outline"
+            variant={brollClips.length === 0 ? "default" : "outline"}
             onClick={() => {
               setVaultViewTab("library");
               fileInputRef.current?.click();
@@ -965,8 +965,14 @@ export function BrollVaultTab({
           <Button
             type="button"
             size="sm"
+            variant={brollClips.length === 0 ? "outline" : "default"}
+            disabled={!canGenerate}
+            title={
+              !canGenerate
+                ? "Upload B-roll clips and ensure at least one track has master audio first"
+                : undefined
+            }
             onClick={() => setFillSheetOpen(true)}
-            className="shadow-md shadow-primary/20"
           >
             <IconSparkles className="size-3.5" />
             <span>
@@ -1315,10 +1321,10 @@ export function BrollVaultTab({
           2. TAGGED GLOBAL B-ROLL VAULT LIBRARY
           ==================================================================== */}
       {vaultViewTab === "library" ? (
-      <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-2">
           <div>
-            <h3 className="text-base font-bold text-foreground">
+            <h3 className="text-base font-semibold tracking-tight text-foreground">
               B-Roll Footage Vault ({brollClips.length})
             </h3>
             <p className="text-xs text-muted-foreground">
@@ -1326,14 +1332,14 @@ export function BrollVaultTab({
               raw-clip retention cleanup.
             </p>
           </div>
-          <Badge className="border-emerald-500/40 bg-emerald-500/12 text-[0.68rem] text-emerald-300">
-            <IconShieldCheck className="mr-1 size-3.5" />
-            Auto-Cleanup Exempt
-          </Badge>
+          <StudioStamp tone="success">
+            <IconShieldCheck className="size-3.5" />
+            <span>Auto-Cleanup Exempt</span>
+          </StudioStamp>
         </div>
 
-        {/* Upload Dropzone + Default Tags */}
-        <div className="space-y-2.5 border border-border/70 bg-background/55 p-3.5">
+        {/* Upload Dropzone + Default Tags (single flat hairline sheet, no box-in-box) */}
+        <div className="space-y-3 border-t border-border pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -1654,10 +1660,10 @@ export function BrollVaultTab({
           3. EVERGREEN REPOST / RECYCLE ENGINE
           ==================================================================== */}
       {vaultViewTab === "evergreen" ? (
-      <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h3 className="flex items-center gap-2 text-base font-bold text-foreground">
+            <h3 className="flex items-center gap-2 text-base font-semibold tracking-tight text-foreground">
               <IconRecycle className="size-4.5 text-violet-300" />
               <span>Evergreen Recycle &amp; Back-Catalog ({recycleItems.length})</span>
             </h3>
@@ -1670,7 +1676,7 @@ export function BrollVaultTab({
           <div
             role="group"
             aria-label="Recycle age threshold"
-            className="inline-flex h-8 items-center border border-border/80 bg-background/80 p-0.5 text-xs"
+            className="inline-flex h-8 items-center rounded-[4px] border border-border bg-well p-0.5 text-xs"
           >
             {([14, 30, 60] as const).map((days) => (
               <button
@@ -1679,7 +1685,7 @@ export function BrollVaultTab({
                 aria-pressed={recycleAgeDays === days}
                 onClick={() => setRecycleAgeDays(days)}
                 className={cn(
-                  "h-full cursor-pointer px-2.5 font-semibold transition-colors",
+                  "h-full cursor-pointer rounded-[3px] px-2.5 font-mono font-medium transition-colors",
                   recycleAgeDays === days
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
@@ -1692,7 +1698,7 @@ export function BrollVaultTab({
         </div>
 
         {/* Inline Beat FX & Target Channels Summary synced with Generator Settings */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border border-border/60 bg-background/60 px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-border bg-well px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-muted-foreground">Recycle settings:</span>
             <div className="inline-flex border border-border/70 bg-background/70 p-0.5">
@@ -1859,7 +1865,7 @@ export function BrollVaultTab({
         <div
           role="region"
           aria-label="Bulk vault actions"
-          className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-xl border border-primary/50 bg-popover/95 px-4 py-2.5 text-xs shadow-2xl shadow-black/60 backdrop-blur-xl lg:bottom-6"
+          className="fixed bottom-20 left-1/2 z-40 flex max-w-[calc(100vw-2rem)] -translate-x-1/2 flex-wrap items-center gap-2 rounded-md border border-primary/50 bg-popover px-4 py-2.5 text-xs studio-elevated lg:bottom-6"
         >
           <span className="font-mono font-semibold text-foreground">
             {selectedClipIds.length} selected

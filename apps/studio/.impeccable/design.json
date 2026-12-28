@@ -1,0 +1,379 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-28T20:35:00.000Z",
+  "title": "Design System: Social Autopilot Studio",
+  "extensions": {
+    "colorMeta": {
+      "plum-ground": {
+        "role": "neutral",
+        "displayName": "Plum Ground",
+        "canonical": "oklch(0.158 0.017 292)",
+        "tonalRamp": [
+          "oklch(0.118 0.015 292)",
+          "oklch(0.158 0.017 292)",
+          "oklch(0.2 0.02 292)",
+          "oklch(0.26 0.022 292)",
+          "oklch(0.38 0.024 292)",
+          "oklch(0.56 0.024 293)",
+          "oklch(0.755 0.028 294)",
+          "oklch(0.965 0.01 294)"
+        ]
+      },
+      "obsidian-well": {
+        "role": "neutral",
+        "displayName": "Obsidian Well",
+        "canonical": "oklch(0.118 0.015 292)",
+        "tonalRamp": [
+          "oklch(0.09 0.012 292)",
+          "oklch(0.118 0.015 292)",
+          "oklch(0.16 0.017 292)",
+          "oklch(0.24 0.02 292)",
+          "oklch(0.36 0.022 292)",
+          "oklch(0.54 0.024 293)",
+          "oklch(0.74 0.026 294)",
+          "oklch(0.95 0.01 294)"
+        ]
+      },
+      "aubergine-rail": {
+        "role": "neutral",
+        "displayName": "Aubergine Rail",
+        "canonical": "oklch(0.188 0.028 293)",
+        "tonalRamp": [
+          "oklch(0.13 0.022 293)",
+          "oklch(0.188 0.028 293)",
+          "oklch(0.25 0.036 293)",
+          "oklch(0.34 0.04 293)",
+          "oklch(0.46 0.042 293)",
+          "oklch(0.62 0.038 293)",
+          "oklch(0.8 0.028 294)",
+          "oklch(0.96 0.012 294)"
+        ]
+      },
+      "sheet-surface": {
+        "role": "neutral",
+        "displayName": "Sheet Surface",
+        "canonical": "oklch(0.2 0.02 292)",
+        "tonalRamp": [
+          "oklch(0.14 0.016 292)",
+          "oklch(0.2 0.02 292)",
+          "oklch(0.245 0.024 292)",
+          "oklch(0.34 0.026 292)",
+          "oklch(0.48 0.026 293)",
+          "oklch(0.64 0.024 293)",
+          "oklch(0.8 0.02 294)",
+          "oklch(0.965 0.01 294)"
+        ]
+      },
+      "popover-surface": {
+        "role": "neutral",
+        "displayName": "Popover Surface",
+        "canonical": "oklch(0.232 0.024 292)",
+        "tonalRamp": [
+          "oklch(0.16 0.018 292)",
+          "oklch(0.232 0.024 292)",
+          "oklch(0.29 0.026 292)",
+          "oklch(0.38 0.028 293)",
+          "oklch(0.52 0.028 293)",
+          "oklch(0.68 0.024 293)",
+          "oklch(0.82 0.02 294)",
+          "oklch(0.965 0.01 294)"
+        ]
+      },
+      "royal-violet": {
+        "role": "primary",
+        "displayName": "Royal Violet",
+        "canonical": "oklch(0.555 0.245 292.6)",
+        "tonalRamp": [
+          "oklch(0.22 0.11 292.6)",
+          "oklch(0.32 0.16 292.6)",
+          "oklch(0.44 0.22 292.6)",
+          "oklch(0.555 0.245 292.6)",
+          "oklch(0.65 0.21 292.6)",
+          "oklch(0.75 0.15 293)",
+          "oklch(0.86 0.08 293.5)",
+          "oklch(0.96 0.02 294)"
+        ]
+      },
+      "porcelain-ink": {
+        "role": "neutral",
+        "displayName": "Porcelain Ink",
+        "canonical": "oklch(0.965 0.01 294)",
+        "tonalRamp": [
+          "oklch(0.18 0.015 294)",
+          "oklch(0.3 0.018 294)",
+          "oklch(0.45 0.02 294)",
+          "oklch(0.6 0.02 294)",
+          "oklch(0.755 0.028 294)",
+          "oklch(0.86 0.018 294)",
+          "oklch(0.935 0.014 294)",
+          "oklch(0.965 0.01 294)"
+        ]
+      },
+      "lavender-ash": {
+        "role": "neutral",
+        "displayName": "Lavender Ash",
+        "canonical": "oklch(0.755 0.028 294)",
+        "tonalRamp": [
+          "oklch(0.2 0.02 294)",
+          "oklch(0.32 0.022 294)",
+          "oklch(0.44 0.025 294)",
+          "oklch(0.58 0.026 294)",
+          "oklch(0.755 0.028 294)",
+          "oklch(0.84 0.022 294)",
+          "oklch(0.91 0.016 294)",
+          "oklch(0.965 0.01 294)"
+        ]
+      },
+      "hairline-rule": {
+        "role": "neutral",
+        "displayName": "Hairline Rule",
+        "canonical": "oklch(0.88 0.04 293 / 14%)",
+        "tonalRamp": [
+          "oklch(0.88 0.04 293 / 8%)",
+          "oklch(0.88 0.04 293 / 14%)",
+          "oklch(0.88 0.05 293 / 22%)",
+          "oklch(0.88 0.05 293 / 32%)",
+          "oklch(0.88 0.05 293 / 44%)",
+          "oklch(0.88 0.04 293 / 60%)",
+          "oklch(0.88 0.03 293 / 78%)",
+          "oklch(0.95 0.015 294 / 92%)"
+        ]
+      },
+      "strong-rule": {
+        "role": "neutral",
+        "displayName": "Strong Rule",
+        "canonical": "oklch(0.88 0.05 293 / 22%)",
+        "tonalRamp": [
+          "oklch(0.88 0.04 293 / 10%)",
+          "oklch(0.88 0.04 293 / 16%)",
+          "oklch(0.88 0.05 293 / 22%)",
+          "oklch(0.88 0.05 293 / 34%)",
+          "oklch(0.88 0.05 293 / 48%)",
+          "oklch(0.88 0.04 293 / 64%)",
+          "oklch(0.88 0.03 293 / 80%)",
+          "oklch(0.96 0.015 294 / 94%)"
+        ]
+      },
+      "signal-emerald": {
+        "role": "semantic",
+        "displayName": "Signal Emerald",
+        "canonical": "#34d399",
+        "tonalRamp": [
+          "oklch(0.22 0.06 162)",
+          "oklch(0.32 0.09 162)",
+          "oklch(0.45 0.13 162)",
+          "oklch(0.6 0.16 162)",
+          "oklch(0.765 0.155 162)",
+          "oklch(0.84 0.12 162)",
+          "oklch(0.91 0.07 162)",
+          "oklch(0.96 0.03 162)"
+        ]
+      },
+      "signal-amber": {
+        "role": "semantic",
+        "displayName": "Signal Amber",
+        "canonical": "#fbbf24",
+        "tonalRamp": [
+          "oklch(0.24 0.06 78)",
+          "oklch(0.36 0.09 78)",
+          "oklch(0.5 0.13 78)",
+          "oklch(0.66 0.16 78)",
+          "oklch(0.82 0.165 78)",
+          "oklch(0.88 0.13 80)",
+          "oklch(0.93 0.08 82)",
+          "oklch(0.97 0.03 84)"
+        ]
+      },
+      "signal-rose": {
+        "role": "semantic",
+        "displayName": "Signal Rose",
+        "canonical": "#fb7185",
+        "tonalRamp": [
+          "oklch(0.22 0.07 18)",
+          "oklch(0.34 0.12 18)",
+          "oklch(0.48 0.17 18)",
+          "oklch(0.64 0.21 18)",
+          "oklch(0.71 0.19 18)",
+          "oklch(0.8 0.13 18)",
+          "oklch(0.89 0.07 18)",
+          "oklch(0.96 0.025 18)"
+        ]
+      },
+      "signal-cyan": {
+        "role": "semantic",
+        "displayName": "Signal Cyan",
+        "canonical": "#38bdf8",
+        "tonalRamp": [
+          "oklch(0.22 0.05 225)",
+          "oklch(0.34 0.08 225)",
+          "oklch(0.48 0.12 225)",
+          "oklch(0.62 0.15 225)",
+          "oklch(0.75 0.15 225)",
+          "oklch(0.84 0.11 225)",
+          "oklch(0.91 0.06 225)",
+          "oklch(0.96 0.025 225)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "page-title": {
+        "displayName": "Page Title",
+        "purpose": "Top-level route and entry sheet titles."
+      },
+      "section-heading": {
+        "displayName": "Section Heading",
+        "purpose": "Hairline-ruled workspace section headers."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Operational guidance, post captions, and review comments."
+      },
+      "ui-label": {
+        "displayName": "UI Label",
+        "purpose": "Navigation links, sub-nav tabs, buttons, and table column headers."
+      },
+      "mono-stamp": {
+        "displayName": "Mono Stamp",
+        "purpose": "Lifecycle stamps, SMPTE timecodes, BPM tags, render quotas, and keyboard chords."
+      },
+      "kpi-figure": {
+        "displayName": "KPI Figure",
+        "purpose": "Tabular headline counts inside horizontal hairline ledger strips."
+      }
+    },
+    "shadows": [
+      {
+        "name": "studio-elevated",
+        "value": "0 18px 40px -14px oklch(0.04 0.02 292 / 78%)",
+        "purpose": "Floating dialogs, popovers, dropdown menus, command palette, and floating upload tray."
+      }
+    ],
+    "motion": [
+      {
+        "name": "transition-standard",
+        "value": "150ms cubic-bezier(0.2, 0, 0, 1)",
+        "purpose": "Hover, active, focus, and sidebar width state transitions."
+      },
+      {
+        "name": "calendar-spring",
+        "value": "spring(stiffness: 420, damping: 34, mass: 0.85)",
+        "purpose": "Week/month period glide inside Autopilot Queue calendar."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "xl",
+        "value": "1280px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single primary royal-violet action button for committing or launching the main workflow step.",
+      "html": "<button class=\"ds-btn-primary\">Approve for Autopilot</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 4px; border: 1px solid oklch(0.62 0.23 292.6 / 50%); background: oklch(0.555 0.245 292.6); color: oklch(0.985 0.008 294); font-family: \"Schibsted Grotesk\", sans-serif; font-size: 13px; font-weight: 500; cursor: pointer; transition: background 150ms ease, filter 150ms ease; } .ds-btn-primary:hover { filter: brightness(1.08); } .ds-btn-primary:active { filter: brightness(0.96); } .ds-btn-primary:focus-visible { outline: 2px solid oklch(0.72 0.19 293); outline-offset: 2px; }"
+    },
+    {
+      "name": "Outline Button",
+      "kind": "button",
+      "refersTo": "button-outline",
+      "description": "Secondary studio control set on Sheet Surface with hairline border.",
+      "html": "<button class=\"ds-btn-outline\">Sync Channels</button>",
+      "css": ".ds-btn-outline { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px; padding: 0 14px; border-radius: 4px; border: 1px solid oklch(0.88 0.04 293 / 14%); background: oklch(0.2 0.02 292); color: oklch(0.965 0.01 294); font-family: \"Schibsted Grotesk\", sans-serif; font-size: 13px; font-weight: 500; cursor: pointer; transition: border-color 150ms ease, background 150ms ease; } .ds-btn-outline:hover { border-color: oklch(0.88 0.05 293 / 24%); background: oklch(0.245 0.024 292); } .ds-btn-outline:focus-visible { outline: 2px solid oklch(0.72 0.19 293); outline-offset: 2px; }"
+    },
+    {
+      "name": "StudioStamp",
+      "kind": "chip",
+      "refersTo": "studio-stamp",
+      "description": "Rectangular tabular monospace lifecycle status stamp with semantic dot indicator.",
+      "html": "<div class=\"ds-stamp-row\"><span class=\"ds-stamp ds-stamp-warn\"><span class=\"ds-dot ds-dot-warn\"></span>NEEDS REVIEW</span><span class=\"ds-stamp ds-stamp-ok\"><span class=\"ds-dot ds-dot-ok\"></span>LIVE</span><span class=\"ds-stamp ds-stamp-brand\">1080×1920</span></div>",
+      "css": ".ds-stamp-row { display: inline-flex; gap: 8px; align-items: center; } .ds-stamp { display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 3px; font-family: \"JetBrains Mono\", monospace; font-size: 11px; font-weight: 500; letter-spacing: 0.03em; font-variant-numeric: tabular-nums; border: 1px solid oklch(0.88 0.04 293 / 14%); } .ds-stamp-warn { background: oklch(0.795 0.17 78 / 12%); border-color: oklch(0.795 0.17 78 / 38%); color: #fde68a; } .ds-stamp-ok { background: oklch(0.696 0.17 162 / 12%); border-color: oklch(0.696 0.17 162 / 38%); color: #6ee7b7; } .ds-stamp-brand { background: oklch(0.555 0.245 292.6 / 16%); border-color: oklch(0.555 0.245 292.6 / 45%); color: #ddd6fe; } .ds-dot { width: 6px; height: 6px; border-radius: 999px; } .ds-dot-warn { background: #fbbf24; } .ds-dot-ok { background: #34d399; }"
+    },
+    {
+      "name": "Input Well",
+      "kind": "input",
+      "refersTo": "input-well",
+      "description": "Recessed Obsidian Well text input with crisp hairline rule and violet focus ring.",
+      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"Studio BTS, tour recap, new kick...\" />",
+      "css": ".ds-input { width: 100%; height: 36px; padding: 0 12px; border-radius: 4px; border: 1px solid oklch(0.88 0.04 293 / 17%); background: oklch(0.118 0.015 292); color: oklch(0.965 0.01 294); font-family: \"Schibsted Grotesk\", sans-serif; font-size: 13px; caret-color: oklch(0.78 0.19 293); transition: border-color 150ms ease, box-shadow 150ms ease; } .ds-input::placeholder { color: oklch(0.755 0.028 294); } .ds-input:focus-visible { outline: none; border-color: oklch(0.72 0.19 293); box-shadow: 0 0 0 3px oklch(0.72 0.19 293 / 28%); }"
+    },
+    {
+      "name": "StudioSubNav",
+      "kind": "nav",
+      "refersTo": "subnav-tab",
+      "description": "Unified hairline underline sub-navigation used across Queue, Vault, Releases, and Settings.",
+      "html": "<div class=\"ds-subnav\"><button class=\"ds-tab ds-tab-active\">Queue &amp; Calendar</button><button class=\"ds-tab\">Visual Grid</button></div>",
+      "css": ".ds-subnav { display: flex; gap: 4px; border-bottom: 1px solid oklch(0.88 0.04 293 / 14%); } .ds-tab { padding: 10px 12px; margin-bottom: -1px; background: transparent; border: none; border-bottom: 2px solid transparent; color: oklch(0.755 0.028 294); font-family: \"Schibsted Grotesk\", sans-serif; font-size: 13px; font-weight: 500; cursor: pointer; transition: color 150ms ease, border-color 150ms ease; } .ds-tab:hover { color: oklch(0.965 0.01 294); border-bottom-color: oklch(0.88 0.04 293 / 22%); } .ds-tab-active { color: oklch(0.965 0.01 294); border-bottom-color: oklch(0.555 0.245 292.6); }"
+    },
+    {
+      "name": "StudioMetricStrip",
+      "kind": "custom",
+      "refersTo": "studio-stamp",
+      "description": "Horizontal hairline-divided KPI ledger replacing boilerplate card-grid stat boxes.",
+      "html": "<div class=\"ds-ledger\"><div class=\"ds-cell\"><span class=\"ds-lbl\">14-Day Runway</span><strong class=\"ds-val\">6 queued</strong></div><div class=\"ds-cell\"><span class=\"ds-lbl\">Delivery Health</span><strong class=\"ds-val ds-ok\">All Clear</strong></div></div>",
+      "css": ".ds-ledger { display: grid; grid-template-columns: repeat(2, 1fr); border-top: 1px solid oklch(0.88 0.04 293 / 14%); border-bottom: 1px solid oklch(0.88 0.04 293 / 14%); background: oklch(0.2 0.02 292 / 45%); } .ds-cell { padding: 12px 16px; display: flex; flex-direction: column; gap: 4px; } .ds-cell + .ds-cell { border-left: 1px solid oklch(0.88 0.04 293 / 14%); } .ds-lbl { font-family: \"Schibsted Grotesk\", sans-serif; font-size: 11px; font-weight: 500; color: oklch(0.755 0.028 294); } .ds-val { font-family: \"JetBrains Mono\", monospace; font-size: 20px; font-weight: 600; color: oklch(0.965 0.01 294); font-variant-numeric: tabular-nums; } .ds-ok { color: #6ee7b7; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Pressing Sheet",
+    "overview": "Social Autopilot Studio is built like a vinyl pressing-plant mastering and cut sheet translated for daily multi-channel release operations. Rather than wrapping every control in generic dark-mode SaaS cards with glowing gradients and frosted glass, the workspace relies on a matte plum-slate ground, a committed deep-aubergine navigation rail, recessed darkroom proof wells for 9:16 video footage, and razor-sharp warm-violet hairline rules that separate workflows without visual clutter.\n\nEvery surface in apps/studio—from /login and the /socials/* workspace routes to the no-login /review/$token client approval room—shares one disciplined grammar. Primary LIL SBD royal violet is reserved strictly for active focus and the single next real action, while tabular monospace stamps communicate lifecycle status, SMPTE timecodes, BPM, and render quotas at a glance.",
+    "keyCharacteristics": [
+      "Committed matte plum-slate elevation hierarchy with zero decorative radial background blobs or glass blur on static panels.",
+      "Borderless hairline-ruled ledgers and split workbenches replacing nested card-in-card grids.",
+      "Unobstructed 9:16 vertical proof stages on darkroom obsidian wells across Capture, Review Inbox, and /review/$token.",
+      "Self-hosted variable Schibsted Grotesk paired with tabular JetBrains Mono strictly for timestamps, BPM, quotas, and status stamps.",
+      "Unified underline sub-navigation (StudioSubNav) and horizontal hairline KPI strips (StudioMetricStrip) across every route."
+    ],
+    "rules": [
+      {
+        "name": "The Single-Action Violet Rule",
+        "body": "Only one primary Royal Violet button leads a toolbar or empty state; if a prerequisite is unmet (such as 0 Vault clips before Fill Next 2 Weeks), demote the blocked action to outline and promote the real next step.",
+        "section": "colors"
+      },
+      {
+        "name": "The Semantic Amber Rule",
+        "body": "Amber tint and ink belong strictly to review queues, expiring tokens, and warnings; neutral metadata such as timezone stamps always use neutral muted monochrome.",
+        "section": "colors"
+      },
+      {
+        "name": "The Flat-Sheet Rule",
+        "body": "Never nest a bordered card inside another bordered card; subdivide any panel using 1px horizontal or vertical hairline rules (divide-y, divide-x, border-t) and recessed Obsidian Well frames.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep all Studio visual overrides scoped strictly to apps/studio/src/styles.css so apps/web and packages/ui/src/styles.css remain untouched.",
+      "Do use hairline rules (border-border, divide-y, divide-x) and tonal surface tiers (bg-well, bg-background, bg-sidebar, bg-card, bg-popover) to structure dense screens.",
+      "Do use Schibsted Grotesk for all UI text and reserve JetBrains Mono + tabular-nums strictly for timestamps, BPM, quotas, byte sizes, keyboard chords, and StudioStamp badges.",
+      "Do show honest, actionable Empty states whenever zero posts, metrics, or clips exist instead of rendering fabricated 50/50 split bars or placeholder numbers.",
+      "Do maintain >=4.5:1 text contrast on calendar numerals, table headers, and muted labels across dark plum surfaces."
+    ],
+    "donts": [
+      "Don't stack bordered cards inside bordered cards or wrap static sections in decorative backdrop-blur glass or radial background glow blobs.",
+      "Don't place uppercase kicker/eyebrow labels above headings or add decorative 01 / 02 / 03 numerals to non-sequential feature lists.",
+      "Don't put a one-sided accent stripe or inset left border on rounded navigation items or cards.",
+      "Don't use Signal Amber on neutral metadata (like timezone indicators) or hardcode single-tenant brand copy into multi-tenant workspace reminders.",
+      "Don't mention, promote, or reference the inactive free production course anywhere in Studio UI or copy."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "bb789a356a2400d22e54b7e6f1a8cbef892bfe267a5e3cd757d91cc8cf0ac197"
+  }
+}

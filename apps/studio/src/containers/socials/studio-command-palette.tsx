@@ -280,7 +280,7 @@ export function StudioCommandPalette({
       </CommandDialog>
 
       <Dialog open={shortcutsOpen} onOpenChange={onShortcutsOpenChange}>
-        <DialogContent className="rounded-xl border border-border bg-popover sm:max-w-md">
+        <DialogContent className="rounded-lg border border-border bg-popover studio-elevated sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base font-semibold">
               <IconKeyboard className="size-4.5 text-violet-300" />
@@ -292,36 +292,35 @@ export function StudioCommandPalette({
           </DialogHeader>
 
           <div className="space-y-4 py-1 text-xs">
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Global
-              </p>
-              <div className="flex items-center justify-between py-1">
+            <div className="divide-y divide-border/70 border-y border-border">
+              <div className="flex items-center justify-between py-2">
                 <span>Open Command Palette</span>
                 <span className="flex items-center gap-1">
                   <Kbd>⌘</Kbd>
                   <Kbd>K</Kbd>
                 </span>
               </div>
-              <div className="flex items-center justify-between py-1">
+              <div className="flex items-center justify-between py-2">
                 <span>Show Keyboard Shortcuts</span>
                 <Kbd>?</Kbd>
               </div>
             </div>
 
-            <div className="space-y-1.5 border-t border-border/60 pt-3">
-              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+            <div className="space-y-1.5">
+              <p className="font-mono text-[11px] font-medium text-muted-foreground">
                 Go To View
               </p>
-              {ROUTE_CHORDS.map((r) => (
-                <div key={r.to} className="flex items-center justify-between py-0.5">
-                  <span>{r.label}</span>
-                  <span className="flex items-center gap-1">
-                    <Kbd>G</Kbd>
-                    <Kbd>{r.key.toUpperCase()}</Kbd>
-                  </span>
-                </div>
-              ))}
+              <div className="divide-y divide-border/70 border-y border-border">
+                {ROUTE_CHORDS.map((r) => (
+                  <div key={r.to} className="flex items-center justify-between py-1.5">
+                    <span>{r.label}</span>
+                    <span className="flex items-center gap-1">
+                      <Kbd>G</Kbd>
+                      <Kbd>{r.key.toUpperCase()}</Kbd>
+                    </span>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </DialogContent>

@@ -75,7 +75,7 @@ import {
   syncWorkspaceAnalyticsServerFn,
 } from "#/server/socials";
 import { PLATFORM_META } from "./social-constants";
-import { ConfirmActionDialog, StudioSelect } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect, StudioStamp } from "./studio-ui";
 
 interface AnalyticsGrowthTabProps {
   workspaceName: string;
@@ -337,22 +337,17 @@ export function AnalyticsGrowthTab({
       : 0;
 
   return (
-    <div className="space-y-6">
-      {/* 1. Header & KPI Strip */}
-      <section className="space-y-5 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/30 bg-primary/15 text-violet-300">
-              <IconChartBar className="size-4.5" />
-            </div>
-            <div>
-              <h2 className="text-base font-semibold tracking-tight text-foreground">
-                Performance &amp; Growth · {workspaceName}
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Cross-platform short-form telemetry feeding winning hooks and presets back into AI Director.
-              </p>
-            </div>
+    <div className="space-y-7">
+      {/* 1. Header & KPI Ledger */}
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div className="space-y-0.5">
+            <h2 className="text-lg font-semibold tracking-tight text-foreground">
+              Performance &amp; Growth · {workspaceName}
+            </h2>
+            <p className="text-xs text-muted-foreground">
+              Cross-platform short-form telemetry feeding winning hooks and presets back into AI Director.
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {posts.length > 0 ? (
@@ -376,8 +371,8 @@ export function AnalyticsGrowthTab({
           </div>
         </div>
 
-        {/* 5 KPI Cards */}
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        {/* 5-Column Hairline KPI Ledger */}
+        <div className="grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 lg:grid-cols-5 lg:divide-x lg:divide-y-0">
           {[
             {
               label: "Total Views",
@@ -416,26 +411,23 @@ export function AnalyticsGrowthTab({
               Icon: IconFlame,
             },
           ].map((stat) => (
-            <div
-              key={stat.label}
-              className="rounded-lg border border-border/75 bg-background/60 p-3.5"
-            >
+            <div key={stat.label} className="px-4 py-3.5">
               <div className="flex items-center justify-between gap-2 text-muted-foreground">
-                <span className="text-[0.6875rem] font-medium uppercase tracking-wider">
-                  {stat.label}
-                </span>
+                <span className="text-[11px] font-medium">{stat.label}</span>
                 <stat.Icon className="size-3.5 shrink-0 opacity-75" />
               </div>
-              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+              <p className="mt-1.5 font-mono text-2xl font-semibold tracking-tight text-foreground tabular-nums">
                 {stat.value}
               </p>
-              <p className="mt-0.5 text-[0.7rem] text-muted-foreground">{stat.meta}</p>
+              <p className="mt-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                {stat.meta}
+              </p>
             </div>
           ))}
         </div>
 
-        {/* Structured Closed-Loop AI Director Intelligence Card */}
-        <div className="rounded-lg border border-primary/30 bg-primary/8 p-4">
+        {/* Closed-Loop AI Director Intelligence Strip */}
+        <div className="rounded-[4px] border border-primary/40 bg-well p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <IconSparkles className="size-4 text-violet-300" />
@@ -445,28 +437,22 @@ export function AnalyticsGrowthTab({
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {analytics.winningPreset ? (
-                <Badge
-                  variant="outline"
-                  className="border-primary/45 bg-primary/15 text-[0.7rem] text-violet-200 capitalize"
-                >
+                <StudioStamp tone="brand" className="capitalize">
                   Winning Preset: {analytics.winningPreset}
-                </Badge>
+                </StudioStamp>
               ) : null}
               {modeSummary.winner ? (
-                <Badge
-                  variant="outline"
-                  className="border-emerald-500/35 bg-emerald-500/10 text-[0.7rem] text-emerald-200"
-                >
+                <StudioStamp tone="success">
                   {modeSummary.winner.label} (+{modeSummary.winner.deltaPct}%)
-                </Badge>
+                </StudioStamp>
               ) : null}
             </div>
           </div>
 
           {analytics.trackedPostsCount > 0 ? (
-            <div className="mt-2.5 grid gap-2.5 text-xs sm:grid-cols-2">
-              <div className="rounded-md border border-border/70 bg-background/55 px-3 py-2">
-                <p className="text-[0.6875rem] font-medium text-muted-foreground">
+            <div className="mt-3 grid divide-y divide-border border-t border-border pt-3 text-xs sm:grid-cols-2 sm:divide-x sm:divide-y-0">
+              <div className="pb-2.5 sm:pr-4 sm:pb-0">
+                <p className="text-[11px] font-medium text-muted-foreground">
                   Active Director Bias
                 </p>
                 <p className="mt-0.5 text-foreground">
@@ -475,8 +461,8 @@ export function AnalyticsGrowthTab({
                     : "Evaluating edit presets across your tracked posts to identify your top-retention cadence."}
                 </p>
               </div>
-              <div className="rounded-md border border-border/70 bg-background/55 px-3 py-2">
-                <p className="text-[0.6875rem] font-medium text-muted-foreground">
+              <div className="pt-2.5 sm:pt-0 sm:pl-4">
+                <p className="text-[11px] font-medium text-muted-foreground">
                   Top-Performing Hook Pattern
                 </p>
                 <p className="mt-0.5 truncate text-foreground">
@@ -495,8 +481,8 @@ export function AnalyticsGrowthTab({
       </section>
 
       {/* 2. Platform Breakdown Chart + Music vs Creator Brand Comparison */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <section className="flex flex-col rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+      <div className="grid gap-8 border-t border-border pt-6 lg:grid-cols-2">
+        <section className="flex flex-col">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-foreground">Platform Breakdown</h3>
@@ -504,9 +490,9 @@ export function AnalyticsGrowthTab({
                 Views and engagement distribution across publishing channels
               </p>
             </div>
-            <Badge variant="outline" className="font-mono text-[0.7rem]">
+            <StudioStamp tone="neutral">
               {analytics.platformBreakdown.length} active
-            </Badge>
+            </StudioStamp>
           </div>
 
           {platformChartData.length === 0 ? (
@@ -606,7 +592,7 @@ export function AnalyticsGrowthTab({
           )}
         </section>
 
-        <section className="flex flex-col rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+        <section className="flex flex-col lg:border-l lg:border-border lg:pl-8">
           <div className="mb-4 flex items-center justify-between gap-2">
             <div>
               <h3 className="text-sm font-semibold text-foreground">
@@ -623,86 +609,99 @@ export function AnalyticsGrowthTab({
             ) : null}
           </div>
 
-          {/* Proportional Share Split Bar */}
-          <div className="mb-4 space-y-1.5">
-            <div className="flex items-center justify-between text-[0.7rem] font-medium">
-              <span className="flex items-center gap-1.5 text-violet-200">
-                <IconMusic className="size-3.5" />
-                Music Mode ({modeSummary.musicShare}%)
-              </span>
-              <span className="flex items-center gap-1.5 text-amber-200">
-                Creator Brand ({modeSummary.creatorShare}%)
-                <IconUserStar className="size-3.5" />
-              </span>
-            </div>
-            <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
-              <div
-                className="bg-primary transition-all"
-                style={{ width: `${modeSummary.musicShare}%` }}
-              />
-              <div
-                className="bg-amber-400/80 transition-all"
-                style={{ width: `${modeSummary.creatorShare}%` }}
-              />
-            </div>
-          </div>
-
-          <ChartContainer config={modeChartConfig} className="h-[155px] w-full aspect-auto">
-            <BarChart
-              data={modeSummary.chartData}
-              margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
-            >
-              <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
-              <XAxis dataKey="mode" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} />
-              <YAxis
-                tickLine={false}
-                axisLine={false}
-                tickFormatter={(v) => formatCompactNumber(Number(v))}
-                tick={{ fontSize: 11 }}
-              />
-              <ChartTooltip
-                cursor={{ fill: "rgba(255,255,255,0.04)" }}
-                content={<ChartTooltipContent />}
-              />
-              <Bar dataKey="avgViews" radius={[6, 6, 0, 0]} maxBarSize={56}>
-                {modeSummary.chartData.map((entry) => (
-                  <Cell key={entry.mode} fill={entry.fill} />
-                ))}
-              </Bar>
-            </BarChart>
-          </ChartContainer>
-
-          <div className="mt-4 grid grid-cols-2 gap-3">
-            {analytics.modeComparison.map((item) => (
-              <div
-                key={item.mode}
-                className="space-y-1 rounded-lg border border-border/70 bg-background/55 p-3 text-xs"
-              >
-                <div className="flex items-center gap-1.5 font-medium text-foreground">
-                  {item.mode === "music" ? (
-                    <IconMusic className="size-3.5 text-violet-300" />
-                  ) : (
-                    <IconUserStar className="size-3.5 text-amber-300" />
-                  )}
-                  <span>{item.mode === "music" ? "Music Mode" : "Creator Brand"}</span>
-                </div>
-                <p className="font-mono text-lg font-semibold tabular-nums text-foreground">
-                  {formatCompactNumber(item.avgViewsPerPost)}
-                  <span className="ml-1 font-sans text-[0.7rem] font-normal text-muted-foreground">
-                    avg views
+          {analytics.trackedPostsCount === 0 ? (
+            <Empty className="flex-1 rounded-[4px] border border-dashed border-border bg-well/60 py-8">
+              <EmptyHeader>
+                <EmptyMedia variant="icon">
+                  <IconMusic />
+                </EmptyMedia>
+                <EmptyTitle>No mode comparison yet</EmptyTitle>
+                <EmptyDescription>
+                  Publish or log metrics on Music Mode and Creator Brand posts to compare average views and engagement side by side.
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
+          ) : (
+            <>
+              {/* Proportional Share Split Bar */}
+              <div className="mb-4 space-y-1.5">
+                <div className="flex items-center justify-between text-[0.7rem] font-medium">
+                  <span className="flex items-center gap-1.5 text-violet-200">
+                    <IconMusic className="size-3.5" />
+                    Music Mode ({modeSummary.musicShare}%)
                   </span>
-                </p>
-                <p className="text-[0.7rem] text-muted-foreground">
-                  {item.postsTracked} tracked · {item.engagementRatePct}% eng
-                </p>
+                  <span className="flex items-center gap-1.5 text-amber-200">
+                    Creator Brand ({modeSummary.creatorShare}%)
+                    <IconUserStar className="size-3.5" />
+                  </span>
+                </div>
+                <div className="flex h-2 w-full overflow-hidden rounded-full bg-well">
+                  <div
+                    className="bg-primary transition-all"
+                    style={{ width: `${modeSummary.musicShare}%` }}
+                  />
+                  <div
+                    className="bg-amber-400/80 transition-all"
+                    style={{ width: `${modeSummary.creatorShare}%` }}
+                  />
+                </div>
               </div>
-            ))}
-          </div>
+
+              <ChartContainer config={modeChartConfig} className="h-[155px] w-full aspect-auto">
+                <BarChart
+                  data={modeSummary.chartData}
+                  margin={{ top: 8, right: 12, left: 0, bottom: 0 }}
+                >
+                  <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="rgba(255,255,255,0.08)" />
+                  <XAxis dataKey="mode" tickLine={false} axisLine={false} tick={{ fontSize: 11 }} />
+                  <YAxis
+                    tickLine={false}
+                    axisLine={false}
+                    tickFormatter={(v) => formatCompactNumber(Number(v))}
+                    tick={{ fontSize: 11 }}
+                  />
+                  <ChartTooltip
+                    cursor={{ fill: "rgba(255,255,255,0.04)" }}
+                    content={<ChartTooltipContent />}
+                  />
+                  <Bar dataKey="avgViews" radius={[4, 4, 0, 0]} maxBarSize={56}>
+                    {modeSummary.chartData.map((entry) => (
+                      <Cell key={entry.mode} fill={entry.fill} />
+                    ))}
+                  </Bar>
+                </BarChart>
+              </ChartContainer>
+
+              <div className="mt-4 grid grid-cols-2 divide-x divide-border border-y border-border bg-card/45 text-xs">
+                {analytics.modeComparison.map((item) => (
+                  <div key={item.mode} className="space-y-1 px-4 py-3">
+                    <div className="flex items-center gap-1.5 font-medium text-foreground">
+                      {item.mode === "music" ? (
+                        <IconMusic className="size-3.5 text-violet-300" />
+                      ) : (
+                        <IconUserStar className="size-3.5 text-amber-300" />
+                      )}
+                      <span>{item.mode === "music" ? "Music Mode" : "Creator Brand"}</span>
+                    </div>
+                    <p className="font-mono text-lg font-semibold text-foreground tabular-nums">
+                      {formatCompactNumber(item.avgViewsPerPost)}
+                      <span className="ml-1 font-sans text-[11px] font-normal text-muted-foreground">
+                        avg views
+                      </span>
+                    </p>
+                    <p className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                      {item.postsTracked} tracked · {item.engagementRatePct}% eng
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </section>
       </div>
 
       {/* 3. Top Performing Posts Leaderboard */}
-      <section className="rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+      <section className="border-t border-border pt-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <IconTrophy className="size-4.5 text-violet-300" />
@@ -713,13 +712,11 @@ export function AnalyticsGrowthTab({
               </p>
             </div>
           </div>
-          <Badge variant="outline" className="font-mono text-[0.7rem]">
-            Top {analytics.topPosts.length}
-          </Badge>
+          <StudioStamp tone="neutral">Top {analytics.topPosts.length}</StudioStamp>
         </div>
 
         {analytics.topPosts.length === 0 ? (
-          <Empty className="border border-dashed border-border/70 bg-background/40 py-8">
+          <Empty className="rounded-[4px] border border-dashed border-border bg-well/60 py-8">
             <EmptyHeader>
               <EmptyMedia variant="icon">
                 <IconTrophy />
@@ -731,7 +728,7 @@ export function AnalyticsGrowthTab({
             </EmptyHeader>
           </Empty>
         ) : (
-          <div className="rounded-lg border border-border/70 bg-background/45">
+          <div className="rounded-[4px] border border-border bg-well/55">
             <Table>
               <TableHeader>
                 <TableRow className="border-border/70 hover:bg-transparent">
@@ -793,8 +790,8 @@ export function AnalyticsGrowthTab({
       </section>
 
       {/* 4. Shareable Client / Label Approval Links & PLG Referrals */}
-      <div className="grid gap-6 lg:grid-cols-2">
-        <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+      <div className="grid gap-8 border-t border-border pt-6 lg:grid-cols-2">
+        <section className="space-y-4">
           <div className="flex items-start gap-2.5">
             <IconLink className="mt-0.5 size-4.5 shrink-0 text-violet-300" />
             <div>
@@ -922,12 +919,12 @@ export function AnalyticsGrowthTab({
           )}
         </section>
 
-        {/* PLG Referral Program Card */}
-        <section className="flex flex-col justify-between space-y-4 rounded-xl border border-primary/30 bg-gradient-to-br from-primary/10 via-card/85 to-card/75 p-4 sm:p-5">
+        {/* PLG Referral Program Sheet */}
+        <section className="flex flex-col justify-between space-y-5 lg:border-l lg:border-border lg:pl-8">
           <div className="space-y-4">
             <div className="flex items-start gap-2.5">
-              <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/35 bg-primary/15 text-violet-300">
-                <IconGift className="size-4.5" />
+              <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-[4px] border border-primary/40 bg-primary/14 text-violet-200">
+                <IconGift className="size-4" />
               </div>
               <div>
                 <h3 className="text-sm font-semibold text-foreground">
@@ -941,7 +938,7 @@ export function AnalyticsGrowthTab({
 
             <div className="space-y-1.5">
               <Label className="text-xs text-muted-foreground">Shareable Invite URL</Label>
-              <div className="flex items-center gap-2 rounded-lg border border-border/80 bg-background/75 p-2">
+              <div className="flex items-center gap-2 rounded-[4px] border border-border bg-well p-2">
                 <code className="flex-1 truncate font-mono text-xs text-violet-200">
                   {referralUrl}
                 </code>
@@ -959,24 +956,24 @@ export function AnalyticsGrowthTab({
             <div className="space-y-1.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="text-muted-foreground">Next reward milestone</span>
-                <span className="font-mono text-foreground">
+                <span className="font-mono text-foreground tabular-nums">
                   {referral.signupsCount} / {referralMilestoneGoal} invites
                 </span>
               </div>
-              <Progress value={referralProgressPct} className="h-2" />
+              <Progress value={referralProgressPct} className="h-1.5" />
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3 text-xs">
-            <div className="rounded-lg border border-border/70 bg-background/60 p-3">
+          <div className="grid grid-cols-2 divide-x divide-border border-y border-border bg-card/45 text-xs">
+            <div className="px-4 py-3">
               <p className="text-muted-foreground">Artists Invited</p>
-              <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-foreground">
+              <p className="mt-1 font-mono text-xl font-semibold text-foreground tabular-nums">
                 {referral.signupsCount}
               </p>
             </div>
-            <div className="rounded-lg border border-border/70 bg-background/60 p-3">
+            <div className="px-4 py-3">
               <p className="text-muted-foreground">Bonus Renders Earned</p>
-              <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-violet-200">
+              <p className="mt-1 font-mono text-xl font-semibold text-violet-200 tabular-nums">
                 +{referral.creditsAwarded}
               </p>
             </div>

@@ -15,7 +15,6 @@ import {
 import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
 import {
   Empty,
@@ -32,7 +31,7 @@ import {
   SafeZoneOverlay,
   type SafeZonePlatform,
 } from "#/containers/socials/review-visual-tools";
-import { StudioPageSkeleton, WorkspaceAvatar } from "#/containers/socials/studio-ui";
+import { StudioPageSkeleton, StudioStamp, WorkspaceAvatar } from "#/containers/socials/studio-ui";
 import {
   getPublicReviewLinkServerFn,
   submitPublicReviewCommentServerFn,
@@ -181,9 +180,9 @@ function PublicClientReviewPage() {
   if (!payload) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-background px-4 text-foreground">
-        <div className="max-w-md rounded-xl border border-border/80 bg-card/85 p-8 text-center shadow-2xl">
-          <p className="text-base font-semibold">Review link unavailable</p>
-          <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
+        <div className="max-w-md space-y-2 rounded-md border border-border bg-card p-8 text-center studio-elevated">
+          <p className="text-base font-semibold text-foreground">Review link unavailable</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">
             This shareable review link has expired or been revoked by the workspace owner.
           </p>
         </div>
@@ -266,43 +265,54 @@ function PublicClientReviewPage() {
   const progressPct = durationSec > 0 ? Math.min(100, (currentSec / durationSec) * 100) : 0;
 
   return (
-    <main className="min-h-screen bg-background px-4 py-6 text-foreground sm:py-8">
-      <div className="mx-auto max-w-6xl space-y-6">
-        {/* Top Studio Review Header */}
-        <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border/80 bg-card/80 px-5 py-4 backdrop-blur-xl">
+    <main className="min-h-screen bg-background text-foreground">
+      {/* Top Proof-Room Header Bar */}
+      <header className="sticky top-0 z-30 border-b border-sidebar-border bg-sidebar/95 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div className="flex min-w-0 items-center gap-3">
             <WorkspaceAvatar name={payload.workspaceName} size="md" />
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
                 <span className="font-medium text-violet-200">{payload.workspaceName}</span>
-                <span>·</span>
+                <span>/</span>
                 <span className="truncate">{payload.link.label}</span>
               </div>
-              <h1 className="truncate text-lg font-semibold tracking-tight text-foreground">
+              <h1 className="truncate text-base font-semibold tracking-tight text-foreground sm:text-lg">
                 {payload.post.title}
               </h1>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="outline" className="capitalize">
-              {payload.post.reviewStatus.replace("_", " ")}
-            </Badge>
-            <Badge variant="secondary">
-              {payload.post.contentMode === "creator_brand" ? "Creator Brand" : "Music Mode"}
-            </Badge>
+            <StudioStamp
+              tone={
+                payload.post.reviewStatus === "approved"
+                  ? "success"
+                  : payload.post.reviewStatus === "failed"
+                    ? "danger"
+                    : "warning"
+              }
+              dot
+            >
+              {payload.post.reviewStatus.replace("_", " ").toUpperCase()}
+            </StudioStamp>
+            <StudioStamp tone={payload.post.contentMode === "creator_brand" ? "info" : "brand"}>
+              {payload.post.contentMode === "creator_brand" ? "CREATOR BRAND" : "MUSIC MODE"}
+            </StudioStamp>
           </div>
-        </header>
+        </div>
+      </header>
 
-        <div className="grid items-start gap-6 lg:grid-cols-[400px_minmax(0,1fr)]">
-          {/* Left Column: Frame.io 9:16 Stage + Timeline Pins + Transport */}
-          <div className="space-y-3 lg:sticky lg:top-6">
+      <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
+        <div className="grid items-start gap-8 lg:grid-cols-[400px_minmax(0,1fr)]">
+          {/* Left Column: Unobstructed 9:16 Proof Stage + SMPTE Timeline Pins */}
+          <div className="space-y-3 lg:sticky lg:top-20">
             {/* Safe Zone Selector */}
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-1.5 font-medium text-muted-foreground">
                 <IconEye className="size-3.5 text-violet-300" />
                 <span>Safe Zones</span>
               </span>
-              <div className="inline-flex rounded-lg border border-border/75 bg-card/75 p-0.5 text-[0.7rem]">
+              <div className="inline-flex rounded-[4px] border border-border bg-well p-0.5 font-mono text-[11px]">
                 {(
                   [
                     { id: "off", label: "Off" },
@@ -316,7 +326,7 @@ function PublicClientReviewPage() {
                     type="button"
                     onClick={() => setSafeZoneMode(opt.id)}
                     className={cn(
-                      "cursor-pointer rounded-md px-2 py-0.5 font-medium transition-colors",
+                      "cursor-pointer rounded-[3px] px-2.5 py-0.5 font-medium transition-colors",
                       safeZoneMode === opt.id
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -329,7 +339,7 @@ function PublicClientReviewPage() {
             </div>
 
             {/* 9:16 Video Frame */}
-            <div className="relative aspect-[9/16] w-full overflow-hidden rounded-2xl border border-border/80 bg-black shadow-2xl shadow-black/55">
+            <div className="relative aspect-[9/16] w-full overflow-hidden rounded-md border border-rule-strong bg-black">
               {payload.post.videoUrl ? (
                 <>
                   <video
@@ -365,7 +375,7 @@ function PublicClientReviewPage() {
 
             {/* Frame.io Timeline Scrubber with Clickable Comment Pins & Transport Controls */}
             {payload.post.videoUrl ? (
-              <div className="space-y-3 rounded-xl border border-border/80 bg-card/80 p-3.5">
+              <div className="space-y-3 rounded-[4px] border border-border bg-card p-3.5">
                 {/* Timeline Track + Comment Pins */}
                 <div className="space-y-1.5">
                   <div
@@ -385,7 +395,7 @@ function PublicClientReviewPage() {
                     }}
                     className="relative flex h-6 cursor-pointer items-center"
                   >
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
                       <div
                         className="h-full rounded-full bg-primary"
                         style={{ width: `${progressPct}%` }}
@@ -428,18 +438,18 @@ function PublicClientReviewPage() {
                   </div>
 
                   {/* SMPTE Timecode + Shortcuts Hint */}
-                  <div className="flex items-center justify-between font-mono text-[0.7rem] text-muted-foreground">
+                  <div className="flex items-center justify-between font-mono text-[11px] text-muted-foreground tabular-nums">
                     <span className="text-foreground">
                       {formatSmpteTimecode(currentSec)} / {formatSmpteTimecode(durationSec)}
                     </span>
-                    <span className="font-sans text-[0.65rem]">
+                    <span className="font-sans text-[10px]">
                       Space · , / . frame · J / L ±2s
                     </span>
                   </div>
                 </div>
 
                 {/* Transport Buttons */}
-                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-border pt-2.5">
                   <div className="flex items-center gap-1">
                     <Button
                       type="button"
@@ -478,7 +488,7 @@ function PublicClientReviewPage() {
                       type="button"
                       size="xs"
                       variant="ghost"
-                      className="font-mono text-[0.7rem]"
+                      className="font-mono text-[11px] tabular-nums"
                       onClick={() => {
                         const idx = PLAYBACK_RATES.indexOf(playbackRate);
                         const next = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length]!;
@@ -516,7 +526,7 @@ function PublicClientReviewPage() {
                     onClick={captureCurrentTimestamp}
                   >
                     <IconClock className="size-3.5 text-violet-300" />
-                    <span>
+                    <span className="font-mono text-[11px] tabular-nums">
                       {pinnedSec !== null
                         ? `Pinned @${formatShortTimecode(pinnedSec)}`
                         : "Pin Frame"}
@@ -527,11 +537,13 @@ function PublicClientReviewPage() {
             ) : null}
           </div>
 
-          {/* Right Column: Post Copy, Frame-Accurate Feedback Form & Review Thread */}
-          <div className="space-y-5">
-            <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-5">
-              <h2 className="text-sm font-semibold text-foreground">Post Copy &amp; Hashtags</h2>
-              <p className="whitespace-pre-wrap text-sm leading-relaxed text-foreground/90">
+          {/* Right Column: Ruled Proof Sheet (Copy, Feedback Form & Review Thread) */}
+          <div className="divide-y divide-border lg:border-l lg:border-border lg:pl-8">
+            <section className="space-y-3 pb-6">
+              <h2 className="text-sm font-semibold tracking-tight text-foreground">
+                Post Copy &amp; Hashtags
+              </h2>
+              <p className="max-w-[68ch] whitespace-pre-wrap text-sm leading-relaxed text-foreground/90">
                 {payload.post.caption || "No caption drafted yet."}
               </p>
               {payload.post.hashtags.length > 0 ? (
@@ -539,23 +551,19 @@ function PublicClientReviewPage() {
                   {payload.post.hashtags.map((h) => {
                     const tag = h.startsWith("#") ? h : `#${h}`;
                     return (
-                      <Badge
-                        key={tag}
-                        variant="outline"
-                        className="border-primary/35 bg-primary/10 font-mono text-[0.7rem] text-violet-200"
-                      >
+                      <StudioStamp key={tag} tone="brand">
                         {tag}
-                      </Badge>
+                      </StudioStamp>
                     );
                   })}
                 </div>
               ) : null}
             </section>
 
-            <section className="space-y-3.5 rounded-xl border border-border/80 bg-card/75 p-5">
+            <section className="space-y-4 py-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-foreground">
+                  <h2 className="text-sm font-semibold tracking-tight text-foreground">
                     Leave Feedback or Sign Off
                   </h2>
                   <p className="text-xs text-muted-foreground">
@@ -566,7 +574,7 @@ function PublicClientReviewPage() {
                   <button
                     type="button"
                     onClick={() => setPinnedSec(null)}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-primary/45 bg-primary/18 px-2.5 py-0.5 font-mono text-xs font-medium text-violet-200 hover:bg-primary/28"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-[3px] border border-primary/45 bg-primary/16 px-2 py-0.5 font-mono text-xs font-medium text-violet-200 tabular-nums hover:bg-primary/24"
                   >
                     @{formatShortTimecode(pinnedSec)}
                     <IconX className="size-3" />
@@ -583,6 +591,7 @@ function PublicClientReviewPage() {
                   value={authorName}
                   onChange={(e) => handleAuthorNameChange(e.target.value)}
                   placeholder="e.g. Alex — Label A&R"
+                  className="rounded-[4px] bg-well"
                 />
               </div>
 
@@ -596,6 +605,7 @@ function PublicClientReviewPage() {
                   value={body}
                   onChange={(e) => handleBodyChange(e.target.value)}
                   placeholder="e.g. 'Hit the zoom harder right on the drop' or 'Caption looks clean!'"
+                  className="rounded-[4px] bg-well"
                 />
               </div>
 
@@ -636,20 +646,20 @@ function PublicClientReviewPage() {
               </div>
             </section>
 
-            <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-5">
+            <section className="space-y-3 pt-6">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-foreground">
+                <h2 className="text-sm font-semibold tracking-tight text-foreground">
                   Review Thread ({payload.comments.length})
                 </h2>
                 {timelinePins.length > 0 ? (
-                  <span className="font-mono text-xs text-muted-foreground">
+                  <span className="font-mono text-xs text-muted-foreground tabular-nums">
                     {timelinePins.length} timeline pin{timelinePins.length === 1 ? "" : "s"}
                   </span>
                 ) : null}
               </div>
 
               {payload.comments.length === 0 ? (
-                <Empty className="border border-dashed border-border/70 bg-background/40 py-7">
+                <Empty className="rounded-[4px] border border-dashed border-border bg-well/60 py-7">
                   <EmptyHeader>
                     <EmptyMedia variant="icon">
                       <IconMessageCircle />
@@ -661,15 +671,13 @@ function PublicClientReviewPage() {
                   </EmptyHeader>
                 </Empty>
               ) : (
-                <div className="space-y-2.5">
+                <div className="divide-y divide-border border-y border-border">
                   {payload.comments.map((c) => (
                     <div
                       key={c.id}
                       className={cn(
-                        "rounded-lg border p-3.5 text-sm transition-colors",
-                        activeCommentId === c.id
-                          ? "border-primary/60 bg-primary/10"
-                          : "border-border/70 bg-background/55",
+                        "py-3.5 text-sm transition-colors",
+                        activeCommentId === c.id && "bg-primary/10 px-3",
                       )}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -684,20 +692,16 @@ function PublicClientReviewPage() {
                                 setActiveCommentId(c.id);
                                 seekTo(c.timestampSec!, true);
                               }}
-                              className="cursor-pointer rounded-md border border-primary/35 bg-primary/15 px-2 py-0.5 font-mono text-xs text-violet-200 transition-colors hover:bg-primary/25"
+                              className="cursor-pointer rounded-[3px] border border-primary/40 bg-primary/14 px-2 py-0.5 font-mono text-[11px] text-violet-200 tabular-nums transition-colors hover:bg-primary/24"
                             >
                               @{formatShortTimecode(c.timestampSec)}
                             </button>
                           ) : null}
                           {c.decision === "approved" ? (
-                            <Badge className="bg-emerald-500/20 text-[0.6875rem] text-emerald-300">
-                              Approved
-                            </Badge>
+                            <StudioStamp tone="success">APPROVED</StudioStamp>
                           ) : null}
                           {c.decision === "changes_requested" ? (
-                            <Badge variant="destructive" className="text-[0.6875rem]">
-                              Changes Requested
-                            </Badge>
+                            <StudioStamp tone="danger">CHANGES REQUESTED</StudioStamp>
                           ) : null}
                         </div>
                       </div>

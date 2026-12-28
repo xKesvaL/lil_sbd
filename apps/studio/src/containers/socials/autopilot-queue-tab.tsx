@@ -92,7 +92,7 @@ import {
   type SettingsSection,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
-import { ConfirmActionDialog } from "./studio-ui";
+import { ConfirmActionDialog, StudioStamp } from "./studio-ui";
 
 const EDGE_SWIPE_INITIAL_MS = 450;
 const EDGE_SWIPE_REPEAT_MS = 850;
@@ -931,53 +931,48 @@ export function AutopilotQueueTab({
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-7">
       {/* ====================================================================
-          1. TELEMETRY STRIP + UNIFIED TOP BAR
+          1. TELEMETRY LEDGER + UNIFIED TOP SUB-NAV
           ==================================================================== */}
-      <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex rounded-lg border border-border/75 bg-background/70 p-0.5">
-              <button
-                type="button"
-                onClick={() => setQueueViewMode("calendar")}
-                className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                  queueViewMode === "calendar"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconCalendar className="size-3.5" />
-                <span>Queue &amp; Calendar</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setQueueViewMode("grid")}
-                className={cn(
-                  "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors",
-                  queueViewMode === "grid"
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <IconLayoutGrid className="size-3.5" />
-                <span>Visual Grid</span>
-              </button>
-            </div>
+      <section className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
+          <div className="-mb-px flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setQueueViewMode("calendar")}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
+                queueViewMode === "calendar"
+                  ? "border-primary text-foreground"
+                  : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
+              )}
+            >
+              <IconCalendar className={cn("size-4", queueViewMode === "calendar" && "text-violet-300")} />
+              <span>Queue &amp; Calendar</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setQueueViewMode("grid")}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
+                queueViewMode === "grid"
+                  ? "border-primary text-foreground"
+                  : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
+              )}
+            >
+              <IconLayoutGrid className={cn("size-4", queueViewMode === "grid" && "text-violet-300")} />
+              <span>Visual Grid</span>
+            </button>
 
             {showTzMismatchBadge ? (
-              <Badge
-                variant="outline"
-                className="border-amber-500/40 bg-amber-500/10 text-xs text-amber-200"
-              >
+              <StudioStamp tone="neutral" className="ml-2">
                 Times in {studioTz}
-              </Badge>
+              </StudioStamp>
             ) : null}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 pb-2">
             {/* Compact Live Worker Activity Pill Popover */}
             <Popover>
               <PopoverTrigger
@@ -1172,50 +1167,46 @@ export function AutopilotQueueTab({
           </div>
         </div>
 
-        {/* 4-Stat Telemetry Strip */}
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <div className="rounded-lg border border-border/75 bg-background/55 p-3">
-            <p className="text-[0.6875rem] font-medium uppercase tracking-wider text-muted-foreground">
-              Next Drop
-            </p>
-            <p className="mt-1 truncate text-sm font-semibold text-foreground">
+        {/* 4-Stat Architectural Ledger Strip */}
+        <div className="grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium text-muted-foreground">Next Drop</p>
+            <p className="mt-1 truncate font-mono text-sm font-semibold text-foreground tabular-nums">
               {nextScheduledPost?.scheduledFor
                 ? formatStudioDateTime(nextScheduledPost.scheduledFor, studioTz)
                 : "No drop scheduled"}
             </p>
-            <p className="mt-0.5 truncate text-[0.7rem] text-muted-foreground">
+            <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
               {nextScheduledPost ? nextScheduledPost.title : "Approve a clip in Create"}
             </p>
           </div>
 
-          <div className="rounded-lg border border-border/75 bg-background/55 p-3">
-            <p className="text-[0.6875rem] font-medium uppercase tracking-wider text-muted-foreground">
-              14-Day Runway
-            </p>
-            <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium text-muted-foreground">14-Day Runway</p>
+            <p className="mt-1 font-mono text-lg font-semibold text-foreground tabular-nums">
               {queuedPosts.length} queued
             </p>
-            <p className="mt-0.5 text-[0.7rem] text-muted-foreground">
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
               {openSlotsNext14Days.length > 0
                 ? `${openSlotsNext14Days.length} open slot${openSlotsNext14Days.length === 1 ? "" : "s"} to fill`
                 : "Next 2 weeks covered"}
             </p>
           </div>
 
-          <div className="rounded-lg border border-border/75 bg-background/55 p-3">
-            <p className="text-[0.6875rem] font-medium uppercase tracking-wider text-muted-foreground">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium text-muted-foreground">
               Active Cadence ({studioTz})
             </p>
-            <p className="mt-1 truncate text-sm font-semibold text-foreground">
+            <p className="mt-1 truncate font-mono text-sm font-semibold text-foreground tabular-nums">
               {cadenceLabel} @ {profile.cadenceTime || "18:00"}
             </p>
-            <p className="mt-0.5 text-[0.7rem] text-muted-foreground">
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
               Track Rotation:{" "}
               <span
                 className={
                   profile.avoidConsecutiveTrack !== false
-                    ? "text-emerald-300"
-                    : "text-muted-foreground"
+                    ? "font-mono text-emerald-300"
+                    : "font-mono text-muted-foreground"
                 }
               >
                 {profile.avoidConsecutiveTrack !== false ? "ON" : "OFF"}
@@ -1225,15 +1216,11 @@ export function AutopilotQueueTab({
 
           <div
             className={cn(
-              "rounded-lg border p-3",
-              failedPostsCount > 0
-                ? "border-rose-500/40 bg-rose-500/10"
-                : "border-border/75 bg-background/55",
+              "px-4 py-3",
+              failedPostsCount > 0 && "bg-rose-500/[0.08]",
             )}
           >
-            <p className="text-[0.6875rem] font-medium uppercase tracking-wider text-muted-foreground">
-              Delivery Health
-            </p>
+            <p className="text-[11px] font-medium text-muted-foreground">Delivery Health</p>
             <p
               className={cn(
                 "mt-1 font-mono text-lg font-semibold tabular-nums",
@@ -1242,7 +1229,7 @@ export function AutopilotQueueTab({
             >
               {failedPostsCount > 0 ? `${failedPostsCount} Alert${failedPostsCount === 1 ? "" : "s"}` : "All Clear"}
             </p>
-            <p className="mt-0.5 text-[0.7rem] text-muted-foreground">
+            <p className="mt-0.5 text-[11px] text-muted-foreground">
               {failedPostsCount > 0
                 ? "Retry failed platform deliveries below"
                 : `${publishedPosts.length} published cleanly`}
@@ -1254,8 +1241,8 @@ export function AutopilotQueueTab({
       {/* ====================================================================
           2. UPCOMING AUTOPILOT FEED / PHONE-FRAME VISUAL GRID
           ==================================================================== */}
-      <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-2 border-b border-border pb-3">
           <div>
             <h2 className="text-base font-semibold tracking-tight text-foreground">
               {queueViewMode === "grid"
@@ -1283,23 +1270,24 @@ export function AutopilotQueueTab({
             onShareReviewLink={handleShareReviewLink}
           />
         ) : queuedPosts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 border border-dashed border-border/70 bg-background/40 px-4 py-9 text-center">
-            <div className="flex size-10 items-center justify-center border border-border/70 bg-card/60 text-muted-foreground">
-              <IconCalendarClock className="size-5" />
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[4px] border border-dashed border-border bg-well/60 px-4 py-3.5">
+            <div className="flex items-center gap-3">
+              <div className="flex size-8 shrink-0 items-center justify-center rounded-[4px] border border-border bg-card text-muted-foreground">
+                <IconCalendarClock className="size-4" />
+              </div>
+              <div>
+                <p className="text-xs font-semibold text-foreground">No upcoming clips queued</p>
+                <p className="text-xs text-muted-foreground">
+                  Approve a cut in Create &amp; Review or batch-fill open cadence slots from your B-Roll Vault.
+                </p>
+              </div>
             </div>
-            <div className="space-y-1">
-              <p className="text-sm font-semibold text-foreground">No upcoming clips queued</p>
-              <p className="max-w-md text-xs text-muted-foreground">
-                Drop clips in Create &amp; Review and approve them to fill your weekly schedule
-                automatically.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-2">
-              <Button size="sm" onClick={() => onNavigateTab("vault")}>
-                <IconFolder className="size-4" />
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="xs" onClick={() => onNavigateTab("vault")}>
+                <IconFolder className="size-3.5" />
                 <span>Fill Next 2 Weeks from Vault</span>
               </Button>
-              <Button size="sm" variant="outline" onClick={() => onNavigateTab("create")}>
+              <Button size="xs" variant="outline" onClick={() => onNavigateTab("create")}>
                 Go to Create &amp; Review
               </Button>
             </div>
@@ -1614,7 +1602,7 @@ export function AutopilotQueueTab({
           3. WEEK / MONTH CADENCE CALENDAR (MOTION CROSS-MONTH D&D)
           ==================================================================== */}
       <MotionConfig reducedMotion="user">
-        <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+        <section className="space-y-4 border-t border-border pt-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <IconCalendar className="size-4.5 text-violet-300" />
@@ -2123,18 +2111,18 @@ export function AutopilotQueueTab({
                               }
                             }}
                             className={cn(
-                              "flex min-h-14 flex-col justify-between rounded-lg border p-1.5 text-left transition-colors sm:min-h-24",
+                              "flex min-h-14 flex-col justify-between rounded-[4px] border p-1.5 text-left transition-colors sm:min-h-24",
                               dragOverDateStr === cell.dateStr
                                 ? "border-primary bg-primary/25 ring-2 ring-primary/60"
                                 : isSelected
                                   ? "border-primary/75 bg-primary/16"
                                   : isToday
-                                    ? "border-primary/60 bg-primary/10"
+                                    ? "border-primary/60 bg-primary/12"
                                     : cell.isOutsideMonth
-                                      ? "border-border/30 bg-background/15 opacity-60 hover:opacity-85"
+                                      ? "border-border/45 bg-well/45 hover:border-border"
                                       : isCadenceDay && !isPast
-                                        ? "border-border/75 bg-background/60 hover:border-border"
-                                        : "border-border/45 bg-background/30 hover:border-border/75",
+                                        ? "border-border bg-card/60 hover:border-rule-strong"
+                                        : "border-border/65 bg-well/80 hover:border-border",
                             )}
                           >
                             <button
@@ -2157,10 +2145,12 @@ export function AutopilotQueueTab({
                                 className={cn(
                                   "font-mono text-xs font-semibold tabular-nums",
                                   isToday
-                                    ? "text-violet-300"
-                                    : isPast || cell.isOutsideMonth
-                                      ? "text-muted-foreground/60"
-                                      : "text-muted-foreground",
+                                    ? "text-violet-200"
+                                    : cell.isOutsideMonth
+                                      ? "text-muted-foreground"
+                                      : isPast
+                                        ? "text-foreground/75"
+                                        : "text-foreground",
                                 )}
                               >
                                 {cell.outsideMonthPrefix
@@ -2380,28 +2370,27 @@ export function AutopilotQueueTab({
       </MotionConfig>
 
       {/* ====================================================================
-          4. RECENTLY PUBLISHED (FULL WIDTH — WORKER JOBS MOVED TO HEADER PILL)
+          4. RECENTLY PUBLISHED
           ==================================================================== */}
-      <div>
-        <section className="space-y-3 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
-          <h3 className="text-sm font-bold text-foreground">
-            Recently Published ({publishedPosts.length})
-          </h3>
-          {publishedPosts.length === 0 ? (
-            <p className="text-xs text-muted-foreground">No published posts yet.</p>
-          ) : (
-            <div className="space-y-2">
-              {publishedPosts.map((post) => {
-                const displayPlatforms = resolveDisplayPlatforms(post.platforms ?? []);
-                const failedRecent = displayPlatforms
-                  .map((p) => ({ platform: p, deliv: post.platformDeliveries?.[p] }))
-                  .filter((x) => x.deliv?.status === "failed");
+      <section className="space-y-3 border-t border-border pt-6">
+        <h3 className="text-base font-semibold tracking-tight text-foreground">
+          Recently Published ({publishedPosts.length})
+        </h3>
+        {publishedPosts.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No published posts yet.</p>
+        ) : (
+          <div className="divide-y divide-border border-y border-border">
+            {publishedPosts.map((post) => {
+              const displayPlatforms = resolveDisplayPlatforms(post.platforms ?? []);
+              const failedRecent = displayPlatforms
+                .map((p) => ({ platform: p, deliv: post.platformDeliveries?.[p] }))
+                .filter((x) => x.deliv?.status === "failed");
 
-                return (
-                  <div
-                    key={post.id}
-                    className="space-y-2 border border-border/55 bg-background/65 p-2.5 text-xs"
-                  >
+              return (
+                <div
+                  key={post.id}
+                  className="space-y-2 py-3 text-xs"
+                >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-semibold text-foreground">{post.title}</p>
@@ -2494,8 +2483,7 @@ export function AutopilotQueueTab({
               })}
             </div>
           )}
-        </section>
-      </div>
+      </section>
 
       {/* Unified Slide-Over Post Inspector Sheet */}
       <Sheet

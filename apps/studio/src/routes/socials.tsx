@@ -39,7 +39,6 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { toast } from "sonner";
 import { getPublicSiteOrigin } from "@lilsbd/catalog/urls";
 import { signOut } from "@lilsbd/auth/client";
-import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
 import {
   Dialog,
@@ -94,6 +93,7 @@ import {
   StudioPageSkeleton,
   StudioRouteErrorFallback,
   StudioSelect,
+  StudioStamp,
   useStudioDirtyGuard,
   WorkspaceAvatar,
 } from "#/containers/socials/studio-ui";
@@ -709,29 +709,29 @@ function SocialAutopilotStudioLayout() {
 
   return (
     <div className="flex min-h-screen bg-background pb-[calc(4.5rem+env(safe-area-inset-bottom))] lg:pb-0">
-      {/* Global Route Transition Shimmer Bar */}
+      {/* Global Route Transition Progress Hairline */}
       {isRoutePending || isSwitchingWorkspace ? (
         <div
           aria-hidden="true"
-          className="fixed inset-x-0 top-0 z-50 h-0.5 bg-gradient-to-r from-transparent via-primary to-violet-400 animate-pulse"
+          className="fixed inset-x-0 top-0 z-50 h-[2px] bg-primary animate-pulse"
         />
       ) : null}
 
-      {/* Desktop Collapsible Left Sidebar */}
+      {/* Desktop Collapsible Aubergine Left Rail */}
       <aside
         className={cn(
           "sticky top-0 hidden h-screen shrink-0 flex-col justify-between overflow-y-auto border-r border-sidebar-border bg-sidebar transition-[width] duration-200 lg:flex",
-          sidebarCollapsed ? "w-16 p-2.5" : "w-64 p-4",
+          sidebarCollapsed ? "w-16 px-2 py-3" : "w-60 px-3 py-3.5",
         )}
       >
-        <div className="space-y-5">
-          {/* Multi-Artist Workspace Switcher (Base UI DropdownMenu — zero layout shift) */}
-          <div className="flex items-center gap-1.5 border-b border-sidebar-border pb-3.5">
+        <div className="space-y-4">
+          {/* Multi-Artist Workspace Switcher */}
+          <div className="flex items-center gap-1.5 border-b border-sidebar-border pb-3">
             <DropdownMenu>
               <DropdownMenuTrigger
                 disabled={isSwitchingWorkspace}
                 className={cn(
-                  "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg border border-border/70 bg-background/50 p-1.5 text-left transition-colors hover:border-border hover:bg-card/80 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
+                  "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-[4px] border border-sidebar-border bg-well/75 p-1.5 text-left transition-colors hover:border-rule-strong hover:bg-card/70 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
                   sidebarCollapsed && "justify-center p-1",
                 )}
               >
@@ -739,35 +739,30 @@ function SocialAutopilotStudioLayout() {
                 {!sidebarCollapsed ? (
                   <>
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold tracking-tight text-foreground">
+                      <p className="truncate text-[13px] font-semibold tracking-tight text-foreground">
                         {workspaceDisplayName}
                       </p>
-                      <p className="truncate text-[11px] text-muted-foreground">
-                        {data.organization?.kind === "label" ? "Label Roster" : "Artist Studio"} ·{" "}
+                      <p className="truncate font-mono text-[10px] text-muted-foreground">
+                        {data.organization?.kind === "label" ? "Label" : "Artist"} ·{" "}
                         {data.entitlements?.label ?? "Studio"}
                       </p>
                     </div>
                     {isSwitchingWorkspace ? (
-                      <IconLoader2 className="size-4 shrink-0 animate-spin text-violet-300" />
+                      <IconLoader2 className="size-3.5 shrink-0 animate-spin text-violet-300" />
                     ) : (
-                      <IconChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                      <IconChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
                     )}
                   </>
                 ) : null}
               </DropdownMenuTrigger>
-              <DropdownMenuContent side="bottom" align="start" className="w-64">
+              <DropdownMenuContent side="bottom" align="start" className="w-64 rounded-md border-border bg-popover studio-elevated">
                 <DropdownMenuGroup>
-                  <DropdownMenuLabel className="flex items-center justify-between text-[11px] uppercase tracking-wider">
-                    <span>
+                  <DropdownMenuLabel className="flex items-center justify-between text-[11px] font-medium text-muted-foreground">
+                    <span className="font-mono tabular-nums">
                       Workspaces ({data.workspaces?.length ?? 1}/
                       {data.entitlements?.maxWorkspaces ?? 1})
                     </span>
-                    <Badge
-                      variant="outline"
-                      className="border-primary/40 text-[10px] text-violet-200"
-                    >
-                      {data.entitlements?.label ?? "Free"}
-                    </Badge>
+                    <StudioStamp tone="brand">{data.entitlements?.label ?? "Free"}</StudioStamp>
                   </DropdownMenuLabel>
                 </DropdownMenuGroup>
                 {(data.workspaces?.length ?? 0) > 4 ? (
@@ -777,7 +772,7 @@ function SocialAutopilotStudioLayout() {
                       value={workspaceSearch}
                       onChange={(e) => setWorkspaceSearch(e.target.value)}
                       placeholder="Filter workspaces..."
-                      className="h-7 text-xs"
+                      className="h-7 rounded-[4px] bg-well text-xs"
                     />
                   </div>
                 ) : null}
@@ -818,7 +813,7 @@ function SocialAutopilotStudioLayout() {
                       variant="ghost"
                       aria-label="Collapse sidebar"
                       onClick={toggleSidebarCollapsed}
-                      className="shrink-0 text-muted-foreground hover:text-foreground"
+                      className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
                     />
                   }
                 >
@@ -829,53 +824,55 @@ function SocialAutopilotStudioLayout() {
             ) : null}
           </div>
 
-          {/* Primary Navigation */}
-          <nav aria-label="Studio navigation" className="space-y-1">
-            {navItems.map((item) => {
+          {/* Primary Navigation — Daily Loop & Operations separated by a hairline rule */}
+          <nav aria-label="Studio navigation" className="space-y-0.5">
+            {navItems.map((item, idx) => {
               const active = activePath === item.to;
+              const showGroupRule = idx === 4;
               const linkEl = (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  aria-current={active ? "page" : undefined}
-                  className={cn(
-                    "group relative flex w-full items-center rounded-md px-2.5 py-2 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
-                    sidebarCollapsed ? "justify-center px-0" : "justify-between",
-                    active
-                      ? "bg-primary/18 font-semibold text-foreground shadow-[inset_2px_0_0_0_var(--primary)]"
-                      : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground",
-                  )}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <item.Icon
-                      className={cn(
-                        "size-4 shrink-0 transition-colors",
-                        active ? "text-violet-300" : "text-muted-foreground group-hover:text-foreground",
-                      )}
-                    />
-                    {!sidebarCollapsed ? <span>{item.label}</span> : null}
-                  </span>
-                  {!sidebarCollapsed && item.badge !== undefined ? (
-                    <>
-                      <span
-                        aria-hidden="true"
+                <div key={item.to} className={cn(showGroupRule && "mt-3 border-t border-sidebar-border pt-3")}>
+                  <Link
+                    to={item.to}
+                    aria-current={active ? "page" : undefined}
+                    className={cn(
+                      "group relative flex w-full items-center rounded-[4px] border px-2.5 py-2 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
+                      sidebarCollapsed ? "justify-center px-0" : "justify-between",
+                      active
+                        ? "border-primary/45 bg-primary/16 font-semibold text-foreground"
+                        : "border-transparent text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
+                    )}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <item.Icon
                         className={cn(
-                          "min-w-5 rounded-full px-1.5 py-0.5 text-center text-[11px] font-semibold tabular-nums",
-                          item.badgeTone === "warning"
-                            ? "border border-amber-500/40 bg-amber-500/15 text-amber-200"
-                            : active
-                              ? "bg-primary text-primary-foreground"
-                              : "bg-muted text-muted-foreground",
+                          "size-4 shrink-0 transition-colors",
+                          active ? "text-violet-300" : "text-muted-foreground group-hover:text-foreground",
                         )}
-                      >
-                        {item.badge}
-                      </span>
-                      {item.badgeSrText ? (
-                        <span className="sr-only">({item.badgeSrText})</span>
-                      ) : null}
-                    </>
-                  ) : null}
-                </Link>
+                      />
+                      {!sidebarCollapsed ? <span>{item.label}</span> : null}
+                    </span>
+                    {!sidebarCollapsed && item.badge !== undefined ? (
+                      <>
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "min-w-5 rounded-[3px] border px-1.5 py-0.5 text-center font-mono text-[10px] font-medium tabular-nums",
+                            item.badgeTone === "warning"
+                              ? "border-amber-500/40 bg-amber-500/14 text-amber-200"
+                              : active
+                                ? "border-primary/50 bg-primary text-primary-foreground"
+                                : "border-border bg-well text-muted-foreground",
+                          )}
+                        >
+                          {item.badge}
+                        </span>
+                        {item.badgeSrText ? (
+                          <span className="sr-only">({item.badgeSrText})</span>
+                        ) : null}
+                      </>
+                    ) : null}
+                  </Link>
+                </div>
               );
 
               if (sidebarCollapsed) {
@@ -893,11 +890,11 @@ function SocialAutopilotStudioLayout() {
             })}
           </nav>
 
-          {/* Connected Channels Mini Status (hidden when collapsed to keep icon rail clean) */}
+          {/* Connected Channels Ledger */}
           {!sidebarCollapsed ? (
-            <div className="space-y-2 border-t border-sidebar-border pt-4">
+            <div className="space-y-1.5 border-t border-sidebar-border pt-3.5">
               <div className="flex items-center justify-between gap-2 px-1">
-                <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                <span className="font-mono text-[10px] font-medium text-muted-foreground tabular-nums">
                   {channelHeaderLabel}
                 </span>
                 <Link
@@ -908,12 +905,12 @@ function SocialAutopilotStudioLayout() {
                   Manage
                 </Link>
               </div>
-              <div className="space-y-0.5">
+              <div className="divide-y divide-sidebar-border/60 rounded-[4px] border border-sidebar-border bg-well/55">
                 {PUBLISHABLE_PLATFORMS.map((p) => {
                   const m = PLATFORM_META[p];
                   const conn = data.connections.find((c) => c.platform === p);
                   const dotClass = !conn
-                    ? "bg-zinc-600"
+                    ? "bg-muted-foreground/40"
                     : conn.tokenHealth === "expired"
                       ? "bg-rose-400"
                       : conn.tokenHealth === "expiring_soon"
@@ -925,7 +922,7 @@ function SocialAutopilotStudioLayout() {
                       key={p}
                       to="/socials/settings"
                       search={{ section: "channels" }}
-                      className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.05] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs text-muted-foreground transition-colors hover:bg-foreground/[0.04] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset"
                     >
                       <span className="inline-flex shrink-0 items-center gap-2">
                         <m.Icon className="size-3.5" />
@@ -933,14 +930,14 @@ function SocialAutopilotStudioLayout() {
                       </span>
                       <span
                         className={cn(
-                          "inline-flex min-w-0 items-center gap-1.5 text-[11px]",
+                          "inline-flex min-w-0 items-center gap-1.5 font-mono text-[10px]",
                           conn?.tokenHealth === "expired"
                             ? "text-rose-300"
                             : conn?.tokenHealth === "expiring_soon"
                               ? "text-amber-200"
                               : conn
                                 ? "text-emerald-300"
-                                : "text-muted-foreground/70",
+                                : "text-muted-foreground/75",
                         )}
                       >
                         <span
@@ -964,7 +961,7 @@ function SocialAutopilotStudioLayout() {
         </div>
 
         {/* Sidebar Footer: Render Quota + Account Menu */}
-        <div className="mt-5 space-y-2.5 border-t border-sidebar-border pt-3.5">
+        <div className="mt-4 space-y-2 border-t border-sidebar-border pt-3">
           {sidebarCollapsed ? (
             <div className="flex flex-col items-center gap-2">
               <Tooltip>
@@ -988,29 +985,29 @@ function SocialAutopilotStudioLayout() {
             <Link
               to="/socials/settings"
               search={{ section: "system" }}
-              className="block space-y-2 rounded-lg border border-border/70 bg-background/50 p-2.5 text-xs transition-colors hover:border-primary/50"
+              className="block space-y-1.5 rounded-[4px] border border-sidebar-border bg-well/70 px-2.5 py-2 text-xs transition-colors hover:border-primary/45"
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-violet-200">
+                <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
                   <IconCrown className="size-3.5 text-violet-300" />
                   <span>{data.entitlements.label}</span>
                 </span>
-                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                   {data.usage.rendersUsed}/{data.entitlements.monthlyRenders}
                 </span>
               </div>
-              <Progress value={renderQuotaPct} className="h-1.5" />
+              <Progress value={renderQuotaPct} className="h-1" />
             </Link>
           ) : null}
 
           <DropdownMenu>
             <DropdownMenuTrigger
               className={cn(
-                "flex w-full cursor-pointer items-center gap-2.5 rounded-lg p-1.5 text-left transition-colors hover:bg-foreground/[0.06] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
+                "flex w-full cursor-pointer items-center gap-2.5 rounded-[4px] p-1.5 text-left transition-colors hover:bg-foreground/[0.05] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
                 sidebarCollapsed && "justify-center px-0",
               )}
             >
-              <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-border bg-card text-[11px] font-semibold text-foreground">
+              <span className="inline-flex size-7 shrink-0 items-center justify-center rounded-[4px] border border-sidebar-border bg-card font-mono text-[10px] font-semibold text-foreground">
                 {(data.user.name || data.user.email || "U").slice(0, 2).toUpperCase()}
               </span>
               {!sidebarCollapsed ? (
@@ -1025,7 +1022,7 @@ function SocialAutopilotStudioLayout() {
                 </>
               ) : null}
             </DropdownMenuTrigger>
-            <DropdownMenuContent side="top" align="start" className="w-56">
+            <DropdownMenuContent side="top" align="start" className="w-56 rounded-md border-border bg-popover studio-elevated">
               <DropdownMenuGroup>
                 <DropdownMenuLabel className="truncate text-xs font-normal text-muted-foreground">
                   {data.user.email}
@@ -1063,22 +1060,22 @@ function SocialAutopilotStudioLayout() {
 
       {/* Main Studio Content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Header Bar */}
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-border bg-background/85 px-4 backdrop-blur-md sm:px-6 lg:px-8">
+        {/* Top Utility Strip */}
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-border bg-background/92 px-4 backdrop-blur-md sm:px-6 lg:px-8">
           <div className="flex min-w-0 items-center gap-2.5">
-            {/* Mobile Workspace Switcher Trigger (FIXED: opens Sheet switcher, not Create dialog!) */}
+            {/* Mobile Workspace Switcher Trigger */}
             <button
               type="button"
               onClick={() => setMobileWorkspaceSheetOpen(true)}
               aria-label={`Switch workspace (${workspaceDisplayName})`}
-              className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-border/80 bg-card/80 px-2 py-1 text-left transition-colors hover:border-primary/50 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none lg:hidden"
+              className="inline-flex min-h-9 cursor-pointer items-center gap-1.5 rounded-[4px] border border-border bg-card px-2 py-1 text-left transition-colors hover:border-primary/50 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none lg:hidden"
             >
               <WorkspaceAvatar name={workspaceDisplayName} size="sm" />
               <IconChevronDown className="size-3.5 text-muted-foreground" />
             </button>
 
             <div className="min-w-0">
-              <h1 className="truncate text-sm font-semibold tracking-tight sm:text-base">
+              <h1 className="truncate text-[15px] font-semibold tracking-tight text-foreground sm:text-base">
                 {activeItem.label}
               </h1>
               <p className="hidden truncate text-xs text-muted-foreground md:block">
@@ -1092,7 +1089,7 @@ function SocialAutopilotStudioLayout() {
             <button
               type="button"
               onClick={() => setCommandOpen(true)}
-              className="hidden h-8 w-52 cursor-pointer items-center justify-between gap-2 rounded-md border border-border bg-card/60 px-2.5 text-xs text-muted-foreground transition-colors hover:border-border/90 hover:bg-card hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none md:inline-flex"
+              className="hidden h-8 w-52 cursor-pointer items-center justify-between gap-2 rounded-[4px] border border-border bg-well px-2.5 text-xs text-muted-foreground transition-colors hover:border-rule-strong hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none md:inline-flex"
             >
               <span className="inline-flex items-center gap-1.5">
                 <IconSearch className="size-3.5" />
@@ -1104,26 +1101,26 @@ function SocialAutopilotStudioLayout() {
               </span>
             </button>
 
-            {/* Live SSE Job Progress Pill */}
+            {/* Live SSE Job Progress Stamp */}
             {activeLiveJobs.length > 0 ? (
               <Link
                 to="/socials/queue"
-                className="hidden items-center gap-1.5 rounded-full border border-primary/40 bg-primary/15 px-2.5 py-1 text-xs font-medium text-violet-200 transition-colors hover:bg-primary/20 sm:inline-flex"
+                className="hidden items-center gap-1.5 rounded-[3px] border border-primary/45 bg-primary/14 px-2 py-1 font-mono text-[11px] font-medium text-violet-200 transition-colors hover:bg-primary/20 sm:inline-flex"
               >
-                <IconLoader2 className="size-3.5 animate-spin" />
-                <span className="max-w-40 truncate">
-                  {activeLiveJobs[0]!.stageLabel} ({activeLiveJobs[0]!.progress}%)
+                <IconLoader2 className="size-3 animate-spin" />
+                <span className="max-w-44 truncate tabular-nums">
+                  {activeLiveJobs[0]!.stageLabel} · {activeLiveJobs[0]!.progress}%
                 </span>
               </Link>
             ) : null}
 
             {/* PWA Install Prompts */}
             {installPrompt && !isStandalonePwa && !installDismissed ? (
-              <div className="inline-flex items-center overflow-hidden rounded-md border border-primary/40 bg-primary/15">
+              <div className="inline-flex items-center overflow-hidden rounded-[4px] border border-primary/40 bg-primary/14">
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-8 rounded-none px-2.5 text-xs text-violet-200 hover:bg-primary/25"
+                  className="h-8 rounded-none px-2.5 text-xs text-violet-200 hover:bg-primary/22"
                   onClick={() => void handleInstallStudioApp()}
                 >
                   <IconDeviceMobileDown className="size-3.5" />
@@ -1133,7 +1130,7 @@ function SocialAutopilotStudioLayout() {
                   type="button"
                   onClick={handleDismissInstall}
                   aria-label="Dismiss install prompt"
-                  className="inline-flex size-8 cursor-pointer items-center justify-center border-l border-primary/30 text-violet-300 hover:bg-primary/25 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                  className="inline-flex size-8 cursor-pointer items-center justify-center border-l border-primary/30 text-violet-300 hover:bg-primary/22 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
                 >
                   <IconX className="size-3.5" />
                 </button>
@@ -1153,7 +1150,7 @@ function SocialAutopilotStudioLayout() {
                   dirtyGuard?.clearAllDirty();
                   void pwaUpdate.applyUpdate();
                 }}
-                className="h-8 border-emerald-500/45 bg-emerald-500/15 px-2.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25"
+                className="h-8 rounded-[4px] border-emerald-500/45 bg-emerald-500/14 px-2.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/22"
                 aria-label="Update Studio to latest version"
                 title="A new version of Studio is available — click to reload and apply"
               >
@@ -1174,14 +1171,14 @@ function SocialAutopilotStudioLayout() {
                     <Button
                       size="sm"
                       variant="outline"
-                      className="h-8 border-primary/40 bg-primary/15 text-xs text-violet-200 hover:bg-primary/25"
+                      className="h-8 rounded-[4px] border-primary/40 bg-primary/14 text-xs text-violet-200 hover:bg-primary/22"
                     />
                   }
                 >
                   <IconShare2 className="size-3.5" />
                   <span>Install</span>
                 </PopoverTrigger>
-                <PopoverContent align="end" className="w-64 space-y-2 text-xs">
+                <PopoverContent align="end" className="w-64 space-y-2 rounded-md border-border bg-popover text-xs studio-elevated">
                   <div className="flex items-start justify-between gap-2">
                     <p className="font-semibold text-foreground">Install on iOS Safari</p>
                     <button
@@ -1206,13 +1203,13 @@ function SocialAutopilotStudioLayout() {
               <Button
                 size="sm"
                 variant="outline"
-                className="h-8 border-amber-500/40 bg-amber-500/12 px-2.5 text-amber-200 hover:bg-amber-500/20"
+                className="h-8 rounded-[4px] border-amber-500/45 bg-amber-500/14 px-2.5 text-amber-200 hover:bg-amber-500/22"
                 nativeButton={false}
                 aria-label={`${expiringConnections.length} channel token${expiringConnections.length > 1 ? "s" : ""} need attention`}
                 render={<Link to="/socials/settings" search={{ section: "channels" }} />}
               >
                 <IconAlertTriangle className="size-3.5 shrink-0" />
-                <span className="hidden sm:inline">
+                <span className="hidden font-mono text-[11px] sm:inline">
                   {expiringConnections.length} Token{expiringConnections.length > 1 ? "s" : ""}
                 </span>
               </Button>
@@ -1224,28 +1221,28 @@ function SocialAutopilotStudioLayout() {
                 size="sm"
                 variant="outline"
                 onClick={() => setWalkthroughOpen(true)}
-                className="hidden h-8 border-primary/40 bg-primary/12 px-2.5 text-xs text-violet-200 hover:bg-primary/20 sm:inline-flex"
+                className="hidden h-8 rounded-[4px] border-primary/40 bg-primary/14 px-2.5 text-xs text-violet-200 hover:bg-primary/22 sm:inline-flex"
               >
                 <IconSparkles className="size-3.5" />
                 <span>Walkthrough</span>
               </Button>
             ) : null}
 
-            {/* In-App Notification Center (Base UI Popover — click-outside, Escape, collision-safe) */}
+            {/* In-App Notification Center */}
             <Popover open={notificationsOpen} onOpenChange={setNotificationsOpen}>
               <PopoverTrigger
                 render={
                   <Button
                     size="icon-sm"
                     variant="ghost"
-                    className="relative size-9"
+                    className="relative size-9 rounded-[4px]"
                     aria-label={`Notifications${unreadNotificationsCount > 0 ? ` (${unreadNotificationsCount} unread)` : ""}`}
                   />
                 }
               >
                 <IconBell className="size-4" />
                 {unreadNotificationsCount > 0 ? (
-                  <span className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-full bg-primary text-[10px] font-bold text-primary-foreground">
+                  <span className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-[3px] bg-primary font-mono text-[10px] font-bold text-primary-foreground tabular-nums">
                     {unreadNotificationsCount > 9 ? "9+" : unreadNotificationsCount}
                   </span>
                 ) : sseConnected ? (
@@ -1255,28 +1252,25 @@ function SocialAutopilotStudioLayout() {
                   />
                 ) : null}
               </PopoverTrigger>
-              <PopoverContent align="end" className="w-[min(22rem,calc(100vw-1.5rem))] p-0">
+              <PopoverContent align="end" className="w-[min(22rem,calc(100vw-1.5rem))] rounded-md border-border bg-popover p-0 studio-elevated">
                 <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-foreground">Notifications</span>
                     {sseConnected ? (
-                      <Badge
-                        variant="outline"
-                        className="border-emerald-500/35 bg-emerald-500/10 text-[10px] text-emerald-300"
-                      >
+                      <StudioStamp tone="success" dot>
                         Live
-                      </Badge>
+                      </StudioStamp>
                     ) : null}
                   </div>
                   <div className="flex items-center gap-2">
-                    <div className="inline-flex rounded-md border border-border bg-background/60 p-0.5 text-[11px]">
+                    <div className="inline-flex rounded-[4px] border border-border bg-well p-0.5 text-[11px]">
                       <button
                         type="button"
                         onClick={() => setNotifFilter("all")}
                         className={cn(
-                          "cursor-pointer rounded-sm px-2 py-0.5 transition-colors",
+                          "cursor-pointer rounded-[3px] px-2 py-0.5 transition-colors",
                           notifFilter === "all"
-                            ? "bg-muted font-medium text-foreground"
+                            ? "bg-card font-medium text-foreground"
                             : "text-muted-foreground hover:text-foreground",
                         )}
                       >
@@ -1286,9 +1280,9 @@ function SocialAutopilotStudioLayout() {
                         type="button"
                         onClick={() => setNotifFilter("unread")}
                         className={cn(
-                          "cursor-pointer rounded-sm px-2 py-0.5 transition-colors",
+                          "cursor-pointer rounded-[3px] px-2 py-0.5 transition-colors tabular-nums",
                           notifFilter === "unread"
-                            ? "bg-muted font-medium text-foreground"
+                            ? "bg-card font-medium text-foreground"
                             : "text-muted-foreground hover:text-foreground",
                         )}
                       >
@@ -1320,7 +1314,7 @@ function SocialAutopilotStudioLayout() {
                     </EmptyHeader>
                   </Empty>
                 ) : (
-                  <div className="max-h-80 divide-y divide-border/60 overflow-y-auto">
+                  <div className="max-h-80 divide-y divide-border/70 overflow-y-auto">
                     {visibleNotifications.map((n) => (
                       <button
                         key={n.id}
@@ -1334,7 +1328,7 @@ function SocialAutopilotStudioLayout() {
                         }}
                         className={cn(
                           "block w-full cursor-pointer px-3.5 py-2.5 text-left transition-colors hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
-                          !n.readAt && "bg-primary/[0.07]",
+                          !n.readAt && "bg-primary/[0.08]",
                         )}
                       >
                         <div className="flex items-start justify-between gap-2">
@@ -1346,7 +1340,7 @@ function SocialAutopilotStudioLayout() {
                           >
                             {n.title}
                           </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground tabular-nums">
                             {formatRelativeTime(n.createdAt)}
                           </span>
                         </div>
@@ -1362,7 +1356,7 @@ function SocialAutopilotStudioLayout() {
               </PopoverContent>
             </Popover>
 
-            {/* Mobile Account & Settings Menu (replaces cluttered header Sign Out + 6th mobile tab) */}
+            {/* Mobile Account & Settings Menu */}
             <div className="lg:hidden">
               <DropdownMenu>
                 <DropdownMenuTrigger
@@ -1370,7 +1364,7 @@ function SocialAutopilotStudioLayout() {
                     <Button
                       size="icon-sm"
                       variant="ghost"
-                      className="relative size-9"
+                      className="relative size-9 rounded-[4px]"
                       aria-label="Account & Settings menu"
                     />
                   }
@@ -1383,7 +1377,7 @@ function SocialAutopilotStudioLayout() {
                     />
                   ) : null}
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-56">
+                <DropdownMenuContent align="end" className="w-56 rounded-md border-border bg-popover studio-elevated">
                   <DropdownMenuGroup>
                     <DropdownMenuLabel className="truncate text-xs font-normal text-muted-foreground">
                       {data.user.email}
@@ -1425,16 +1419,19 @@ function SocialAutopilotStudioLayout() {
         </header>
 
         {/* Active Child Route Workspace */}
-        <div className="mx-auto w-full max-w-[1320px] flex-1 space-y-5 p-4 sm:p-6 lg:p-8">
+        <div className="mx-auto w-full max-w-[1360px] flex-1 space-y-6 px-4 py-5 sm:px-6 sm:py-6 lg:px-8">
           {showOnboardingBanner ? (
-            <div className="rounded-xl border border-primary/30 bg-card/80 p-4 shadow-sm">
-              <div className="flex flex-wrap items-start justify-between gap-3">
+            <section
+              aria-label="Workspace setup checklist"
+              className="border-y border-rule-strong bg-card/55 py-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3">
                 <div className="space-y-0.5">
-                  <p className="text-xs font-semibold uppercase tracking-wider text-violet-300">
-                    Workspace Quick-Start
-                  </p>
+                  <h2 className="text-sm font-semibold tracking-tight text-foreground">
+                    Finish setting up your workspace
+                  </h2>
                   <p className="text-xs text-muted-foreground">
-                    Finish these steps to automate your Music Drops or Creator Brand workflow.
+                    Complete these three steps to run Music Drops or Creator Brand posts on autopilot.
                   </p>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1458,58 +1455,66 @@ function SocialAutopilotStudioLayout() {
                   </Button>
                 </div>
               </div>
-              <div className="mt-3 grid gap-2 sm:grid-cols-3">
+              <div className="grid divide-y divide-border border-t border-border sm:grid-cols-3 sm:divide-x sm:divide-y-0">
                 {[
                   {
+                    index: "01",
                     done: hasTrackWithAudio,
-                    label: "1. Sync or Add Track Audio",
+                    label: "Sync or Add Track Audio",
                     to: "/socials/releases" as const,
                     search: { section: "tracks" as const },
                   },
                   {
+                    index: "02",
                     done: hasConnectedChannel,
-                    label: "2. Connect IG / TikTok / YT",
+                    label: "Connect IG / TikTok / YT",
                     to: "/socials/settings" as const,
                     search: { section: "channels" as const },
                   },
                   {
+                    index: "03",
                     done: hasCadenceConfigured,
-                    label: "3. Confirm Posting Cadence",
+                    label: "Confirm Posting Cadence",
                     to: "/socials/settings" as const,
                     search: { section: "cadence" as const },
                   },
                 ].map((step) => (
                   <Link
-                    key={step.label}
+                    key={step.index}
                     to={step.to}
                     search={step.search}
                     className={cn(
-                      "flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
+                      "flex items-center justify-between gap-2 px-3 py-2.5 text-xs transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
                       step.done
-                        ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-200"
-                        : "border-border bg-background/60 text-foreground hover:border-primary/50",
+                        ? "bg-emerald-500/[0.06] text-emerald-200"
+                        : "text-foreground hover:bg-foreground/[0.03]",
                     )}
                   >
-                    <span className="font-medium">{step.label}</span>
+                    <span className="flex items-center gap-2.5 font-medium">
+                      <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                        {step.index}
+                      </span>
+                      <span>{step.label}</span>
+                    </span>
                     {step.done ? (
                       <IconCheck className="size-4 shrink-0 text-emerald-300" />
                     ) : (
-                      <span className="text-violet-300">Open →</span>
+                      <span className="font-mono text-[11px] text-violet-300">Open →</span>
                     )}
                   </Link>
                 ))}
               </div>
-            </div>
+            </section>
           ) : null}
 
           <Outlet />
         </div>
       </div>
 
-      {/* Mobile Bottom 5-Tab Bar (strictly 5 items in grid-cols-5 — zero row wrapping!) */}
+      {/* Mobile Bottom 5-Tab Bar */}
       <nav
         aria-label="Mobile studio navigation"
-        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-sidebar-border bg-sidebar/96 pb-[env(safe-area-inset-bottom)] backdrop-blur-xl lg:hidden"
       >
         {mobileTabItems.map((item) => {
           const active = activePath === item.to;
@@ -1519,21 +1524,27 @@ function SocialAutopilotStudioLayout() {
               to={item.to}
               aria-current={active ? "page" : undefined}
               className={cn(
-                "relative flex min-h-[54px] flex-col items-center justify-center gap-1 border-t-2 py-1.5 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
+                "relative flex min-h-[56px] flex-col items-center justify-center gap-1 py-1.5 text-[11px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
                 active
-                  ? "border-primary bg-primary/10 font-semibold text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
+                  ? "bg-primary/14 font-semibold text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
               )}
             >
+              {active ? (
+                <span
+                  aria-hidden="true"
+                  className="absolute inset-x-3 top-0 h-[2px] bg-primary"
+                />
+              ) : null}
               <span className="relative">
                 <item.Icon className={cn("size-4.5", active && "text-violet-300")} />
                 {item.badge !== undefined ? (
                   <span
                     aria-hidden="true"
                     className={cn(
-                      "absolute -top-1.5 -right-2.5 flex min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold leading-tight",
+                      "absolute -top-1.5 -right-2.5 flex min-w-4 items-center justify-center rounded-[3px] px-1 font-mono text-[10px] font-bold leading-tight tabular-nums",
                       item.badgeTone === "warning"
-                        ? "bg-amber-500 text-black"
+                        ? "bg-amber-400 text-black"
                         : "bg-primary text-primary-foreground",
                     )}
                   >
@@ -1550,10 +1561,10 @@ function SocialAutopilotStudioLayout() {
 
       {/* Mobile Workspace Switcher Sheet */}
       <Sheet open={mobileWorkspaceSheetOpen} onOpenChange={setMobileWorkspaceSheetOpen}>
-        <SheetContent side="left" className="w-[86vw] max-w-sm border-r border-border bg-popover p-0">
-          <SheetHeader className="border-b border-border px-4 py-4">
+        <SheetContent side="left" className="w-[86vw] max-w-sm border-r border-border bg-sidebar p-0">
+          <SheetHeader className="border-b border-sidebar-border px-4 py-4">
             <SheetTitle className="text-base font-semibold">Workspaces</SheetTitle>
-            <SheetDescription className="text-xs">
+            <SheetDescription className="font-mono text-xs tabular-nums">
               {data.workspaces?.length ?? 1}/{data.entitlements?.maxWorkspaces ?? 1} used on{" "}
               {data.entitlements?.label ?? "Free"}
             </SheetDescription>
@@ -1567,10 +1578,10 @@ function SocialAutopilotStudioLayout() {
                   type="button"
                   onClick={() => requestSwitchWorkspace(ws.id)}
                   className={cn(
-                    "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
+                    "flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-[4px] border px-3 py-2.5 text-left text-sm transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
                     isCurrent
-                      ? "bg-primary/18 font-semibold text-foreground"
-                      : "text-muted-foreground hover:bg-foreground/[0.05] hover:text-foreground",
+                      ? "border-primary/45 bg-primary/16 font-semibold text-foreground"
+                      : "border-transparent text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground",
                   )}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
@@ -1581,7 +1592,7 @@ function SocialAutopilotStudioLayout() {
                 </button>
               );
             })}
-            <div className="pt-2">
+            <div className="border-t border-sidebar-border pt-3">
               <Button
                 type="button"
                 size="sm"
@@ -1617,7 +1628,7 @@ function SocialAutopilotStudioLayout() {
 
       {/* Create Artist / Brand Workspace Dialog */}
       <Dialog open={createWorkspaceOpen} onOpenChange={setCreateWorkspaceOpen}>
-        <DialogContent className="rounded-xl border border-border bg-popover sm:max-w-md">
+        <DialogContent className="rounded-lg border border-border bg-popover studio-elevated sm:max-w-md">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-base font-semibold">
               <IconBuilding className="size-4.5 text-violet-300" />

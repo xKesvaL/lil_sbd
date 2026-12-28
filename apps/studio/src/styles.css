@@ -2,43 +2,184 @@
 @source "../../../packages/ui/src";
 @source "../../../packages/catalog/src";
 
-/* ============================================================================
- * Studio SaaS Design Tokens (Scoped to apps/studio; keeps apps/web untouched)
- * Preserves --primary and --accent purple brand identity from packages/ui.
- * ============================================================================ */
+/* Self-hosted variable fonts (scoped strictly to apps/studio) */
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "Schibsted Grotesk";
+  font-style: normal;
+  font-weight: 400 900;
+  font-display: swap;
+  src: url("/fonts/schibsted-grotesk-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-latin-ext.woff2") format("woff2");
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+
+@theme inline {
+  --font-sans: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-heading: "Schibsted Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Menlo, Consolas, monospace;
+  --color-well: var(--surface-well);
+  --color-rule-strong: var(--rule-strong);
+}
+
 :root,
 .dark {
   color-scheme: dark;
 
-  /* Crisp Linear/Vercel curvature scale (8px cards, 6px inputs/buttons, 10px dialogs) */
-  --radius: 0.5rem;
+  /* Crisp architectural radius scale (6px panels, 4px controls, 3px stamps) */
+  --radius: 0.375rem;
 
-  /* 4-Step Dark Purple-Tinted Elevation Hierarchy */
-  --background: oklch(0.125 0.008 286);
-  --sidebar: oklch(0.15 0.01 286);
-  --card: oklch(0.18 0.012 286);
-  --popover: oklch(0.215 0.015 286);
-  --muted: oklch(0.22 0.014 286);
-  --secondary: oklch(0.22 0.014 286);
+  /* Committed matte plum-slate hierarchy (scoped strictly to apps/studio) */
+  --background: oklch(0.158 0.017 292);
+  --surface-well: oklch(0.118 0.015 292);
+  --sidebar: oklch(0.188 0.028 293);
+  --card: oklch(0.2 0.02 292);
+  --popover: oklch(0.232 0.024 292);
+  --secondary: oklch(0.245 0.024 292);
+  --muted: oklch(0.235 0.022 292);
 
-  /* Hairline neutral borders so purple accents glow only with intent */
-  --border: oklch(1 0 0 / 9%);
-  --input: oklch(1 0 0 / 12%);
-  --sidebar-border: oklch(1 0 0 / 8%);
+  /* Warm porcelain-plum ink & legible lavender-ash secondary ink (WCAG AA >= 5.2:1) */
+  --foreground: oklch(0.965 0.01 294);
+  --card-foreground: oklch(0.965 0.01 294);
+  --popover-foreground: oklch(0.965 0.01 294);
+  --secondary-foreground: oklch(0.935 0.014 294);
+  --muted-foreground: oklch(0.755 0.028 294);
 
-  /* Accessible WCAG AA purple text & focus ring */
-  --ring: oklch(0.68 0.21 293);
-  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  /* Preserved LIL SBD royal purple reserved strictly for primary action & active focus */
+  --primary: oklch(0.555 0.245 292.6);
+  --primary-foreground: oklch(0.985 0.008 294);
+  --accent: oklch(0.555 0.245 292.6);
+  --accent-foreground: oklch(0.985 0.008 294);
+  --destructive: oklch(0.64 0.21 20);
+
+  /* Warm-violet hairline architectural rules */
+  --border: oklch(0.88 0.04 293 / 14%);
+  --rule-strong: oklch(0.88 0.05 293 / 22%);
+  --input: oklch(0.88 0.04 293 / 17%);
+  --ring: oklch(0.72 0.19 293);
+
+  /* Committed aubergine navigation rail tokens */
+  --sidebar-foreground: oklch(0.96 0.012 294);
+  --sidebar-primary: oklch(0.62 0.23 292.6);
+  --sidebar-primary-foreground: oklch(0.985 0.008 294);
+  --sidebar-accent: oklch(0.25 0.036 293);
+  --sidebar-accent-foreground: oklch(0.965 0.01 294);
+  --sidebar-border: oklch(0.88 0.05 293 / 14%);
+  --sidebar-ring: oklch(0.72 0.19 293);
+
+  /* Distinct data-series palette for analytics charts */
+  --chart-1: oklch(0.68 0.21 293);
+  --chart-2: oklch(0.74 0.15 215);
+  --chart-3: oklch(0.72 0.18 162);
+  --chart-4: oklch(0.72 0.19 350);
+  --chart-5: oklch(0.8 0.16 78);
 }
 
-/* Calm, distraction-free Studio canvas (replaces heavy marketing radial blobs) */
+/* Remove marketing radial blobs from shared packages/ui — clean matte canvas */
 body::before {
-  background:
-    radial-gradient(60% 40% at 15% 0%, oklch(0.52 0.24 293 / 11%) 0%, transparent 70%),
-    radial-gradient(45% 35% at 88% 10%, oklch(0.45 0.22 300 / 7%) 0%, transparent 65%);
+  background: none !important;
+  display: none;
 }
 
-/* Consistent focus ring & tabular-nums helpers */
-* {
-  outline-color: oklch(0.68 0.21 293 / 50%);
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    accent-color: var(--primary);
+    scrollbar-color: oklch(0.34 0.035 293) oklch(0.122 0.015 292);
+    scrollbar-width: thin;
+  }
+
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    caret-color: oklch(0.78 0.19 293);
+  }
+
+  ::selection {
+    background-color: oklch(0.545 0.245 292.6 / 42%);
+    color: oklch(0.99 0.005 294);
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+
+  * {
+    outline-color: oklch(0.72 0.19 293 / 55%);
+  }
+
+  /* Slim matte-plum scrollbars for Chromium/WebKit */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--background);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: oklch(0.3 0.03 293);
+    border: 2px solid var(--background);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: oklch(0.42 0.06 293);
+  }
+}
+
+/* Matte architectural surface utilities */
+@utility studio-well {
+  background-color: var(--surface-well);
+  border: 1px solid var(--border);
+}
+
+@utility studio-sheet {
+  background-color: var(--card);
+  border: 1px solid var(--border);
+}
+
+@utility studio-rule-top {
+  border-top: 1px solid var(--rule-strong);
+}
+
+@utility studio-elevated {
+  box-shadow: 0 18px 40px -14px oklch(0.04 0.02 292 / 78%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

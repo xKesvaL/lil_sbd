@@ -16,6 +16,231 @@ import { Skeleton } from "@lilsbd/ui/components/skeleton";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { isLikelyVersionSkewError, isStudioVersionMismatchError } from "#/lib/studio-version";
 
+export type StudioStampTone =
+  | "brand"
+  | "success"
+  | "warning"
+  | "danger"
+  | "info"
+  | "neutral";
+
+const STAMP_TONE_STYLES: Record<StudioStampTone, string> = {
+  brand: "border-primary/45 bg-primary/14 text-violet-200",
+  success: "border-emerald-500/35 bg-emerald-500/12 text-emerald-300",
+  warning: "border-amber-500/35 bg-amber-500/12 text-amber-200",
+  danger: "border-rose-500/40 bg-rose-500/12 text-rose-200",
+  info: "border-sky-500/35 bg-sky-500/12 text-sky-200",
+  neutral: "border-border bg-muted/55 text-muted-foreground",
+};
+
+const STAMP_DOT_STYLES: Record<StudioStampTone, string> = {
+  brand: "bg-violet-400",
+  success: "bg-emerald-400",
+  warning: "bg-amber-400",
+  danger: "bg-rose-400",
+  info: "bg-sky-400",
+  neutral: "bg-muted-foreground/70",
+};
+
+export function StudioStamp({
+  tone = "neutral",
+  dot = false,
+  pulse = false,
+  className,
+  children,
+}: {
+  tone?: StudioStampTone;
+  dot?: boolean;
+  pulse?: boolean;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 rounded-[3px] border px-1.5 py-0.5 font-mono text-[11px] font-medium tracking-[0.03em] tabular-nums",
+        STAMP_TONE_STYLES[tone],
+        className,
+      )}
+    >
+      {dot ? (
+        <span
+          aria-hidden="true"
+          className={cn(
+            "size-1.5 shrink-0 rounded-full",
+            STAMP_DOT_STYLES[tone],
+            pulse && "animate-pulse",
+          )}
+        />
+      ) : null}
+      {children}
+    </span>
+  );
+}
+
+export function StudioSheetHeader({
+  title,
+  description,
+  meta,
+  actions,
+  className,
+}: {
+  title: string;
+  description?: string;
+  meta?: React.ReactNode;
+  actions?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-end justify-between gap-3 border-b border-border pb-3.5",
+        className,
+      )}
+    >
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <h2 className="text-base font-semibold tracking-tight text-foreground">{title}</h2>
+          {meta}
+        </div>
+        {description ? (
+          <p className="max-w-[68ch] text-xs leading-relaxed text-muted-foreground">{description}</p>
+        ) : null}
+      </div>
+      {actions ? <div className="flex flex-wrap items-center gap-2">{actions}</div> : null}
+    </div>
+  );
+}
+
+export function StudioSubNav<T extends string>({
+  items,
+  value,
+  onChange,
+  ariaLabel,
+  rightSlot,
+  className,
+}: {
+  items: Array<{
+    id: T;
+    label: string;
+    count?: number | string;
+    attention?: boolean;
+    icon?: React.ReactNode;
+  }>;
+  value: T;
+  onChange: (next: T) => void;
+  ariaLabel: string;
+  rightSlot?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex flex-wrap items-center justify-between gap-3 border-b border-border",
+        className,
+      )}
+    >
+      <div
+        role="tablist"
+        aria-label={ariaLabel}
+        className="-mb-px flex items-center gap-1 overflow-x-auto"
+      >
+        {items.map((item) => {
+          const active = item.id === value;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onChange(item.id)}
+              className={cn(
+                "relative inline-flex shrink-0 cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
+                active
+                  ? "border-primary text-foreground"
+                  : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
+              )}
+            >
+              {item.icon ? (
+                <span className={cn("shrink-0", active ? "text-violet-300" : "text-muted-foreground")}>
+                  {item.icon}
+                </span>
+              ) : null}
+              <span>{item.label}</span>
+              {item.count !== undefined ? (
+                <span
+                  className={cn(
+                    "rounded-[3px] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
+                    item.attention
+                      ? "bg-amber-500/18 text-amber-200"
+                      : active
+                        ? "bg-primary/22 text-violet-200"
+                        : "bg-muted text-muted-foreground",
+                  )}
+                >
+                  {item.count}
+                </span>
+              ) : null}
+            </button>
+          );
+        })}
+      </div>
+      {rightSlot ? <div className="flex items-center gap-2 pb-1.5">{rightSlot}</div> : null}
+    </div>
+  );
+}
+
+export function StudioMetricStrip({
+  items,
+  className,
+}: {
+  items: Array<{
+    label: string;
+    value: React.ReactNode;
+    detail?: React.ReactNode;
+    tone?: StudioStampTone;
+  }>;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 sm:grid-cols-4 sm:divide-x sm:divide-y-0",
+        className,
+      )}
+    >
+      {items.map((item) => (
+        <div key={item.label} className="flex flex-col justify-between gap-1 px-4 py-3">
+          <span className="text-[11px] font-medium text-muted-foreground">{item.label}</span>
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={cn(
+                "font-mono text-xl font-semibold tracking-tight tabular-nums",
+                item.tone === "success"
+                  ? "text-emerald-300"
+                  : item.tone === "warning"
+                    ? "text-amber-200"
+                    : item.tone === "danger"
+                      ? "text-rose-200"
+                      : item.tone === "brand"
+                        ? "text-violet-200"
+                        : "text-foreground",
+              )}
+            >
+              {item.value}
+            </span>
+            {item.detail ? (
+              <span className="truncate font-mono text-[11px] text-muted-foreground tabular-nums">
+                {item.detail}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 interface ConfirmActionDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -49,7 +274,7 @@ export function ConfirmActionDialog({
   const anyPending = isPending || Boolean(secondaryAction?.isPending);
   return (
     <AlertDialog open={open} onOpenChange={(next) => !anyPending && onOpenChange(next)}>
-      <AlertDialogContent className="rounded-xl border border-border bg-popover shadow-2xl">
+      <AlertDialogContent className="rounded-lg border border-border bg-popover studio-elevated">
         <AlertDialogHeader>
           <AlertDialogTitle className="text-base font-semibold text-foreground">
             {title}
@@ -184,7 +409,7 @@ export function StudioSelect({
     <div className={cn("relative w-full", wrapperClassName)}>
       <select
         className={cn(
-          "h-9 w-full cursor-pointer appearance-none rounded-md border border-input bg-input/30 pr-8 pl-3 text-base font-medium text-foreground transition-colors focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm [&>option]:bg-popover [&>option]:text-foreground",
+          "h-9 w-full cursor-pointer appearance-none rounded-[4px] border border-input bg-well pr-8 pl-3 text-base font-medium text-foreground transition-colors hover:border-rule-strong focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/40 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm [&>option]:bg-popover [&>option]:text-foreground",
           className,
         )}
         {...props}
@@ -220,13 +445,17 @@ export function WorkspaceAvatar({
   className?: string;
 }) {
   const sizeClass =
-    size === "sm" ? "size-6 text-[10px]" : size === "lg" ? "size-9 text-xs" : "size-8 text-xs";
+    size === "sm" ? "size-6 text-[10px]" : size === "lg" ? "size-9 text-xs" : "size-8 text-[11px]";
   if (avatarUrl) {
     return (
       <img
         src={avatarUrl}
         alt={name || "Workspace"}
-        className={cn("shrink-0 rounded-md border border-white/10 object-cover", sizeClass, className)}
+        className={cn(
+          "shrink-0 rounded-[4px] border border-rule-strong object-cover",
+          sizeClass,
+          className,
+        )}
       />
     );
   }
@@ -234,7 +463,7 @@ export function WorkspaceAvatar({
     <span
       aria-hidden="true"
       className={cn(
-        "inline-flex shrink-0 items-center justify-center rounded-md border border-primary/40 bg-gradient-to-br from-primary/90 via-purple-600/80 to-violet-900/90 font-bold tracking-tight text-white shadow-inner",
+        "inline-flex shrink-0 items-center justify-center rounded-[4px] border border-primary/50 bg-primary/22 font-mono font-semibold tracking-tight text-violet-100",
         sizeClass,
         className,
       )}
@@ -247,20 +476,20 @@ export function WorkspaceAvatar({
 export function StudioPageSkeleton() {
   return (
     <div className="space-y-6 py-2">
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 sm:grid-cols-4 sm:divide-x sm:divide-y-0">
         {Array.from({ length: 4 }).map((_, idx) => (
-          <div key={idx} className="space-y-2 rounded-lg border border-border bg-card/60 p-4">
+          <div key={idx} className="space-y-2 px-4 py-3">
             <Skeleton className="h-3 w-20" />
-            <Skeleton className="h-7 w-28" />
+            <Skeleton className="h-6 w-24" />
           </div>
         ))}
       </div>
-      <div className="space-y-3 rounded-lg border border-border bg-card/60 p-5">
+      <div className="space-y-4 border-t border-border pt-5">
         <Skeleton className="h-5 w-48" />
-        <Skeleton className="h-32 w-full" />
-        <div className="grid gap-3 md:grid-cols-2">
-          <Skeleton className="h-24 w-full" />
-          <Skeleton className="h-24 w-full" />
+        <Skeleton className="h-32 w-full rounded-[4px]" />
+        <div className="grid gap-4 md:grid-cols-2">
+          <Skeleton className="h-24 w-full rounded-[4px]" />
+          <Skeleton className="h-24 w-full rounded-[4px]" />
         </div>
       </div>
     </div>
@@ -281,16 +510,16 @@ export function StudioRouteErrorFallback({
       ? error.message
       : "An unexpected error occurred while loading this studio view.";
   return (
-    <div className="mx-auto my-8 max-w-lg space-y-4 rounded-xl border border-rose-500/35 bg-card p-6 shadow-xl">
+    <div className="mx-auto my-8 max-w-lg space-y-4 rounded-md border border-rose-500/35 bg-card p-6 studio-elevated">
       <div className="flex items-start gap-3">
-        <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-rose-500/15 text-rose-300">
-          <IconAlertTriangle className="size-5" />
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-[4px] border border-rose-500/35 bg-rose-500/12 text-rose-300">
+          <IconAlertTriangle className="size-4.5" />
         </div>
         <div className="min-w-0 space-y-1">
           <h2 className="text-base font-semibold text-foreground">
             {isVersionSkew ? "Studio Was Updated" : "This view hit a snag"}
           </h2>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm leading-relaxed text-muted-foreground">
             {isVersionSkew
               ? "A newer version of Studio was deployed while this tab was open. Reload to get back in sync."
               : "Your workspace and sidebar are intact. You can retry loading this section or switch tabs."}
@@ -298,11 +527,11 @@ export function StudioRouteErrorFallback({
         </div>
       </div>
       {!isVersionSkew ? (
-        <p className="rounded-md border border-border bg-background/70 px-3 py-2 font-mono text-xs text-rose-200 break-words">
+        <p className="rounded-[4px] border border-border bg-well px-3 py-2 font-mono text-xs break-words text-rose-200">
           {message}
         </p>
       ) : null}
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 border-t border-border pt-3">
         {isVersionSkew ? (
           <Button
             size="sm"

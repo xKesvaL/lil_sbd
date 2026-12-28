@@ -43,7 +43,7 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
       { name: "apple-mobile-web-app-title", content: "LIL SBD Studio" },
       { title: "LIL SBD Studio" },
       { name: "robots", content: "noindex, nofollow" },
-      { name: "theme-color", content: "#151124" },
+      { name: "theme-color", content: "#100D16" },
     ],
     links: [
       { rel: "stylesheet", href: appCss },
@@ -59,16 +59,20 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
 
 function StudioNotFound() {
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center p-6">
-      <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 shadow-2xl">
-        <p className="font-mono text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">
-          404 · Studio Route Not Found
-        </p>
-        <h1 className="text-xl font-semibold tracking-tight">This studio page doesn&apos;t exist.</h1>
-        <p className="text-sm text-muted-foreground">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-6">
+      <div className="w-full max-w-md space-y-4 rounded-md border border-border bg-card p-6 studio-elevated">
+        <div className="flex items-center justify-between gap-2 border-b border-border pb-3">
+          <h1 className="text-lg font-semibold tracking-tight text-foreground">
+            This studio page doesn&apos;t exist.
+          </h1>
+          <span className="rounded-[3px] border border-border bg-well px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+            404
+          </span>
+        </div>
+        <p className="text-sm leading-relaxed text-muted-foreground">
           The studio link may be outdated or mistyped. Return to your workspace to continue.
         </p>
-        <div className="flex flex-wrap gap-2 pt-2">
+        <div className="flex flex-wrap gap-2 border-t border-border pt-3">
           <Link to="/socials" className={cn(buttonVariants({ size: "sm" }))}>
             <IconArrowLeft className="size-4" />
             <span>Back to Studio</span>
@@ -100,10 +104,10 @@ function StudioErrorBoundary({ error, reset }: ErrorComponentProps) {
   }, [error]);
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center p-6">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-background p-6">
       <div
         role="alert"
-        className="w-full max-w-lg space-y-4 rounded-xl border border-destructive/40 bg-card p-6 shadow-2xl"
+        className="w-full max-w-lg space-y-4 rounded-md border border-destructive/40 bg-card p-6 studio-elevated"
       >
         <div className="flex items-center gap-2.5 text-rose-300">
           <IconAlertTriangle className="size-5 shrink-0" />

@@ -1554,7 +1554,7 @@ export function TrackCatalogSection({
   }, [catalog, searchQuery, activeFilter]);
 
   return (
-    <Card className="border border-border/75 bg-card/50">
+    <Card className="rounded-md border border-border bg-card">
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -1667,7 +1667,7 @@ export function TrackCatalogSection({
 
         {/* Sticky Audition Bar with Full DAW Transport Controls */}
         {auditioning ? (
-          <div className="sticky top-16 z-20 space-y-2 rounded-xl border border-primary/45 bg-popover/95 px-4 py-3 text-xs shadow-xl backdrop-blur-xl">
+          <div className="sticky top-16 z-20 space-y-2 rounded-md border border-primary/45 bg-popover px-4 py-3 text-xs studio-elevated">
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <div className="flex min-w-0 items-center gap-2">
                 <Button
@@ -1864,7 +1864,7 @@ export function TrackCatalogSection({
                 <div
                   key={item.id}
                   className={cn(
-                    "flex flex-col justify-between gap-3 rounded-xl border bg-background/65 p-4 transition-colors",
+                    "flex flex-col justify-between gap-3 rounded-[4px] border bg-well p-4 transition-colors",
                     auditioning?.trackId === item.id
                       ? "border-primary/65 bg-primary/8"
                       : "border-border/70",

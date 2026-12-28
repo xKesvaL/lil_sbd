@@ -225,13 +225,13 @@ export function StudioWalkthroughModal({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90vh] overflow-y-auto rounded-xl border border-border/80 bg-popover p-0 sm:max-w-2xl">
+      <DialogContent className="max-h-[90vh] overflow-y-auto rounded-lg border border-border bg-popover p-0 studio-elevated sm:max-w-2xl">
         {/* Header with Progress & Always-Visible Skip */}
-        <div className="border-b border-border/70 px-6 py-4">
+        <div className="border-b border-border px-6 py-4">
           <DialogHeader className="space-y-2">
-            <div className="flex items-center justify-between gap-2 pr-6">
+            <div className="flex items-center justify-between gap-2 pr-8">
               <DialogTitle className="flex items-center gap-2 text-base font-semibold">
-                <span className="flex size-7 items-center justify-center rounded-lg border border-primary/40 bg-primary/18 text-violet-300">
+                <span className="flex size-7 items-center justify-center rounded-[4px] border border-primary/45 bg-primary/16 text-violet-200">
                   <IconSparkles className="size-4" />
                 </span>
                 <span>
@@ -283,10 +283,10 @@ export function StudioWalkthroughModal({
                       type="button"
                       onClick={() => setActivePillarId(pillar.id)}
                       className={cn(
-                        "flex cursor-pointer items-start gap-3 rounded-xl border p-3.5 text-left transition-all focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                        "flex cursor-pointer items-start gap-3 rounded-[4px] border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                         active
-                          ? "border-primary/65 bg-primary/14 shadow-sm"
-                          : "border-border/70 bg-background/55 hover:border-border hover:bg-card/80",
+                          ? "border-primary/55 bg-primary/14"
+                          : "border-border bg-well/60 hover:border-rule-strong hover:bg-card/80",
                       )}
                     >
                       <span
@@ -308,8 +308,8 @@ export function StudioWalkthroughModal({
                 })}
               </div>
 
-              {/* Active Capability Detail Card */}
-              <div className="space-y-2.5 rounded-xl border border-primary/35 bg-gradient-to-br from-primary/12 via-card/85 to-background/80 p-4">
+              {/* Active Capability Detail Sheet */}
+              <div className="space-y-2.5 rounded-[4px] border border-primary/40 bg-well p-4">
                 <div className="flex items-center gap-2 text-xs font-semibold text-violet-200">
                   <activePillar.Icon className="size-4" />
                   <span>{activePillar.highlight}</span>
@@ -485,10 +485,10 @@ export function StudioWalkthroughModal({
                   if (file) void handleFirstVideoFile(file);
                 }}
                 className={cn(
-                  "flex flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed p-7 text-center transition-colors",
+                  "flex flex-col items-center justify-center gap-3 rounded-md border border-dashed p-7 text-center transition-colors",
                   isDragging
                     ? "border-primary bg-primary/15"
-                    : "border-border/80 bg-background/55 hover:border-primary/50",
+                    : "border-rule-strong bg-well/80 hover:border-primary/50",
                 )}
               >
                 <input

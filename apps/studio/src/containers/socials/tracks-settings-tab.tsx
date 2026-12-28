@@ -1152,15 +1152,12 @@ export function TracksSettingsTab({
         </div>
       ) : null}
 
-      {/* Section Sub-Navigation Bar (WAI-ARIA Tabs: REC-01, REC-02, REC-56) */}
+      {/* Section Sub-Navigation Bar (WAI-ARIA Underline Tabs matching all Studio routes) */}
       {!hideSubNav ? (
         <div
           role="tablist"
           aria-label="Settings sections"
-          className={cn(
-            "grid gap-1.5 rounded-xl border border-border/80 bg-card/70 p-1.5 backdrop-blur-md",
-            sectionTabs.length === 3 ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-2 sm:grid-cols-4",
-          )}
+          className="flex items-center gap-1 overflow-x-auto border-b border-border"
         >
           {sectionTabs.map((tab, idx) => {
             const active = currentSection === tab.id;
@@ -1179,25 +1176,23 @@ export function TracksSettingsTab({
                 onClick={() => setSection(tab.id)}
                 onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
                 className={cn(
-                  "flex min-h-10 cursor-pointer items-center justify-between gap-2 rounded-lg px-3 py-2 text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  "-mb-px flex shrink-0 cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
                   active
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
                 )}
               >
-                <span className="inline-flex min-w-0 items-center gap-2">
-                  <tab.Icon className="size-4 shrink-0" />
-                  <span className="truncate">{tab.label}</span>
-                </span>
+                <tab.Icon className={cn("size-4 shrink-0", active && "text-violet-300")} />
+                <span className="truncate">{tab.label}</span>
                 {tab.meta ? (
                   <span
                     className={cn(
-                      "shrink-0 rounded px-1.5 py-0.5 text-[0.68rem] font-bold tabular-nums",
+                      "shrink-0 rounded-[3px] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
                       tab.warning
-                        ? "bg-amber-500/25 text-amber-200"
+                        ? "bg-amber-500/18 text-amber-200"
                         : active
-                          ? "bg-black/25 text-primary-foreground"
-                          : "bg-background/80 text-muted-foreground",
+                          ? "bg-primary/22 text-violet-200"
+                          : "bg-muted text-muted-foreground",
                     )}
                   >
                     {tab.meta}
@@ -1274,258 +1269,245 @@ export function TracksSettingsTab({
             </div>
           ) : null}
 
-          <Card className="border border-border/75 bg-card/50">
-            <CardHeader className="pb-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
-                    <IconPlugConnected className="size-5 text-violet-300" />
-                    <span>Connected Social Channels</span>
-                  </CardTitle>
-                  <CardDescription className="text-xs">
-                    Direct publishing to Instagram Reels, TikTok, and YouTube Shorts with automatic
-                    retry backoff.
-                  </CardDescription>
-                </div>
-                <Badge variant="outline" className="text-xs">
-                  {connections.length} / 3 Linked
-                </Badge>
+          <section className="space-y-5">
+            <div className="flex flex-wrap items-end justify-between gap-2 border-b border-border pb-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-semibold tracking-tight text-foreground">
+                  <IconPlugConnected className="size-4.5 text-violet-300" />
+                  <span>Connected Social Channels</span>
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  Direct publishing to Instagram Reels, TikTok, and YouTube Shorts with automatic
+                  retry backoff.
+                </p>
               </div>
-            </CardHeader>
+              <span className="rounded-[3px] border border-border bg-well px-2 py-0.5 font-mono text-[11px] font-medium text-muted-foreground tabular-nums">
+                {connections.length} / 3 Linked
+              </span>
+            </div>
 
-            <CardContent>
-              <div className="grid gap-3.5 md:grid-cols-3">
-                {PUBLISHABLE_PLATFORMS.map((platform) => {
-                  const meta = PLATFORM_META[platform];
-                  const guide = PLATFORM_SETUP_GUIDES[platform];
-                  const conn = connections.find((c) => c.platform === platform);
-                  const isTesting = testingPlatform === platform;
-                  const hasOAuthEnv = oauthEnvConfigured[platform];
-                  const oauthHref = `/api/socials/oauth/${platform}`;
-                  const expiryLabel =
-                    conn?.daysUntilExpiry === 0
-                      ? "Expires today"
-                      : conn?.daysUntilExpiry !== null && conn?.daysUntilExpiry !== undefined
-                        ? `Expires in ${conn.daysUntilExpiry}d`
-                        : "Expiring soon";
+            <div className="divide-y divide-border border-y border-border">
+              {PUBLISHABLE_PLATFORMS.map((platform) => {
+                const meta = PLATFORM_META[platform];
+                const guide = PLATFORM_SETUP_GUIDES[platform];
+                const conn = connections.find((c) => c.platform === platform);
+                const isTesting = testingPlatform === platform;
+                const hasOAuthEnv = oauthEnvConfigured[platform];
+                const oauthHref = `/api/socials/oauth/${platform}`;
+                const expiryLabel =
+                  conn?.daysUntilExpiry === 0
+                    ? "Expires today"
+                    : conn?.daysUntilExpiry !== null && conn?.daysUntilExpiry !== undefined
+                      ? `Expires in ${conn.daysUntilExpiry}d`
+                      : "Expiring soon";
 
-                  return (
-                    <div
-                      key={platform}
-                      className={cn(
-                        "flex flex-col justify-between gap-4 border p-4 transition-colors",
-                        conn?.tokenHealth === "expired"
-                          ? "border-rose-500/50 bg-rose-500/10"
-                          : conn?.tokenHealth === "expiring_soon"
-                            ? "border-amber-500/50 bg-amber-500/10"
-                            : conn
-                              ? "border-emerald-500/40 bg-emerald-500/8"
-                              : "border-border/75 bg-background/60",
-                      )}
-                    >
-                      <div className="space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="inline-flex items-center gap-2 text-sm font-bold text-foreground">
-                            <meta.Icon className="size-4.5 text-violet-300" />
-                            <span>{meta.label}</span>
-                          </span>
-                          {conn ? (
-                            conn.tokenHealth === "expired" ? (
-                              <Badge className="border-rose-500/50 bg-rose-500/20 text-xs text-rose-200">
-                                <IconAlertTriangle className="mr-1 size-3" />
-                                Expired
-                              </Badge>
-                            ) : conn.tokenHealth === "expiring_soon" ? (
-                              <Badge className="border-amber-500/50 bg-amber-500/20 text-xs text-amber-200">
-                                {expiryLabel}
-                              </Badge>
-                            ) : (
-                              <Badge className="border-emerald-500/40 bg-emerald-500/20 text-xs text-emerald-200">
-                                {conn.hasRefreshToken ? "Auto-Refresh" : "Connected"}
-                              </Badge>
-                            )
-                          ) : (
-                            <Badge variant="outline" className="text-xs text-muted-foreground">
-                              Not Linked
+                return (
+                  <div
+                    key={platform}
+                    className={cn(
+                      "flex flex-col justify-between gap-4 py-4 sm:flex-row sm:items-start",
+                      conn?.tokenHealth === "expired" && "bg-rose-500/[0.06] px-3",
+                      conn?.tokenHealth === "expiring_soon" && "bg-amber-500/[0.06] px-3",
+                    )}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <span className="inline-flex items-center gap-2 text-sm font-semibold text-foreground">
+                          <meta.Icon className="size-4.5 text-violet-300" />
+                          <span>{meta.label}</span>
+                        </span>
+                        {conn ? (
+                          conn.tokenHealth === "expired" ? (
+                            <Badge className="rounded-[3px] border-rose-500/45 bg-rose-500/14 font-mono text-[11px] text-rose-200">
+                              <IconAlertTriangle className="mr-1 size-3" />
+                              Expired
                             </Badge>
-                          )}
-                        </div>
-
-                        {conn ? (
-                          <div className="space-y-1 text-xs">
-                            <p className="truncate font-semibold text-foreground">
-                              {conn.accountName}
-                            </p>
-                            <p
-                              className="truncate font-mono text-xs text-muted-foreground"
-                              title={conn.externalAccountId}
-                            >
-                              ID: {conn.externalAccountId}
-                            </p>
-                            {platform === "instagram_reels" && conn.metadata?.igPageId ? (
-                              <p
-                                className="truncate font-mono text-xs text-muted-foreground"
-                                title={conn.metadata.igPageId}
-                              >
-                                FB Page: {conn.metadata.igPageId}
-                              </p>
-                            ) : null}
-                            {platform === "tiktok" ? (
-                              <p className="text-xs text-cyan-300">
-                                Mode:{" "}
-                                {conn.metadata?.tiktokPostMode === "direct"
-                                  ? `Direct (${(conn.metadata?.tiktokPrivacyLevel ?? "PUBLIC_TO_EVERYONE").replaceAll("_", " ").toLowerCase()})`
-                                  : "Inbox Draft Push"}
-                              </p>
-                            ) : null}
-                            {platform === "youtube_shorts" ? (
-                              <p className="text-xs text-red-300 capitalize">
-                                Visibility: {conn.metadata?.youtubePrivacy ?? "public"}
-                              </p>
-                            ) : null}
-                            <div className="space-y-0.5 pt-1 text-xs text-muted-foreground">
-                              {conn.tokenExpiresAt ? (
-                                <p>
-                                  Token expires:{" "}
-                                  <span className="text-foreground/90">
-                                    {formatStudioDateShort(conn.tokenExpiresAt, profile.timezone)}
-                                  </span>
-                                </p>
-                              ) : null}
-                              {conn.updatedAt ? (
-                                <p suppressHydrationWarning>
-                                  Last verified: {formatRelativeTime(conn.updatedAt)}
-                                </p>
-                              ) : null}
-                            </div>
-                          </div>
-                        ) : (
-                          <p className="text-xs text-muted-foreground">{meta.publishModeHint}</p>
-                        )}
-
-                        {platform === "instagram_reels" &&
-                        diagnostics &&
-                        !diagnostics.publicHttpsReady ? (
-                          <p className="border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200">
-                            Requires HTTPS <code className="font-mono">PUBLIC_APP_URL</code> for IG
-                            Reels &amp; Stories publishing.
-                          </p>
-                        ) : null}
-
-                        {!hasOAuthEnv ? (
-                          <p className="text-xs text-muted-foreground">
-                            1-click OAuth inactive — set{" "}
-                            <code className="font-mono text-foreground/90">
-                              {guide.oauthEnvHint}
-                            </code>{" "}
-                            or use Setup Token.
-                          </p>
-                        ) : null}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/45 pt-3">
-                        {hasOAuthEnv ? (
-                          isSettingsDirty ? (
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant={conn ? "outline" : "default"}
-                              onClick={() => setPendingOAuthHref(oauthHref)}
-                            >
-                              <IconPlugConnected className="size-3.5" />
-                              <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
-                            </Button>
+                          ) : conn.tokenHealth === "expiring_soon" ? (
+                            <Badge className="rounded-[3px] border-amber-500/45 bg-amber-500/14 font-mono text-[11px] text-amber-200">
+                              {expiryLabel}
+                            </Badge>
                           ) : (
-                            <Button
-                              size="xs"
-                              variant={conn ? "outline" : "default"}
-                              nativeButton={false}
-                              render={<a href={oauthHref} />}
-                            >
-                              <IconPlugConnected className="size-3.5" />
-                              <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
-                            </Button>
+                            <Badge className="rounded-[3px] border-emerald-500/40 bg-emerald-500/14 font-mono text-[11px] text-emerald-200">
+                              {conn.hasRefreshToken ? "Auto-Refresh" : "Connected"}
+                            </Badge>
                           )
-                        ) : null}
-
-                        <Button
-                          size="xs"
-                          variant={conn || hasOAuthEnv ? "outline" : "default"}
-                          onClick={() => openConfigurePlatform(platform)}
-                        >
-                          <IconKey className="size-3.5" />
-                          <span>{conn ? "Configure" : "Setup Token"}</span>
-                        </Button>
-
-                        {conn ? (
-                          <>
-                            <Button
-                              size="xs"
-                              variant="outline"
-                              disabled={isTesting}
-                              onClick={() => void handleTestConnection(platform)}
-                            >
-                              {isTesting ? (
-                                <IconLoader2 className="size-3.5 animate-spin" />
-                              ) : (
-                                <IconRefresh className="size-3.5" />
-                              )}
-                              <span>Verify</span>
-                            </Button>
-                            <Button
-                              size="icon-sm"
-                              variant="ghost"
-                              onClick={() => setDisconnectingPlatform(platform)}
-                              aria-label={`Disconnect ${meta.label}`}
-                              title="Disconnect account"
-                            >
-                              <IconTrash className="size-4 text-destructive" />
-                            </Button>
-                          </>
-                        ) : null}
+                        ) : (
+                          <Badge
+                            variant="outline"
+                            className="rounded-[3px] font-mono text-[11px] text-muted-foreground"
+                          >
+                            Not Linked
+                          </Badge>
+                        )}
                       </div>
+
+                      {conn ? (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                          <span className="font-semibold text-foreground">{conn.accountName}</span>
+                          <span
+                            className="font-mono text-[11px] text-muted-foreground"
+                            title={conn.externalAccountId}
+                          >
+                            ID: {conn.externalAccountId}
+                          </span>
+                          {platform === "instagram_reels" && conn.metadata?.igPageId ? (
+                            <span
+                              className="font-mono text-[11px] text-muted-foreground"
+                              title={conn.metadata.igPageId}
+                            >
+                              FB Page: {conn.metadata.igPageId}
+                            </span>
+                          ) : null}
+                          {platform === "tiktok" ? (
+                            <span className="text-xs text-cyan-300">
+                              Mode:{" "}
+                              {conn.metadata?.tiktokPostMode === "direct"
+                                ? `Direct (${(conn.metadata?.tiktokPrivacyLevel ?? "PUBLIC_TO_EVERYONE").replaceAll("_", " ").toLowerCase()})`
+                                : "Inbox Draft Push"}
+                            </span>
+                          ) : null}
+                          {platform === "youtube_shorts" ? (
+                            <span className="text-xs text-red-300 capitalize">
+                              Visibility: {conn.metadata?.youtubePrivacy ?? "public"}
+                            </span>
+                          ) : null}
+                          {conn.tokenExpiresAt ? (
+                            <span className="text-muted-foreground">
+                              Expires{" "}
+                              <span className="font-mono text-foreground/90">
+                                {formatStudioDateShort(conn.tokenExpiresAt, profile.timezone)}
+                              </span>
+                            </span>
+                          ) : null}
+                          {conn.updatedAt ? (
+                            <span className="text-muted-foreground" suppressHydrationWarning>
+                              Verified {formatRelativeTime(conn.updatedAt)}
+                            </span>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">{meta.publishModeHint}</p>
+                      )}
+
+                      {platform === "instagram_reels" &&
+                      diagnostics &&
+                      !diagnostics.publicHttpsReady ? (
+                        <p className="text-xs text-amber-200">
+                          Requires HTTPS <code className="font-mono">PUBLIC_APP_URL</code> for IG
+                          Reels &amp; Stories publishing.
+                        </p>
+                      ) : null}
+
+                      {!hasOAuthEnv ? (
+                        <p className="text-xs text-muted-foreground">
+                          1-click OAuth inactive — set{" "}
+                          <code className="font-mono text-foreground/90">{guide.oauthEnvHint}</code>{" "}
+                          or use Setup Token.
+                        </p>
+                      ) : null}
                     </div>
+
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {hasOAuthEnv ? (
+                        isSettingsDirty ? (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant={conn ? "outline" : "default"}
+                            onClick={() => setPendingOAuthHref(oauthHref)}
+                          >
+                            <IconPlugConnected className="size-3.5" />
+                            <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
+                          </Button>
+                        ) : (
+                          <Button
+                            size="xs"
+                            variant={conn ? "outline" : "default"}
+                            nativeButton={false}
+                            render={<a href={oauthHref} />}
+                          >
+                            <IconPlugConnected className="size-3.5" />
+                            <span>{conn ? "Reconnect OAuth" : `Connect ${meta.shortLabel}`}</span>
+                          </Button>
+                        )
+                      ) : null}
+
+                      <Button
+                        size="xs"
+                        variant={conn || hasOAuthEnv ? "outline" : "default"}
+                        onClick={() => openConfigurePlatform(platform)}
+                      >
+                        <IconKey className="size-3.5" />
+                        <span>{conn ? "Configure" : "Setup Token"}</span>
+                      </Button>
+
+                      {conn ? (
+                        <>
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={isTesting}
+                            onClick={() => void handleTestConnection(platform)}
+                          >
+                            {isTesting ? (
+                              <IconLoader2 className="size-3.5 animate-spin" />
+                            ) : (
+                              <IconRefresh className="size-3.5" />
+                            )}
+                            <span>Verify</span>
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            onClick={() => setDisconnectingPlatform(platform)}
+                            aria-label={`Disconnect ${meta.label}`}
+                            title="Disconnect account"
+                          >
+                            <IconTrash className="size-4 text-destructive" />
+                          </Button>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* OAuth Callback URI Quick-Reference (flat ruled ledger, zero nested boxes) */}
+            <div className="space-y-2.5 pt-1 text-xs">
+              <div>
+                <p className="font-medium text-foreground">OAuth Callback Redirect URIs</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  Whitelist these exact URLs in your Meta, TikTok, and Google Cloud developer apps:
+                </p>
+              </div>
+              <div className="divide-y divide-border border-y border-border bg-well/55">
+                {PUBLISHABLE_PLATFORMS.map((platform) => {
+                  const uri = `${redirectBaseUrl}/api/socials/oauth/${platform}`;
+                  return (
+                    <button
+                      key={platform}
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(uri);
+                        toast.success(`Copied ${PLATFORM_META[platform].shortLabel} redirect URI`);
+                      }}
+                      title="Click to copy redirect URI"
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left transition-colors hover:bg-card/70"
+                    >
+                      <span className="w-32 shrink-0 text-xs font-medium text-foreground">
+                        {PLATFORM_META[platform].label}
+                      </span>
+                      <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+                        {uri}
+                      </code>
+                      <IconCopy className="size-3.5 shrink-0 text-muted-foreground" />
+                    </button>
                   );
                 })}
               </div>
-
-              {/* OAuth Callback URI Quick-Reference */}
-              <div className="mt-4 rounded-lg border border-border/70 bg-background/55 p-3 text-xs">
-                <p className="font-medium text-foreground">OAuth Callback Redirect URIs</p>
-                <p className="mt-0.5 text-[0.7rem] text-muted-foreground">
-                  Make sure these exact URLs are whitelisted in your Meta, TikTok, and Google Cloud
-                  developer apps:
-                </p>
-                <div className="mt-2 grid gap-1.5 sm:grid-cols-3">
-                  {PUBLISHABLE_PLATFORMS.map((platform) => {
-                    const uri = `${redirectBaseUrl}/api/socials/oauth/${platform}`;
-                    return (
-                      <button
-                        key={platform}
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(uri);
-                          toast.success(`Copied ${PLATFORM_META[platform].shortLabel} redirect URI`);
-                        }}
-                        title="Click to copy redirect URI"
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded-md border border-border/70 bg-card/70 px-2.5 py-1.5 text-left transition-colors hover:border-primary/50"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-[0.6875rem] font-medium text-foreground">
-                            {PLATFORM_META[platform].label}
-                          </p>
-                          <p className="truncate font-mono text-[0.65rem] text-muted-foreground">
-                            {uri}
-                          </p>
-                        </div>
-                        <IconCopy className="size-3.5 shrink-0 text-muted-foreground" />
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            </CardContent>
-          </Card>
+            </div>
+          </section>
         </div>
       ) : null}
 
@@ -1541,7 +1523,7 @@ export function TracksSettingsTab({
         >
           <form id={`${idPrefix}-cadence-form`} onSubmit={handleSaveSettings} className="space-y-5">
             {/* Card 1: Schedule & Default Channels */}
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="rounded-md border border-border bg-card">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -1723,7 +1705,7 @@ export function TracksSettingsTab({
             </Card>
 
             {/* Card 2: Audio, Video & AI Defaults */}
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="rounded-md border border-border bg-card">
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Audio, Video &amp; AI Defaults</CardTitle>
                 <CardDescription className="text-xs">
@@ -1824,7 +1806,7 @@ export function TracksSettingsTab({
             </Card>
 
             {/* Card 3: Autopilot & Sync Rules */}
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="rounded-md border border-border bg-card">
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Autopilot &amp; Sync Rules</CardTitle>
                 <CardDescription className="text-xs">
@@ -1934,7 +1916,7 @@ export function TracksSettingsTab({
             </Card>
 
             {/* Card 3B: Post Copy Templates & Placeholders */}
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="rounded-md border border-border bg-card">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
@@ -2090,7 +2072,7 @@ export function TracksSettingsTab({
 
             {/* Card 4: Artist Identity & Retention */}
             <div className="grid gap-5 lg:grid-cols-2">
-              <Card className="border border-border/75 bg-card/50">
+              <Card className="rounded-md border border-border bg-card">
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">Artist Identity</CardTitle>
                   <CardDescription className="text-xs">
@@ -2184,7 +2166,7 @@ export function TracksSettingsTab({
                 </CardContent>
               </Card>
 
-              <Card className="border border-border/75 bg-card/50">
+              <Card className="rounded-md border border-border bg-card">
                 <CardHeader className="pb-3">
                   <CardTitle className="text-base">Media Retention &amp; Storage Cap</CardTitle>
                   <CardDescription className="text-xs">
@@ -2248,7 +2230,7 @@ export function TracksSettingsTab({
             </div>
 
             {/* Card 5: Discord Notifications */}
-            <Card className="border border-border/75 bg-card/50">
+            <Card className="rounded-md border border-border bg-card">
               <CardHeader className="pb-3">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <IconBrandDiscord className="size-4.5 text-indigo-400" />
@@ -2328,7 +2310,7 @@ export function TracksSettingsTab({
               <div
                 role="region"
                 aria-label="Unsaved settings bar"
-                className="sticky bottom-16 z-30 flex flex-wrap items-center justify-between gap-3 border border-amber-400/55 bg-background/95 px-4 py-3 shadow-2xl backdrop-blur-md lg:bottom-4"
+                className="sticky bottom-16 z-30 flex flex-wrap items-center justify-between gap-3 rounded-md border border-amber-500/45 bg-popover px-4 py-3 studio-elevated lg:bottom-4"
               >
                 <div className="flex items-center gap-2 text-xs">
                   <Badge className="border-amber-500/50 bg-amber-500/20 text-xs text-amber-200">
@@ -2362,7 +2344,7 @@ export function TracksSettingsTab({
           </form>
 
           {/* Saved Hashtag Packs (REC-54: Edit, Platform selector, wrapped tags, spinner) */}
-          <Card className="border border-border/75 bg-card/50">
+          <Card className="rounded-md border border-border bg-card">
             <CardHeader className="pb-3">
               <div className="flex items-center justify-between gap-2">
                 <div>
@@ -2504,7 +2486,7 @@ export function TracksSettingsTab({
           className="grid gap-6 lg:grid-cols-2"
         >
           {entitlements && usage ? (
-            <Card className="border border-violet-400/40 bg-card/55 lg:col-span-2">
+            <Card className="rounded-md border border-primary/40 bg-card lg:col-span-2">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -2608,7 +2590,7 @@ export function TracksSettingsTab({
           ) : null}
 
           {diagnostics && isPlatformAdmin !== false ? (
-            <Card className="border border-border/75 bg-card/50 lg:col-span-2">
+            <Card className="rounded-md border border-border bg-card lg:col-span-2">
               <CardHeader className="pb-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div>
@@ -2751,7 +2733,7 @@ export function TracksSettingsTab({
 
           {/* Actionable Studio Setup Reminders */}
           {setupReminders.length > 0 ? (
-            <Card className="border border-violet-400/35 bg-card/50 lg:col-span-2">
+            <Card className="rounded-md border border-primary/35 bg-card lg:col-span-2">
               <CardHeader className="pb-3">
                 <CardTitle className="flex items-center gap-2 text-base">
                   <IconAlertTriangle className="size-4.5 text-amber-300" />

@@ -360,7 +360,7 @@ export function MediaStoragePanel({
 
   return (
     <>
-      <Card className="rounded-xl border border-border/80 bg-card/75 lg:col-span-2">
+      <Card className="rounded-md border border-border bg-card lg:col-span-2">
         <CardHeader className="pb-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>

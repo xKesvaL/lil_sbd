@@ -92,7 +92,7 @@ import {
   type SafeZoneMode,
   WaveformTrimScrubber,
 } from "./review-visual-tools";
-import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect, StudioStamp, useRegisterStudioDirty } from "./studio-ui";
 import { PreEditSyncStudio, type StagedSyncClip } from "./pre-edit-sync-studio";
 import {
   InAppCameraStudio,
@@ -968,15 +968,15 @@ function ReviewInboxCard({
       ref={cardRef}
       onClick={onFocusCard}
       className={cn(
-        "grid gap-5 rounded-xl border bg-card/60 p-4 backdrop-blur-md transition-colors md:grid-cols-[240px_1fr] lg:grid-cols-[270px_1fr]",
+        "grid gap-6 rounded-md border bg-card p-4 transition-colors sm:p-5 md:grid-cols-[248px_1fr] lg:grid-cols-[280px_1fr]",
         isActiveCard
-          ? "border-violet-400/75 ring-1 ring-violet-400/35"
-          : "border-border/75 hover:border-border",
+          ? "border-primary/65 ring-1 ring-primary/30"
+          : "border-border hover:border-rule-strong",
       )}
     >
-      {/* Left: Vertical 9:16 Video Preview + Safe-Zone Guide (locked 1:1 to exact 9:16 frame) */}
-      <div className="flex flex-col gap-2">
-        <div className="relative overflow-hidden rounded-lg border border-border/80 bg-black">
+      {/* Left: Unobstructed Vertical 9:16 Proof Stage + Safe-Zone Guide */}
+      <div className="flex flex-col gap-2.5">
+        <div className="relative overflow-hidden rounded-[4px] border border-rule-strong bg-black">
           {isStoryPost && post.thumbnailUrl ? (
             <div className="relative mx-auto aspect-9/16 max-h-[420px] w-[min(100%,calc(420px*9/16))] overflow-hidden">
               <img
@@ -1176,12 +1176,12 @@ function ReviewInboxCard({
         {/* Video Preview Controls: Safe-Zone Overlay + Cover Frame */}
         {post.videoUrl && !isProcessing ? (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-1 rounded-lg border border-border/60 bg-background/60 px-2 py-1">
-              <span className="inline-flex items-center gap-1 text-[0.62rem] font-semibold uppercase tracking-wider text-muted-foreground">
-                <IconFrame className="size-3 text-violet-300" />
+            <div className="flex items-center justify-between gap-1 rounded-[4px] border border-border bg-well px-2.5 py-1.5">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+                <IconFrame className="size-3.5 text-violet-300" />
                 <span>Safe Zone</span>
               </span>
-              <div className="inline-flex items-center gap-0.5 text-[0.62rem]">
+              <div className="inline-flex items-center gap-0.5 font-mono text-[11px]">
                 {(
                   [
                     { id: "off", label: "Off" },
@@ -1198,7 +1198,7 @@ function ReviewInboxCard({
                       setSafeZoneMode(opt.id);
                     }}
                     className={cn(
-                      "cursor-pointer rounded px-1.5 py-0.5 font-semibold transition-colors",
+                      "cursor-pointer rounded-[3px] px-1.5 py-0.5 font-medium transition-colors",
                       safeZoneMode === opt.id
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -3879,44 +3879,34 @@ export function CreateReviewTab({
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-8">
       {/* ====================================================================
-          1. FAST DROP ZONE (AUTO-EDIT, RECORD, OR DIRECT UPLOAD)
+          1. CAPTURE WORKBENCH (LEFT INGEST SHEET + RIGHT 9:16 PROOF STAGE RAIL)
           ==================================================================== */}
-      <section className="space-y-4 rounded-xl border border-border/80 bg-card/60 p-4 backdrop-blur-md sm:p-5">
+      <section className="grid gap-6 border-b border-border pb-7 xl:grid-cols-[minmax(0,1fr)_268px] xl:items-start xl:divide-x xl:divide-border">
+        <div className="min-w-0 space-y-4">
         {/* Header Row: Clean Title + Single Upload Mode Switcher */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium">
-                <IconCalendarClock className="size-3.5 text-violet-300" />
-                <span>Next slot:</span>
-                <strong className="font-semibold text-foreground">
-                  {formatSlot(nextAvailableSlot, studioTz)}
-                </strong>
-              </span>
-              {isCreatorBrandMode ? (
-                <Badge
-                  variant="outline"
-                  className="border-primary/40 bg-primary/12 text-[0.68rem] text-violet-200"
-                >
-                  Creator Mode
-                </Badge>
-              ) : null}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="text-lg font-semibold tracking-tight text-foreground sm:text-xl">
+                {ingestMode === "record"
+                  ? isCreatorBrandMode
+                    ? "Record Video Clip"
+                    : "Record Synced Clips"
+                  : ingestMode === "auto_edit"
+                    ? "Auto-Edit Raw Clips"
+                    : isCreatorBrandMode
+                      ? "Upload Video Clip"
+                      : "Direct Upload"}
+              </h2>
+              <StudioStamp tone="neutral">
+                <IconCalendarClock className="size-3 text-violet-300" />
+                <span>Next slot: {formatSlot(nextAvailableSlot, studioTz)}</span>
+              </StudioStamp>
+              {isCreatorBrandMode ? <StudioStamp tone="info">CREATOR MODE</StudioStamp> : null}
             </div>
-
-            <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-              {ingestMode === "record"
-                ? isCreatorBrandMode
-                  ? "Record Video Clip"
-                  : "Record Synced Clips"
-                : ingestMode === "auto_edit"
-                  ? "Auto-Edit Raw Clips"
-                  : isCreatorBrandMode
-                    ? "Upload Video Clip"
-                    : "Direct Upload"}
-            </h2>
-            <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+            <p className="max-w-[68ch] text-xs leading-relaxed text-muted-foreground">
               {ingestMode === "record"
                 ? isCreatorBrandMode
                   ? "Record talking-head or studio clips directly with your camera and mic."
@@ -3931,7 +3921,7 @@ export function CreateReviewTab({
           <div
             role="group"
             aria-label="Upload mode"
-            className="flex w-full shrink-0 items-center rounded-lg border border-border/80 bg-background/80 p-0.5 text-xs sm:inline-flex sm:w-auto"
+            className="flex w-full shrink-0 items-center rounded-[4px] border border-border bg-well p-0.5 text-[11px] sm:inline-flex sm:w-auto sm:text-xs"
           >
             {!isCreatorBrandMode ? (
               <button
@@ -3939,13 +3929,13 @@ export function CreateReviewTab({
                 aria-pressed={ingestMode === "auto_edit"}
                 onClick={() => setIngestMode("auto_edit")}
                 className={cn(
-                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                  "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[3px] px-2 py-1.5 font-medium whitespace-nowrap transition-colors sm:flex-none sm:px-3",
                   ingestMode === "auto_edit"
-                    ? "bg-primary text-primary-foreground shadow-sm"
+                    ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
-                <IconWand className="size-3.5" />
+                <IconWand className="size-3.5 shrink-0" />
                 <span>Auto-Edit</span>
               </button>
             ) : null}
@@ -3954,13 +3944,13 @@ export function CreateReviewTab({
               aria-pressed={ingestMode === "record"}
               onClick={() => setIngestMode("record")}
               className={cn(
-                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[3px] px-2 py-1.5 font-medium whitespace-nowrap transition-colors sm:flex-none sm:px-3",
                 ingestMode === "record"
-                  ? "bg-primary text-primary-foreground shadow-sm"
+                  ? "bg-primary text-primary-foreground"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <IconCamera className="size-3.5" />
+              <IconCamera className="size-3.5 shrink-0" />
               <span>{isCreatorBrandMode ? "Record Mic" : "Record"}</span>
             </button>
             <button
@@ -3969,26 +3959,26 @@ export function CreateReviewTab({
               onClick={() => setIngestMode("direct_upload")}
               title="Upload finished vertical videos, talking-head, or BTS clips without re-editing"
               className={cn(
-                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3 font-semibold transition-colors sm:flex-none",
+                "inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[3px] px-2 py-1.5 font-medium whitespace-nowrap transition-colors sm:flex-none sm:px-3",
                 ingestMode === "direct_upload"
-                  ? "bg-primary text-primary-foreground shadow-sm"
+                  ? "bg-primary text-primary-foreground"
                   : "text-muted-foreground hover:text-foreground",
               )}
             >
-              <IconVideo className="size-3.5" />
+              <IconVideo className="size-3.5 shrink-0" />
               <span>{isCreatorBrandMode ? "Upload Clip" : "Direct Upload"}</span>
             </button>
           </div>
         </div>
 
         {/* Focused Primary Controls: Only what actually changes per upload */}
-        <div className="grid gap-3 border-t border-border/50 pt-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
+        <div className="grid gap-3 border-t border-border pt-4 sm:grid-cols-[minmax(0,1fr)_minmax(240px,1fr)] sm:items-end">
           {/* Track Selector (Music Mode) OR Topic Notes (Creator Mode) */}
           {!isCreatorBrandMode ? (
             <div className="min-w-0 space-y-1.5">
               <label
                 htmlFor={`${dropZoneId}-track`}
-                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 Track / Demo {needsMasterAudio ? "" : "(Optional)"}
               </label>
@@ -3997,7 +3987,7 @@ export function CreateReviewTab({
                   id={`${dropZoneId}-track`}
                   value={selectedTrackId}
                   onChange={(e) => setSelectedTrackId(e.target.value)}
-                  className="font-semibold"
+                  className="font-medium"
                 >
                   <option value="">No track linked</option>
                   {catalog.map((item) => {
@@ -4031,7 +4021,7 @@ export function CreateReviewTab({
           {needsMasterAudio ? (
             <div className="space-y-1.5">
               <span
-                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
                 title="Choose 1 edit/mashup, a multi-video Content Pack across drops & highlights, or separate posts per clip"
               >
                 Output
@@ -4040,7 +4030,7 @@ export function CreateReviewTab({
                 <div
                   role="group"
                   aria-label="Output mode"
-                  className="inline-flex h-9 items-center rounded-lg border border-border/80 bg-background/80 p-0.5"
+                  className="inline-flex h-9 items-center rounded-[4px] border border-border bg-well p-0.5"
                 >
                   <button
                     type="button"
@@ -4048,7 +4038,7 @@ export function CreateReviewTab({
                     onClick={() => setMultiFileBehavior("mashup")}
                     title="1 clip = single edit; 2–6 clips = 1 beat-cut mashup video"
                     className={cn(
-                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      "h-full cursor-pointer rounded-[3px] px-2.5 text-xs font-medium transition-colors",
                       multiFileBehavior === "mashup"
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -4062,7 +4052,7 @@ export function CreateReviewTab({
                     onClick={() => setMultiFileBehavior("pack")}
                     title="Turn 1–6 takes into multiple distinct videos across drops & highlights"
                     className={cn(
-                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      "h-full cursor-pointer rounded-[3px] px-2.5 text-xs font-medium transition-colors",
                       multiFileBehavior === "pack"
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -4076,7 +4066,7 @@ export function CreateReviewTab({
                     onClick={() => setMultiFileBehavior("separate")}
                     title="Create one separate post per uploaded clip"
                     className={cn(
-                      "h-full cursor-pointer rounded-md px-2.5 text-xs font-semibold transition-colors",
+                      "h-full cursor-pointer rounded-[3px] px-2.5 text-xs font-medium transition-colors",
                       multiFileBehavior === "separate"
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -4090,7 +4080,7 @@ export function CreateReviewTab({
                   <div
                     role="group"
                     aria-label="Content Pack video count"
-                    className="inline-flex h-9 items-center rounded-lg border border-violet-400/50 bg-background/80 p-0.5"
+                    className="inline-flex h-9 items-center rounded-[4px] border border-primary/45 bg-well p-0.5"
                   >
                     {PACK_COUNT_OPTIONS.map((cnt) => (
                       <button
@@ -4104,7 +4094,7 @@ export function CreateReviewTab({
                             : `Generate ${cnt} distinct videos`
                         }
                         className={cn(
-                          "h-full cursor-pointer rounded-md px-2 text-xs font-semibold transition-colors",
+                          "h-full cursor-pointer rounded-[3px] px-2 font-mono text-xs font-medium transition-colors",
                           packCount === cnt
                             ? "bg-primary text-primary-foreground"
                             : "text-muted-foreground hover:text-foreground",
@@ -4129,7 +4119,7 @@ export function CreateReviewTab({
             >
               <label
                 htmlFor={`${dropZoneId}-creator-notes`}
-                className="block text-[0.68rem] font-semibold uppercase tracking-wider text-muted-foreground"
+                className="block text-xs font-medium text-muted-foreground"
               >
                 Topic / Notes (Optional)
               </label>
@@ -4138,8 +4128,8 @@ export function CreateReviewTab({
                 type="text"
                 value={creatorTopicNote}
                 onChange={(e) => setCreatorTopicNote(e.target.value)}
-                placeholder="e.g. Studio BTS talking about the new kick, tour recap..."
-                className="h-9 w-full rounded-md border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                placeholder="Studio BTS, tour recap, new kick..."
+                className="h-9 w-full rounded-[4px] border border-input bg-well px-3 text-xs text-foreground focus-visible:border-ring focus-visible:outline-none"
               />
             </div>
           ) : null}
@@ -4147,7 +4137,7 @@ export function CreateReviewTab({
 
         {/* Inline Warning when Auto-Edit / Record lacks master audio */}
         {autoEditBlockedByTrack ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-100">
             <div className="flex items-center gap-2">
               <IconAlertTriangle className="size-4 shrink-0 text-amber-300" />
               <span>
@@ -4176,7 +4166,7 @@ export function CreateReviewTab({
         ) : null}
 
         {ingestMode === "record" ? (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-violet-400/50 bg-background/55 px-4 py-8 text-center">
+          <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-dashed border-rule-strong bg-well px-4 py-8 text-center">
             {uploadSnapshot ? (
               <UploadPipelinePanel
                 snapshot={uploadSnapshot}
@@ -4197,11 +4187,11 @@ export function CreateReviewTab({
               </div>
             ) : (
               <>
-                <div className="flex size-12 items-center justify-center rounded-xl border border-rose-500/45 bg-rose-500/15 text-rose-300">
-                  <IconCamera className="size-6" />
+                <div className="flex size-11 items-center justify-center rounded-[4px] border border-rose-500/45 bg-rose-500/12 text-rose-300">
+                  <IconCamera className="size-5" />
                 </div>
                 <div className="space-y-1">
-                  <p className="text-sm font-bold text-foreground">
+                  <p className="text-sm font-semibold text-foreground">
                     {isCreatorBrandMode
                       ? "Ready to record with camera & mic"
                       : selectedTrack && trackHasMasterAudio
@@ -4219,7 +4209,7 @@ export function CreateReviewTab({
                   size="lg"
                   disabled={!isCreatorBrandMode && (!selectedTrack || !trackHasMasterAudio)}
                   onClick={() => setCameraStudioOpen(true)}
-                  className="mt-1 border-rose-500 bg-rose-600 px-6 font-bold text-white hover:bg-rose-500"
+                  className="mt-1 rounded-[4px] border-rose-500 bg-rose-600 px-6 font-semibold text-white hover:bg-rose-500"
                 >
                   <IconCamera className="size-4.5" />
                   <span>Open Camera Studio</span>
@@ -4266,12 +4256,12 @@ export function CreateReviewTab({
                 }
               }}
               className={cn(
-                "flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed px-4 py-9 text-center transition-all focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none",
+                "flex flex-col items-center justify-center gap-2 rounded-md border border-dashed px-4 py-9 text-center transition-colors focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40 focus-visible:outline-none",
                 autoEditBlockedByTrack
-                  ? "cursor-not-allowed border-border/50 bg-background/35 opacity-60"
+                  ? "cursor-not-allowed border-border/50 bg-well/45 opacity-60"
                   : isDragging
-                    ? "cursor-pointer border-violet-400 bg-primary/18"
-                    : "cursor-pointer border-border/80 bg-background/55 hover:border-violet-400/65 hover:bg-background/80",
+                    ? "cursor-pointer border-primary bg-primary/14"
+                    : "cursor-pointer border-rule-strong bg-well hover:border-primary/60 hover:bg-card/55",
                 (isUploading || uploadSnapshot) &&
                   "cursor-default border-none bg-transparent p-0 hover:bg-transparent",
               )}
@@ -4296,7 +4286,7 @@ export function CreateReviewTab({
                 </div>
               ) : (
                 <>
-                  <div className="flex size-11 items-center justify-center rounded-xl border border-violet-400/35 bg-primary/18 text-violet-200">
+                  <div className="flex size-10 items-center justify-center rounded-[4px] border border-primary/45 bg-primary/14 text-violet-200">
                     <IconUpload className="size-5" />
                   </div>
                   <p className="text-sm font-semibold text-foreground">
@@ -4325,7 +4315,7 @@ export function CreateReviewTab({
         )}
 
         {/* Quiet Active-Defaults Summary + Upload Options Popover */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted-foreground">
             {needsMasterAudio ? (
               <>
@@ -4659,6 +4649,87 @@ export function CreateReviewTab({
             </Button>
           </div>
         </div>
+        </div>
+
+        {/* Right Rail: Unobstructed 9:16 Proof Stage & Output Spec */}
+        <aside className="hidden space-y-3 xl:block xl:pl-6">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-foreground">9:16 Proof Stage</span>
+            <StudioStamp tone={needsMasterAudio ? "brand" : "neutral"}>
+              1080×1920
+            </StudioStamp>
+          </div>
+
+          {(() => {
+            const leadCut = reviewPosts.find((p) => Boolean(p.thumbnailUrl || p.videoUrl));
+            return (
+              <div className="relative mx-auto aspect-[9/16] max-h-[300px] w-[min(100%,calc(300px*9/16))] overflow-hidden rounded-[4px] border border-rule-strong bg-well">
+                {leadCut?.thumbnailUrl ? (
+                  <img
+                    src={leadCut.thumbnailUrl}
+                    alt={leadCut.title}
+                    className="size-full object-cover"
+                  />
+                ) : (
+                  <div className="flex size-full flex-col justify-between p-3 text-left">
+                    <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>9:16 VERTICAL</span>
+                      <span>30 FPS</span>
+                    </div>
+                    <div className="space-y-1.5 border-y border-dashed border-border py-3 text-center">
+                      <IconFrame className="mx-auto size-5 text-violet-300" />
+                      <p className="text-xs font-medium text-foreground">
+                        {reviewPosts.length > 0
+                          ? `${reviewPosts.length} cut${reviewPosts.length === 1 ? "" : "s"} in Review`
+                          : "Ready for capture"}
+                      </p>
+                      <p className="font-mono text-[10px] text-muted-foreground">
+                        {selectedTrack
+                          ? `${selectedTrack.title} · ${selectedTrack.bpm ?? 200} BPM`
+                          : isCreatorBrandMode
+                            ? "Creator Mic / Direct"
+                            : "Direct 9:16 Ingest"}
+                      </p>
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>IG · TT · YT</span>
+                      <span className="text-violet-300">SAFE</span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <dl className="divide-y divide-border border-y border-border text-[11px]">
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <dt className="text-muted-foreground">Mode</dt>
+              <dd className="font-mono font-medium text-foreground">
+                {ingestMode === "auto_edit"
+                  ? "Beat-Sync"
+                  : ingestMode === "record"
+                    ? "Camera"
+                    : "Direct"}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <dt className="text-muted-foreground">Audio</dt>
+              <dd className="truncate font-mono text-foreground">
+                {selectedTrack
+                  ? `${selectedTrack.bpm ?? 200} BPM`
+                  : isCreatorBrandMode
+                    ? "Room / Mic"
+                    : "Original"}
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <dt className="text-muted-foreground">Inbox</dt>
+              <dd className="font-mono text-foreground tabular-nums">
+                {reviewPosts.length} pending
+              </dd>
+            </div>
+          </dl>
+        </aside>
       </section>
 
       {stagedSyncSession ? (
@@ -4685,10 +4756,10 @@ export function CreateReviewTab({
       {/* ====================================================================
           2. 1-TAP VERTICAL REVIEW INBOX
           ==================================================================== */}
-      <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border pb-3.5">
           <div>
-            <h3 className="text-base font-bold text-foreground">
+            <h3 className="text-base font-semibold tracking-tight text-foreground">
               Review Inbox ({reviewPosts.length})
             </h3>
             <p className="text-xs text-muted-foreground">
@@ -4700,17 +4771,16 @@ export function CreateReviewTab({
             {reviewPosts.length > 0 ? (
               <span
                 title="Keyboard shortcuts for the highlighted Review card"
-                className="hidden items-center gap-1.5 rounded-lg border border-border/65 bg-background/60 px-2.5 py-1 text-[0.66rem] text-muted-foreground xl:inline-flex"
+                className="hidden items-center gap-1.5 rounded-[4px] border border-border bg-well px-2.5 py-1 font-mono text-[11px] text-muted-foreground xl:inline-flex"
               >
                 <IconKeyboard className="size-3.5 text-violet-300" />
                 <span>Space Play · A Approve · R Copy · E Edit · Shift+D Discard · J/K Nav</span>
               </span>
             ) : null}
             {hasActiveRender ? (
-              <Badge className="border-violet-400/40 bg-primary/20 text-xs text-violet-200">
-                <IconLoader2 className="mr-1.5 size-3.5 animate-spin" />
+              <StudioStamp tone="brand" dot pulse>
                 Rendering in background...
-              </Badge>
+              </StudioStamp>
             ) : null}
             {(() => {
               const readyCount = reviewPosts.filter(
@@ -4732,8 +4802,8 @@ export function CreateReviewTab({
         </div>
 
         {reviewPosts.length === 0 ? (
-          <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border/70 bg-card/40 px-4 py-10 text-center">
-            <div className="flex size-10 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
+          <div className="flex flex-col items-center justify-center gap-3 rounded-md border border-dashed border-border bg-well/65 px-4 py-10 text-center">
+            <div className="flex size-10 items-center justify-center rounded-[4px] border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
               <IconCheck className="size-5" />
             </div>
             <div className="space-y-1">
@@ -4753,7 +4823,7 @@ export function CreateReviewTab({
             </Button>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="space-y-4">
             {/* Filter Chips + Split-Pane / List Layout Toggle */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
@@ -4788,10 +4858,10 @@ export function CreateReviewTab({
                       setActiveReviewIdx(0);
                     }}
                     className={cn(
-                      "cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                      "cursor-pointer rounded-[4px] border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors",
                       reviewFilter === chip.id
-                        ? "border-primary/60 bg-primary/18 text-foreground"
-                        : "border-border/70 bg-card/60 text-muted-foreground hover:text-foreground",
+                        ? "border-primary/55 bg-primary/16 text-foreground"
+                        : "border-border bg-well/60 text-muted-foreground hover:border-rule-strong hover:text-foreground",
                     )}
                   >
                     {chip.label}
@@ -4800,7 +4870,7 @@ export function CreateReviewTab({
               </div>
 
               {filteredReviewPosts.length > 1 ? (
-                <div className="hidden items-center rounded-lg border border-border/75 bg-background/70 p-0.5 text-xs xl:inline-flex">
+                <div className="hidden items-center rounded-[4px] border border-border bg-well p-0.5 text-xs xl:inline-flex">
                   <button
                     type="button"
                     onClick={() => {
@@ -4808,7 +4878,7 @@ export function CreateReviewTab({
                       setInboxLayout("split");
                     }}
                     className={cn(
-                      "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                      "cursor-pointer rounded-[3px] px-2.5 py-1 font-medium transition-colors",
                       inboxLayout === "split"
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -4820,7 +4890,7 @@ export function CreateReviewTab({
                     type="button"
                     onClick={() => setInboxLayout("list")}
                     className={cn(
-                      "cursor-pointer rounded-md px-2.5 py-1 font-medium transition-colors",
+                      "cursor-pointer rounded-[3px] px-2.5 py-1 font-medium transition-colors",
                       inboxLayout === "list"
                         ? "bg-primary text-primary-foreground"
                         : "text-muted-foreground hover:text-foreground",
@@ -4833,7 +4903,7 @@ export function CreateReviewTab({
             </div>
 
             {filteredReviewPosts.length === 0 ? (
-              <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border/70 bg-card/30 px-4 py-8 text-center">
+              <div className="flex flex-col items-center justify-center gap-2 rounded-md border border-dashed border-border bg-well/60 px-4 py-8 text-center">
                 <p className="text-xs text-muted-foreground">
                   No drafts match this filter.
                 </p>
@@ -4842,9 +4912,9 @@ export function CreateReviewTab({
                 </Button>
               </div>
             ) : inboxLayout === "split" && filteredReviewPosts.length > 1 ? (
-              <div className="grid items-start gap-4 xl:grid-cols-[260px_minmax(0,1fr)]">
-                {/* Left Review Queue Rail (Only 1 mounted <video> at a time!) */}
-                <aside className="flex gap-2 overflow-x-auto pb-1 xl:sticky xl:top-20 xl:max-h-[calc(100vh-7rem)] xl:flex-col xl:overflow-y-auto xl:pr-1">
+              <div className="grid items-start gap-5 xl:grid-cols-[264px_minmax(0,1fr)]">
+                {/* Left Review Queue Ledger Rail */}
+                <aside className="flex gap-2 overflow-x-auto pb-1 xl:sticky xl:top-20 xl:max-h-[calc(100vh-7rem)] xl:flex-col xl:gap-0 xl:divide-y xl:divide-border xl:overflow-y-auto xl:rounded-[4px] xl:border xl:border-border xl:bg-card/55 xl:pb-0">
                   {filteredReviewPosts.map((item, idx) => {
                     const isSelected = idx === clampedReviewIdx;
                     return (
@@ -4857,13 +4927,13 @@ export function CreateReviewTab({
                           setActiveReviewIdx(idx);
                         }}
                         className={cn(
-                          "flex w-56 shrink-0 cursor-pointer items-center gap-2.5 rounded-xl border p-2 text-left transition-all xl:w-full",
+                          "flex w-56 shrink-0 cursor-pointer items-center gap-2.5 rounded-[4px] border p-2.5 text-left transition-colors xl:w-full xl:rounded-none xl:border-0",
                           isSelected
-                            ? "border-primary/70 bg-primary/14 shadow-sm"
-                            : "border-border/70 bg-card/65 hover:border-border hover:bg-card",
+                            ? "border-primary/60 bg-primary/14 xl:bg-primary/14"
+                            : "border-border bg-card/65 hover:bg-card xl:bg-transparent xl:hover:bg-foreground/[0.03]",
                         )}
                       >
-                        <div className="relative h-14 w-10 shrink-0 overflow-hidden rounded-md border border-white/10 bg-black">
+                        <div className="relative h-14 w-10 shrink-0 overflow-hidden rounded-[3px] border border-rule-strong bg-black">
                           {item.thumbnailUrl ? (
                             <img
                               src={item.thumbnailUrl}
@@ -4893,7 +4963,7 @@ export function CreateReviewTab({
                                       : "bg-violet-400",
                               )}
                             />
-                            <span className="truncate text-[0.6875rem] text-muted-foreground">
+                            <span className="truncate font-mono text-[10px] text-muted-foreground">
                               {item.reviewStatus === "processing"
                                 ? "Rendering..."
                                 : item.reviewStatus === "failed"

@@ -72,7 +72,7 @@ import {
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
-import { ConfirmActionDialog, StudioSelect, useRegisterStudioDirty } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect, StudioStamp, useRegisterStudioDirty } from "./studio-ui";
 import {
   isTrackFreeBootleg,
   TrackCatalogSection,
@@ -806,103 +806,81 @@ export function ReleasesTab({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header / Summary */}
-      <section className="space-y-3 border border-violet-400/35 bg-card/55 p-4 backdrop-blur-md sm:p-5">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge className="border-violet-400/45 bg-primary/20 text-xs text-violet-200">
-                Music &amp; Releases
-              </Badge>
-              <span className="text-xs text-muted-foreground">
-                {catalog.length} track{catalog.length === 1 ? "" : "s"} • {activeCampaignsCount}{" "}
-                active rollout{activeCampaignsCount === 1 ? "" : "s"}
-              </span>
-            </div>
-            <h2 className="text-lg font-bold tracking-tight text-foreground sm:text-xl">
-              Catalog, Rollouts, 9:16 Stories &amp; Smart Links
-            </h2>
-            <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
-              Manage master audio &amp; drop grids, plan phase-aware rollouts (auto-copy adapts to
-              your release phase and tags collaborators automatically), publish 1080×1920 IG Story
-              cards, and share <code className="text-violet-300">/listen/&lt;slug&gt;</code> fan
-              links.
-            </p>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="xs"
-              variant="outline"
-              onClick={handleSyncCatalog}
-              disabled={syncingCatalog}
-            >
-              {syncingCatalog ? (
-                <IconLoader2 className="size-3.5 animate-spin" />
-              ) : (
-                <IconRefresh className="size-3.5" />
-              )}
-              <span>Sync Catalog &amp; Collabs</span>
-            </Button>
-            <Button size="xs" onClick={() => openCreateRollout()}>
-              <IconPlus className="size-3.5" />
-              <span>New Release Rollout</span>
-            </Button>
-          </div>
-        </div>
-      </section>
-
-      {/* WAI-ARIA Sub-Navigation Bar (REC-01, REC-02) */}
-      <div
-        role="tablist"
-        aria-label="Music and Releases sections"
-        className="grid grid-cols-2 gap-1.5 border border-border/75 bg-card/55 p-1.5 backdrop-blur-md sm:grid-cols-4"
-      >
-        {releaseSubTabs.map((tab, idx) => {
-          const active = currentSection === tab.id;
-          return (
-            <button
-              key={tab.id}
-              ref={(el) => {
-                tabButtonRefs.current[idx] = el;
-              }}
-              id={`${idPrefix}-rel-tab-${tab.id}`}
-              type="button"
-              role="tab"
-              aria-selected={active}
-              aria-controls={`${idPrefix}-rel-panel-${tab.id}`}
-              tabIndex={active ? 0 : -1}
-              onClick={() => setSection(tab.id)}
-              onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
-              className={cn(
-                "flex min-h-10 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-violet-400 focus-visible:outline-none",
-                active
-                  ? "bg-primary text-primary-foreground"
-                  : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
-              )}
-            >
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <tab.Icon className="size-4 shrink-0" />
+    <div className="space-y-6">
+      {/* Unified WAI-ARIA Underline Sub-Navigation + Compact Actions */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
+        <div
+          role="tablist"
+          aria-label="Music and Releases sections"
+          className="-mb-px flex items-center gap-1 overflow-x-auto"
+        >
+          {releaseSubTabs.map((tab, idx) => {
+            const active = currentSection === tab.id;
+            return (
+              <button
+                key={tab.id}
+                ref={(el) => {
+                  tabButtonRefs.current[idx] = el;
+                }}
+                id={`${idPrefix}-rel-tab-${tab.id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={`${idPrefix}-rel-panel-${tab.id}`}
+                tabIndex={active ? 0 : -1}
+                onClick={() => setSection(tab.id)}
+                onKeyDown={(e) => handleSubTabKeyDown(e, idx)}
+                className={cn(
+                  "flex shrink-0 cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
+                  active
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
+                )}
+              >
+                <tab.Icon className={cn("size-4 shrink-0", active && "text-violet-300")} />
                 <span className="truncate">{tab.label}</span>
-              </span>
-              {tab.meta ? (
-                <span
-                  className={cn(
-                    "shrink-0 px-1.5 py-0.5 text-[0.68rem] font-bold tabular-nums",
-                    tab.warning
-                      ? "bg-amber-500/25 text-amber-200"
-                      : active
-                        ? "bg-black/25 text-primary-foreground"
-                        : "bg-background/80 text-muted-foreground",
-                  )}
-                >
-                  {tab.meta}
-                </span>
-              ) : null}
-            </button>
-          );
-        })}
+                {tab.meta ? (
+                  <span
+                    className={cn(
+                      "shrink-0 rounded-[3px] px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums",
+                      tab.warning
+                        ? "bg-amber-500/18 text-amber-200"
+                        : active
+                          ? "bg-primary/22 text-violet-200"
+                          : "bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {tab.meta}
+                  </span>
+                ) : null}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pb-2">
+          <StudioStamp tone="neutral" className="hidden xl:inline-flex">
+            {catalog.length} track{catalog.length === 1 ? "" : "s"} · {activeCampaignsCount} rollout
+            {activeCampaignsCount === 1 ? "" : "s"}
+          </StudioStamp>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={handleSyncCatalog}
+            disabled={syncingCatalog}
+          >
+            {syncingCatalog ? (
+              <IconLoader2 className="size-3.5 animate-spin" />
+            ) : (
+              <IconRefresh className="size-3.5" />
+            )}
+            <span>Sync Catalog &amp; Collabs</span>
+          </Button>
+          <Button size="sm" onClick={() => openCreateRollout()}>
+            <IconPlus className="size-3.5" />
+            <span>New Release Rollout</span>
+          </Button>
+        </div>
       </div>
 
       {/* ====================================================================

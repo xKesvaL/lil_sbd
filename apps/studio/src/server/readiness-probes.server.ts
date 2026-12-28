@@ -776,8 +776,8 @@ export function buildStudioSetupReminders(input: {
     reminders.push({
       id: "rem-sync-catalog",
       severity: "action",
-      title: "Import your Lil SBD track catalog",
-      detail: "Sync tracks from lilsbd.com so Auto-Edit, Smart Links, and Release Rollouts know your BPMs, collabs, and masters.",
+      title: "Add your first master track",
+      detail: "Upload a master WAV/MP3 or sync your catalog so Auto-Edit, Smart Links, and Release Rollouts know your BPMs, collabs, and drops.",
       targetTab: "releases",
       targetSection: "tracks",
       ctaLabel: "Open Catalog",

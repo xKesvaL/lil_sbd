@@ -96,7 +96,7 @@ export function VisualGridPlanner({
 
   if (gridItems.length === 0) {
     return (
-      <Empty className="rounded-xl border border-dashed border-border/75 bg-card/50 py-12">
+      <Empty className="rounded-md border border-dashed border-border bg-well/60 py-12">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <IconBrandInstagram />
@@ -310,7 +310,7 @@ export function VisualGridPlanner({
 
         {/* Synchronized Side Inspector */}
         {selectedEntry ? (
-          <aside className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5 lg:sticky lg:top-20">
+          <aside className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5 lg:sticky lg:top-20">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
@@ -349,7 +349,7 @@ export function VisualGridPlanner({
             </div>
 
             {selectedEntry.post.videoUrl ? (
-              <div className="overflow-hidden rounded-xl border border-border/75 bg-black">
+              <div className="overflow-hidden rounded-[4px] border border-rule-strong bg-black">
                 <video
                   key={selectedEntry.post.id}
                   src={selectedEntry.post.videoUrl}
@@ -360,7 +360,7 @@ export function VisualGridPlanner({
                 />
               </div>
             ) : selectedEntry.post.thumbnailUrl ? (
-              <div className="overflow-hidden rounded-xl border border-border/75 bg-black">
+              <div className="overflow-hidden rounded-[4px] border border-rule-strong bg-black">
                 <img
                   src={selectedEntry.post.thumbnailUrl}
                   alt={selectedEntry.post.title}

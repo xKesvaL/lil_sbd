@@ -177,7 +177,7 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
         return (
           <div
             key={batch.id}
-            className="rounded-xl border border-primary/35 bg-card/95 p-3 shadow-2xl backdrop-blur-md"
+            className="rounded-md border border-primary/40 bg-popover p-3 studio-elevated"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -217,9 +217,9 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
               </div>
             </div>
             <div className="mt-2 space-y-1">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+              <div className="h-1 w-full overflow-hidden rounded-full bg-well">
                 <div
-                  className="h-full rounded-full bg-gradient-to-r from-primary to-violet-400 transition-[width] duration-200"
+                  className="h-full rounded-full bg-primary transition-[width] duration-200"
                   style={{ width: `${Math.max(4, snap.overallPct)}%` }}
                 />
               </div>
@@ -243,7 +243,7 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
         return (
           <div
             key={job.id}
-            className="rounded-xl border border-primary/35 bg-card/95 p-3 shadow-2xl backdrop-blur-md"
+            className="rounded-md border border-primary/40 bg-popover p-3 studio-elevated"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -296,7 +296,7 @@ export function BackgroundUploadTray({ onUploadCompleted }: BackgroundUploadTray
 
             {isActive ? (
               <div className="mt-2 space-y-1.5">
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                <div className="h-1 w-full overflow-hidden rounded-full bg-well">
                   <div
                     className="h-full rounded-full bg-primary transition-[width] duration-300"
                     style={{ width: `${Math.max(4, pct)}%` }}

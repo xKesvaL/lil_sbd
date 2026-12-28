@@ -330,7 +330,7 @@ export function DeveloperBillingPanel({
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-card/75 p-5 text-xs text-muted-foreground">
+      <div className="flex items-center gap-2 rounded-md border border-border bg-card p-5 text-xs text-muted-foreground">
         <IconLoader2 className="size-4 animate-spin text-violet-300" />
         <span>Loading workspace billing and developer settings...</span>
       </div>
@@ -377,7 +377,7 @@ export function DeveloperBillingPanel({
     <div className="space-y-6">
       {/* 1. Billing & 3-Tier Plan Comparison */}
       {showBilling ? (
-        <section className="space-y-5 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+        <section className="space-y-5 rounded-md border border-border bg-card p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/30 bg-primary/15 text-violet-300">
@@ -458,7 +458,7 @@ export function DeveloperBillingPanel({
                 <div
                   key={plan.tier}
                   className={cn(
-                    "flex flex-col justify-between rounded-xl border p-4 transition-colors",
+                    "flex flex-col justify-between rounded-[4px] border p-4 transition-colors",
                     isCurrent
                       ? "border-primary/65 bg-primary/8 shadow-sm shadow-primary/10"
                       : plan.badge
@@ -561,7 +561,7 @@ export function DeveloperBillingPanel({
       {/* 2. Developer API Keys & Outbound Webhooks */}
       {showDevelopers ? (
         <>
-          <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+          <section className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/30 bg-primary/15 text-violet-300">
@@ -665,7 +665,7 @@ export function DeveloperBillingPanel({
             )}
           </section>
 
-          <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+          <section className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-primary/30 bg-primary/15 text-violet-300">
@@ -780,7 +780,7 @@ export function DeveloperBillingPanel({
 
       {/* 3. GDPR / SOC 2 Compliance & Audit Export */}
       {showCompliance ? (
-        <section className="space-y-4 rounded-xl border border-border/80 bg-card/75 p-4 sm:p-5">
+        <section className="space-y-4 rounded-md border border-border bg-card p-4 sm:p-5">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-start gap-2.5">
               <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-emerald-500/30 bg-emerald-500/12 text-emerald-300">
