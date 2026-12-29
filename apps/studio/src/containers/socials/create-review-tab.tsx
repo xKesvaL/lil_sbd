@@ -12,6 +12,7 @@ import {
   IconDisc,
   IconDots,
   IconEdit,
+  IconFlask,
   IconFrame,
   IconKeyboard,
   IconLoader2,
@@ -30,7 +31,7 @@ import {
   IconWaveSine,
   IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
@@ -50,6 +51,7 @@ import type {
   ColorGradePreset,
   EditPreset,
   HashtagPresetRecord,
+  HookOverlayStyle,
   PlatformCopyVariants,
   PublishablePlatform,
   SocialBrollClipRecord,
@@ -64,6 +66,7 @@ import {
   createAutoEditPostServerFn,
   createAutopilotDraftServerFn,
   createContentPackServerFn,
+  createHookVariantPackServerFn,
   deleteSocialPostServerFn,
   previewSyncRawClipsServerFn,
   publishPostNowServerFn,
@@ -76,6 +79,7 @@ import {
 import {
   COLOR_GRADE_LIST,
   COLOR_GRADE_META,
+  formatDurationSec,
   formatStudioDateTime,
   formatStudioInputDateTime,
   getStudioTimeZone,
@@ -93,7 +97,11 @@ import {
   WaveformTrimScrubber,
 } from "./review-visual-tools";
 import { ConfirmActionDialog, StudioSelect, StudioStamp, useRegisterStudioDirty } from "./studio-ui";
+import { CreatorEditControls } from "./creator-edit-controls";
+import { DailyShootBriefCard } from "./daily-shoot-brief";
 import { PreEditSyncStudio, type StagedSyncClip } from "./pre-edit-sync-studio";
+import { VisualizerModal } from "./visualizer-modal";
+import type { DailyShootBrief } from "#/server/shoot-brief.server";
 import {
   InAppCameraStudio,
   type PackCountOption,
@@ -152,6 +160,7 @@ interface CreateReviewTabProps {
   connections: SafeSocialConnection[];
   hashtagPresets: HashtagPresetRecord[];
   recentJobs: BackgroundJobRecord[];
+  dailyShootBriefs?: DailyShootBrief[];
   nextAvailableSlot: string;
   geminiStatus?: { configured: boolean; model: string };
   initialQuickAction?: "record" | "upload";
@@ -181,20 +190,11 @@ function formatSlot(dateLike?: Date | string | null, timeZone?: string | null): 
   return formatted === "Unscheduled" ? "Auto-slot pending" : formatted;
 }
 
-function formatSec(sec?: number | null): string {
-  if (sec === null || sec === undefined || Number.isNaN(sec)) return "0:00";
-  const rounded = Math.round(sec);
-  const sign = rounded < 0 ? "-" : "";
-  const s = Math.abs(rounded);
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${sign}${m}:${String(rem).padStart(2, "0")}`;
-}
+const formatSec = (sec?: number | null) => formatDurationSec(sec, { allowNegative: true });
 
 function formatBytes(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "";
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return formatUploadBytes(bytes);
 }
 
 interface ActiveReviewCardActions {
@@ -214,7 +214,9 @@ function parseHashtagDraft(raw: string): string[] {
     .map((t) => (t.startsWith("#") ? t : `#${t}`));
 }
 
-function ReviewInboxCard({
+const EMPTY_RAW_CLIPS: SocialRawClipRecord[] = [];
+
+const ReviewInboxCard = memo(function ReviewInboxCard({
   post,
   studioTz,
   postRawClips,
@@ -350,6 +352,10 @@ function ReviewInboxCard({
   const [hookOverlayText, setHookOverlayText] = useState<string>(
     post.editRecipe?.hookOverlayText || post.onScreenHookEn || "",
   );
+  const [hookOverlayStyle, setHookOverlayStyle] = useState<HookOverlayStyle>(
+    post.editRecipe?.hookOverlayStyle ?? "clean_pill",
+  );
+  const [isCreatingHookPack, setIsCreatingHookPack] = useState(false);
 
   const [showTweak, setShowTweak] = useState(false);
   const [showVaultAttach, setShowVaultAttach] = useState(false);
@@ -375,6 +381,7 @@ function ReviewInboxCard({
     : "18";
   const serverBurnHook = post.editRecipe?.burnHookOverlay ?? false;
   const serverHookText = post.editRecipe?.hookOverlayText || post.onScreenHookEn || "";
+  const serverHookStyle: HookOverlayStyle = post.editRecipe?.hookOverlayStyle ?? "clean_pill";
 
   const isCopyDirty =
     title !== post.title ||
@@ -403,7 +410,8 @@ function ReviewInboxCard({
         tweakStartSec !== serverStartStr ||
         tweakDurationSec !== serverDurStr ||
         burnHookOverlay !== serverBurnHook ||
-        (burnHookOverlay && hookOverlayText !== serverHookText)),
+        (burnHookOverlay &&
+          (hookOverlayText !== serverHookText || hookOverlayStyle !== serverHookStyle))),
   );
 
   const isDirty = isCopyDirty;
@@ -470,8 +478,14 @@ function ReviewInboxCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [primaryClip?.detectedOffsetSec, clipOffsetsSignature]);
 
-  const track = catalog.find((c) => c.id === catalogItemId) ?? null;
-  const connectedPlatforms = new Set(connections.map((c) => c.platform));
+  const track = useMemo(
+    () => catalog.find((c) => c.id === catalogItemId) ?? null,
+    [catalog, catalogItemId],
+  );
+  const connectedPlatforms = useMemo(
+    () => new Set(connections.map((c) => c.platform)),
+    [connections],
+  );
   const linkedSelectedTargets = platforms.filter((p) => connectedPlatforms.has(p));
   const pendingLinkedTargets = linkedSelectedTargets.filter((p) => {
     const st = post.platformDeliveries?.[p]?.status;
@@ -626,6 +640,7 @@ function ReviewInboxCard({
             : {}),
           burnHookOverlay,
           hookOverlayText,
+          hookOverlayStyle,
         },
       });
       trackStudioEvent("studio_post_rerender", {
@@ -800,6 +815,26 @@ function ReviewInboxCard({
       toast.error(err instanceof Error ? err.message : "Could not apply copy template");
     } finally {
       setIsRerollingCopy(false);
+    }
+  };
+
+  const handleCreateHookAbPack = async () => {
+    setIsCreatingHookPack(true);
+    try {
+      const res = await createHookVariantPackServerFn({
+        data: {
+          sourcePostId: post.id,
+          hookOverlayStyle: "kinetic_pop",
+        },
+      });
+      toast.success("Created 3-Hook A/B Pack & active Growth Experiment", {
+        description: `Queued ${res.postIds.length} kinetic-hook variants spaced across upcoming cadence slots.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not generate 3-Hook A/B Pack");
+    } finally {
+      setIsCreatingHookPack(false);
     }
   };
 
@@ -1308,6 +1343,19 @@ function ReviewInboxCard({
                       >
                         <IconArrowsShuffle className="size-4 text-violet-300" />
                         <span>Shuffle Angle Cuts</span>
+                      </DropdownMenuItem>
+                    ) : null}
+                    {primaryClip || post.editRecipe?.visualizerTemplate ? (
+                      <DropdownMenuItem
+                        disabled={isProcessing || isRerendering || isCreatingHookPack}
+                        onClick={() => void handleCreateHookAbPack()}
+                      >
+                        <IconFlask className="size-4 text-violet-300" />
+                        <span>
+                          {isCreatingHookPack
+                            ? "Building 3-Hook A/B Pack..."
+                            : "Generate 3-Hook A/B Pack"}
+                        </span>
                       </DropdownMenuItem>
                     ) : null}
                     <DropdownMenuItem
@@ -2310,14 +2358,28 @@ function ReviewInboxCard({
                       <span>Burn hook text</span>
                     </label>
                     {burnHookOverlay ? (
-                      <input
-                        type="text"
-                        aria-label="On-screen hook text"
-                        value={hookOverlayText}
-                        onChange={(e) => setHookOverlayText(e.target.value)}
-                        placeholder="On-screen safe-zone hook text..."
-                        className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
-                      />
+                      <>
+                        <input
+                          type="text"
+                          aria-label="On-screen hook text"
+                          value={hookOverlayText}
+                          onChange={(e) => setHookOverlayText(e.target.value)}
+                          placeholder="On-screen safe-zone hook text..."
+                          className="h-8 min-w-44 flex-1 border border-border/75 bg-card/60 px-2.5 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
+                        />
+                        <StudioSelect
+                          aria-label="Hook overlay style"
+                          value={hookOverlayStyle}
+                          onChange={(e) =>
+                            setHookOverlayStyle(e.target.value as HookOverlayStyle)
+                          }
+                          className="h-8 w-36 text-xs"
+                        >
+                          <option value="clean_pill">Clean Pill</option>
+                          <option value="kinetic_pop">Kinetic Pop</option>
+                          <option value="bold_headline">Bold Headline</option>
+                        </StudioSelect>
+                      </>
                     ) : null}
                     <Button
                       type="button"
@@ -2334,6 +2396,15 @@ function ReviewInboxCard({
                     </Button>
                   </div>
                 </div>
+              ) : null}
+
+              {post.contentMode === "creator_brand" && post.videoUrl ? (
+                <CreatorEditControls
+                  post={post}
+                  catalog={catalog}
+                  disabled={isProcessing || isRerendering}
+                  onQueued={onRefresh}
+                />
               ) : null}
 
               <div className="grid gap-3 sm:grid-cols-2">
@@ -2564,7 +2635,7 @@ function ReviewInboxCard({
       />
     </div>
   );
-}
+});
 
 const DROP_PREFS_STORAGE_KEY = "lil-sbd:studio-drop-prefs:v1";
 
@@ -2603,6 +2674,7 @@ export function CreateReviewTab({
   connections,
   hashtagPresets,
   recentJobs,
+  dailyShootBriefs = [],
   nextAvailableSlot,
   geminiStatus: _geminiStatus,
   initialQuickAction,
@@ -2611,7 +2683,39 @@ export function CreateReviewTab({
   onNavigateTab,
 }: CreateReviewTabProps) {
   const studioTz = getStudioTimeZone(profile.timezone);
-  const vaultStorageKeys = new Set(brollClips.map((c) => c.storageKey));
+  const vaultStorageKeys = useMemo(
+    () => new Set(brollClips.map((c) => c.storageKey)),
+    [brollClips],
+  );
+  const rawClipsByPostId = useMemo(() => {
+    const map = new Map<string, SocialRawClipRecord[]>();
+    for (const clip of rawClips) {
+      const list = map.get(clip.postId);
+      if (list) list.push(clip);
+      else map.set(clip.postId, [clip]);
+    }
+    return map;
+  }, [rawClips]);
+  const jobsByPostId = useMemo(() => {
+    const map = new Map<
+      string,
+      { active?: BackgroundJobRecord; lastFailed?: BackgroundJobRecord }
+    >();
+    for (const j of recentJobs) {
+      if (!j.postId) continue;
+      let entry = map.get(j.postId);
+      if (!entry) {
+        entry = {};
+        map.set(j.postId, entry);
+      }
+      if (!entry.active && (j.status === "queued" || j.status === "running")) {
+        entry.active = j;
+      } else if (!entry.lastFailed && j.status === "failed") {
+        entry.lastFailed = j;
+      }
+    }
+    return map;
+  }, [recentJobs]);
   const dropZoneId = useId();
   const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
   const [contentMode, setContentMode] = useState<"music" | "creator_brand">(() =>
@@ -2632,6 +2736,15 @@ export function CreateReviewTab({
   const [useCreatorAiCopy, setUseCreatorAiCopy] = useState(true);
   const [cameraStudioOpen, setCameraStudioOpen] = useState(false);
   const [recordingForPost, setRecordingForPost] = useState<SocialPostRecord | null>(null);
+  const [cameraInitialStartSec, setCameraInitialStartSec] = useState<number | null>(null);
+  const [cameraInitialTeleprompter, setCameraInitialTeleprompter] = useState<string | null>(null);
+  const [visualizerModalOpen, setVisualizerModalOpen] = useState(false);
+  const [visualizerTarget, setVisualizerTarget] = useState<{
+    trackId?: string | null;
+    startSec?: number | null;
+    hookText?: string | null;
+    existingPostId?: string | null;
+  }>({});
   const [multiFileBehavior, setMultiFileBehavior] = useState<StudioOutputBehavior>("mashup");
   const [packCount, setPackCount] = useState<PackCountOption>("auto");
   const [confirmApproveAllOpen, setConfirmApproveAllOpen] = useState(false);
@@ -2848,22 +2961,58 @@ export function CreateReviewTab({
     connections,
   ]);
 
-  const reviewPosts = posts.filter(
-    (p) =>
-      p.status !== "posted" &&
-      (p.reviewStatus === "needs_review" ||
-        p.reviewStatus === "processing" ||
-        p.reviewStatus === "failed"),
-  );
+  const {
+    reviewPosts,
+    readyCount,
+    needsFootageCount,
+    processingCount,
+    failedCount,
+  } = useMemo(() => {
+    const list: SocialPostRecord[] = [];
+    let ready = 0;
+    let needsFootage = 0;
+    let processing = 0;
+    let failed = 0;
+    for (const p of posts) {
+      if (p.status === "posted") continue;
+      if (
+        p.reviewStatus !== "needs_review" &&
+        p.reviewStatus !== "processing" &&
+        p.reviewStatus !== "failed"
+      ) {
+        continue;
+      }
+      list.push(p);
+      if (p.reviewStatus === "needs_review") {
+        if (p.videoUrl) ready++;
+        else needsFootage++;
+      } else if (p.reviewStatus === "processing") {
+        processing++;
+      } else if (p.reviewStatus === "failed") {
+        failed++;
+      }
+    }
+    return {
+      reviewPosts: list,
+      readyCount: ready,
+      needsFootageCount: needsFootage,
+      processingCount: processing,
+      failedCount: failed,
+    };
+  }, [posts]);
 
-  const filteredReviewPosts = reviewPosts.filter((p) => {
-    if (reviewFilter === "all") return true;
-    if (reviewFilter === "ready") return p.reviewStatus === "needs_review" && Boolean(p.videoUrl);
-    if (reviewFilter === "needs_footage") return p.reviewStatus === "needs_review" && !p.videoUrl;
-    if (reviewFilter === "processing") return p.reviewStatus === "processing";
-    if (reviewFilter === "failed") return p.reviewStatus === "failed";
-    return true;
-  });
+  const filteredReviewPosts = useMemo(
+    () =>
+      reviewPosts.filter((p) => {
+        if (reviewFilter === "all") return true;
+        if (reviewFilter === "ready") return p.reviewStatus === "needs_review" && Boolean(p.videoUrl);
+        if (reviewFilter === "needs_footage") return p.reviewStatus === "needs_review" && !p.videoUrl;
+        if (reviewFilter === "processing") return p.reviewStatus === "processing";
+        if (reviewFilter === "failed") return p.reviewStatus === "failed";
+        return true;
+      }),
+    [reviewPosts, reviewFilter],
+  );
 
   // Clamp active rapid-triage index whenever review list length changes
   const clampedReviewIdx =
@@ -3878,8 +4027,52 @@ export function CreateReviewTab({
     (p) => !connections.some((c) => c.platform === p),
   );
 
+  const handleShootBrief = (brief: DailyShootBrief) => {
+    setCameraInitialStartSec(brief.startSec);
+    setCameraInitialTeleprompter(brief.teleprompterScript);
+    if (brief.targetPostId) {
+      const targetPost = posts.find((p) => p.id === brief.targetPostId) ?? null;
+      setRecordingForPost(targetPost);
+    } else {
+      setRecordingForPost(null);
+    }
+    if (brief.contentMode === "creator_brand" || !brief.hasTrackAudio) {
+      setContentMode("creator_brand");
+      setIngestMode("record");
+      setCameraStudioOpen(true);
+      return;
+    }
+    if (brief.catalogItemId) {
+      setSelectedTrackId(brief.catalogItemId);
+    }
+    setContentMode("music");
+    setIngestMode("record");
+    setCameraStudioOpen(true);
+  };
+
+  const handleOpenVisualizerForBrief = (brief: DailyShootBrief) => {
+    setVisualizerTarget({
+      trackId: brief.catalogItemId ?? selectedTrack?.id ?? null,
+      startSec: brief.startSec,
+      hookText: brief.hookText,
+      existingPostId: brief.targetPostId,
+    });
+    setVisualizerModalOpen(true);
+  };
+
   return (
     <div className="space-y-8">
+      {/* ====================================================================
+          0. TODAY'S 3-MINUTE SHOOT BRIEF (GUIDED CAPTURE + ZERO-FOOTAGE SHORTCUT)
+          ==================================================================== */}
+      {dailyShootBriefs.length > 0 ? (
+        <DailyShootBriefCard
+          briefs={dailyShootBriefs}
+          onShootBrief={handleShootBrief}
+          onGenerateVisualizer={handleOpenVisualizerForBrief}
+        />
+      ) : null}
+
       {/* ====================================================================
           1. CAPTURE WORKBENCH (LEFT INGEST SHEET + RIGHT 9:16 PROOF STAGE RAIL)
           ==================================================================== */}
@@ -3967,6 +4160,23 @@ export function CreateReviewTab({
             >
               <IconVideo className="size-3.5 shrink-0" />
               <span>{isCreatorBrandMode ? "Upload Clip" : "Direct Upload"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setVisualizerTarget({
+                  trackId: selectedTrack?.id ?? null,
+                  startSec: null,
+                  hookText: null,
+                  existingPostId: null,
+                });
+                setVisualizerModalOpen(true);
+              }}
+              title="Generate a 9:16 beat-reactive Audio Visualizer Reel with zero video footage"
+              className="inline-flex min-h-8 flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-[3px] px-2 py-1.5 font-medium whitespace-nowrap text-muted-foreground transition-colors hover:text-foreground sm:flex-none sm:px-3"
+            >
+              <IconWaveSine className="size-3.5 shrink-0 text-violet-300" />
+              <span>Audio Reel</span>
             </button>
           </div>
         </div>
@@ -4782,22 +4992,16 @@ export function CreateReviewTab({
                 Rendering in background...
               </StudioStamp>
             ) : null}
-            {(() => {
-              const readyCount = reviewPosts.filter(
-                (p) => p.reviewStatus === "needs_review" && Boolean(p.videoUrl),
-              ).length;
-              if (readyCount < 2) return null;
-              return (
-                <Button
-                  type="button"
-                  size="xs"
-                  onClick={() => setConfirmApproveAllOpen(true)}
-                >
-                  <IconCheck className="size-3.5" />
-                  <span>Approve All Ready ({readyCount})</span>
-                </Button>
-              );
-            })()}
+            {readyCount >= 2 ? (
+              <Button
+                type="button"
+                size="xs"
+                onClick={() => setConfirmApproveAllOpen(true)}
+              >
+                <IconCheck className="size-3.5" />
+                <span>Approve All Ready ({readyCount})</span>
+              </Button>
+            ) : null}
           </div>
         </div>
 
@@ -4830,22 +5034,10 @@ export function CreateReviewTab({
                 {(
                   [
                     { id: "all", label: `All (${reviewPosts.length})` },
-                    {
-                      id: "ready",
-                      label: `Ready (${reviewPosts.filter((p) => p.reviewStatus === "needs_review" && Boolean(p.videoUrl)).length})`,
-                    },
-                    {
-                      id: "needs_footage",
-                      label: `Needs Footage (${reviewPosts.filter((p) => p.reviewStatus === "needs_review" && !p.videoUrl).length})`,
-                    },
-                    {
-                      id: "processing",
-                      label: `Rendering (${reviewPosts.filter((p) => p.reviewStatus === "processing").length})`,
-                    },
-                    {
-                      id: "failed",
-                      label: `Failed (${reviewPosts.filter((p) => p.reviewStatus === "failed").length})`,
-                    },
+                    { id: "ready", label: `Ready (${readyCount})` },
+                    { id: "needs_footage", label: `Needs Footage (${needsFootageCount})` },
+                    { id: "processing", label: `Rendering (${processingCount})` },
+                    { id: "failed", label: `Failed (${failedCount})` },
                   ] as const
                 ).map((chip) => (
                   <button
@@ -4983,15 +5175,10 @@ export function CreateReviewTab({
                 {(() => {
                   const activePost = filteredReviewPosts[clampedReviewIdx];
                   if (!activePost) return null;
-                  const postClips = rawClips.filter((c) => c.postId === activePost.id);
-                  const activeJob = recentJobs.find(
-                    (j) =>
-                      j.postId === activePost.id &&
-                      (j.status === "queued" || j.status === "running"),
-                  );
-                  const lastFailedJob = recentJobs.find(
-                    (j) => j.postId === activePost.id && j.status === "failed",
-                  );
+                  const postClips = rawClipsByPostId.get(activePost.id) ?? EMPTY_RAW_CLIPS;
+                  const postJobs = jobsByPostId.get(activePost.id);
+                  const activeJob = postJobs?.active;
+                  const lastFailedJob = postJobs?.lastFailed;
                   return (
                     <ReviewInboxCard
                       key={activePost.id}
@@ -5025,14 +5212,10 @@ export function CreateReviewTab({
             ) : (
               <div className="space-y-4">
                 {filteredReviewPosts.map((post, idx) => {
-                  const postClips = rawClips.filter((c) => c.postId === post.id);
-                  const activeJob = recentJobs.find(
-                    (j) =>
-                      j.postId === post.id && (j.status === "queued" || j.status === "running"),
-                  );
-                  const lastFailedJob = recentJobs.find(
-                    (j) => j.postId === post.id && j.status === "failed",
-                  );
+                  const postClips = rawClipsByPostId.get(post.id) ?? EMPTY_RAW_CLIPS;
+                  const postJobs = jobsByPostId.get(post.id);
+                  const activeJob = postJobs?.active;
+                  const lastFailedJob = postJobs?.lastFailed;
                   return (
                     <ReviewInboxCard
                       key={post.id}
@@ -5082,14 +5265,30 @@ export function CreateReviewTab({
           multiFileBehavior={multiFileBehavior}
           packCount={packCount}
           uploadStatusText={uploadCountText || null}
+          initialStartSec={cameraInitialStartSec}
+          initialTeleprompterText={cameraInitialTeleprompter}
           onSubmitTakes={handleSubmitRecordedTakes}
           onClose={() => {
             submittedTakeIdsRef.current.clear();
             setRecordingForPost(null);
+            setCameraInitialStartSec(null);
+            setCameraInitialTeleprompter(null);
             setCameraStudioOpen(false);
           }}
         />
       ) : null}
+
+      <VisualizerModal
+        open={visualizerModalOpen}
+        onOpenChange={setVisualizerModalOpen}
+        catalog={catalog}
+        initialTrackId={visualizerTarget.trackId}
+        initialStartSec={visualizerTarget.startSec}
+        initialHookText={visualizerTarget.hookText}
+        existingPostId={visualizerTarget.existingPostId}
+        defaultPreset={selectedPreset}
+        onCreated={onRefresh}
+      />
 
       <ConfirmActionDialog
         open={confirmApproveAllOpen}

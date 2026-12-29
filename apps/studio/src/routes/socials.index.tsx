@@ -79,6 +79,7 @@ function AdminSocialsCreatePage() {
       connections={data.connections}
       hashtagPresets={data.hashtagPresets}
       recentJobs={data.recentJobs}
+      dailyShootBriefs={data.dailyShootBriefs}
       nextAvailableSlot={data.nextAvailableSlot}
       geminiStatus={data.geminiStatus}
       initialQuickAction={quick}

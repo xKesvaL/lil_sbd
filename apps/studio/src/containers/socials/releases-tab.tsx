@@ -6,6 +6,7 @@ import {
   IconBrandSpotify,
   IconBrandYoutube,
   IconCalendarEvent,
+  IconCamera,
   IconCheck,
   IconClock,
   IconCopy,
@@ -25,6 +26,7 @@ import {
   IconSend,
   IconTrash,
   IconUsers,
+  IconWand,
 } from "@tabler/icons-react";
 import { Link } from "@tanstack/react-router";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
@@ -48,11 +50,16 @@ import type {
   CampaignType,
   GeneratedStoryAsset,
   ReleaseCampaignRecord,
+  SocialBrollClipRecord,
   SocialPostRecord,
+  VisualizerTemplate,
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { uploadMediaWithOptimization } from "#/lib/chunked-uploader";
 import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
 import {
+  autoFillCampaignPostsServerFn,
+  createAutoEditPostServerFn,
   deleteCampaignServerFn,
   generatePromoStoryCardServerFn,
   generateReleaseCampaignServerFn,
@@ -62,9 +69,13 @@ import {
   updateCampaignDetailsServerFn,
   updateCampaignStatusServerFn,
 } from "#/server/socials";
+import { type BatchRolloutItem, InAppCameraStudio } from "./in-app-camera-studio";
+import { PromoKitManager } from "./promo-kit-manager";
+import type { PromoKitWithStats } from "#/server/promo-kits.server";
 import {
   formatStudioDateShort,
   formatStudioInputDateTime,
+  formatStudioMonthDay,
   getStudioDateKey,
   getStudioTimeZone,
   parseStudioDateTimeLocalToIso,
@@ -84,6 +95,8 @@ interface ReleasesTabProps {
   catalog: ArtistCatalogItemRecord[];
   campaigns: ReleaseCampaignRecord[];
   posts: SocialPostRecord[];
+  brollClips?: SocialBrollClipRecord[];
+  promoKits?: PromoKitWithStats[];
   connections: SafeSocialConnection[];
   recentJobs?: BackgroundJobRecord[];
   activeSection?: ReleasesSection;
@@ -231,11 +244,7 @@ function resolveChecklistDateLabel(
   if (!key) return "";
   const [y = 2026, m = 1, d = 1] = key.split("-").map(Number);
   const target = new Date(Date.UTC(y, m - 1, d + dayOffset, 12, 0, 0));
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: getStudioTimeZone(timeZone),
-    month: "short",
-    day: "numeric",
-  }).format(target);
+  return formatStudioMonthDay(target, timeZone);
 }
 
 interface StoryPreviewMeta {
@@ -252,6 +261,8 @@ export function ReleasesTab({
   catalog,
   campaigns,
   posts,
+  brollClips = [],
+  promoKits = [],
   connections,
   recentJobs = [],
   activeSection,
@@ -264,7 +275,34 @@ export function ReleasesTab({
     () => getBaseSiteOrigin(profile.defaultBioLink),
     [profile.defaultBioLink],
   );
-  const igConnection = connections.find((c) => c.platform === "instagram_reels") ?? null;
+  const igConnection = useMemo(
+    () => connections.find((c) => c.platform === "instagram_reels") ?? null,
+    [connections],
+  );
+  const catalogById = useMemo(() => new Map(catalog.map((t) => [t.id, t])), [catalog]);
+  const { postsByCampaignId, postCountByTrackId } = useMemo(() => {
+    const byCamp = new Map<string, Array<{ post: SocialPostRecord; sortMs: number }>>();
+    const countByTrack = new Map<string, number>();
+    for (const p of posts) {
+      if (p.catalogItemId) {
+        countByTrack.set(p.catalogItemId, (countByTrack.get(p.catalogItemId) ?? 0) + 1);
+      }
+      if (p.campaignId) {
+        const list = byCamp.get(p.campaignId) ?? [];
+        list.push({ post: p, sortMs: new Date(p.scheduledFor ?? p.createdAt).getTime() });
+        byCamp.set(p.campaignId, list);
+      }
+    }
+    const sortedMap = new Map<string, SocialPostRecord[]>();
+    for (const [campId, list] of byCamp.entries()) {
+      list.sort((a, b) => a.sortMs - b.sortMs);
+      sortedMap.set(
+        campId,
+        list.map((entry) => entry.post),
+      );
+    }
+    return { postsByCampaignId: sortedMap, postCountByTrackId: countByTrack };
+  }, [posts]);
 
   const [localSection, setLocalSection] = useState<ReleasesSection>(activeSection ?? "rollouts");
   const currentSection = onChangeSection ? (activeSection ?? "rollouts") : localSection;
@@ -313,6 +351,22 @@ export function ReleasesTab({
   const [deleteTarget, setDeleteTarget] = useState<ReleaseCampaignRecord | null>(null);
   const [deletingCampaign, setDeletingCampaign] = useState(false);
 
+  // Auto-Fill Rollout & Batch-Film Session state
+  const [autoFillTarget, setAutoFillTarget] = useState<{
+    campaign: ReleaseCampaignRecord;
+    emptyCount: number;
+  } | null>(null);
+  const [autoFillSource, setAutoFillSource] = useState<"visualizer" | "vault">("visualizer");
+  const [autoFillTemplate, setAutoFillTemplate] = useState<VisualizerTemplate>("pulse_cover");
+  const [isAutoFilling, setIsAutoFilling] = useState(false);
+
+  const [batchFilmSession, setBatchFilmSession] = useState<{
+    campaign: ReleaseCampaignRecord;
+    track: ArtistCatalogItemRecord;
+    items: BatchRolloutItem[];
+  } | null>(null);
+  const [batchUploadStatus, setBatchUploadStatus] = useState<string | null>(null);
+
   // Promo Story Studio state
   const [storyTrackId, setStoryTrackId] = useState<string>(catalog[0]?.id ?? "");
   const [storyCampaignId, setStoryCampaignId] = useState<string>("");
@@ -344,7 +398,7 @@ export function ReleasesTab({
     "Edit Rollout",
   );
 
-  const selectedStoryTrack = catalog.find((t) => t.id === storyTrackId) ?? catalog[0] ?? null;
+  const selectedStoryTrack = (storyTrackId ? catalogById.get(storyTrackId) : undefined) ?? catalog[0] ?? null;
 
   useEffect(() => {
     if ((!storyTrackId || !catalog.some((t) => t.id === storyTrackId)) && catalog[0]) {
@@ -722,13 +776,25 @@ export function ReleasesTab({
     }
   };
 
-  const activeCampaignsCount = campaigns.filter((c) => c.status !== "completed").length;
-  const totalSavedStories = campaigns.reduce((acc, c) => acc + (c.storyAssets?.length ?? 0), 0);
-  const tracksNeedingV3 = catalog.filter(
-    (item) =>
-      Boolean(item.masterAudioPath || item.audioPreviewUrl) &&
-      (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3),
-  ).length;
+  const { activeCampaignsCount, totalSavedStories } = useMemo(() => {
+    let active = 0;
+    let stories = 0;
+    for (const c of campaigns) {
+      if (c.status !== "completed") active++;
+      stories += c.storyAssets?.length ?? 0;
+    }
+    return { activeCampaignsCount: active, totalSavedStories: stories };
+  }, [campaigns]);
+
+  const tracksNeedingV3 = useMemo(
+    () =>
+      catalog.filter(
+        (item) =>
+          Boolean(item.masterAudioPath || item.audioPreviewUrl) &&
+          (!item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3),
+      ).length,
+    [catalog],
+  );
 
   const filteredSmartLinks = useMemo(() => {
     const q = linksSearch.trim().toLowerCase();
@@ -788,6 +854,12 @@ export function ReleasesTab({
       label: "Smart Links & Collabs",
       Icon: IconLink,
       meta: String(catalog.length),
+    },
+    {
+      id: "promos",
+      label: "Promo Kits",
+      Icon: IconSend,
+      meta: promoKits.length > 0 ? String(promoKits.length) : "EPK",
     },
   ];
 
@@ -950,14 +1022,8 @@ export function ReleasesTab({
           ) : (
             <div className="space-y-4">
               {campaigns.map((camp) => {
-                const track = catalog.find((t) => t.id === camp.catalogItemId) ?? null;
-                const campPosts = posts
-                  .filter((p) => p.campaignId === camp.id)
-                  .sort(
-                    (a, b) =>
-                      new Date(a.scheduledFor ?? a.createdAt).getTime() -
-                      new Date(b.scheduledFor ?? b.createdAt).getTime(),
-                  );
+                const track = camp.catalogItemId ? (catalogById.get(camp.catalogItemId) ?? null) : null;
+                const campPosts = postsByCampaignId.get(camp.id) ?? [];
                 const phaseInfo = computeClientPhaseBadge(
                   camp.releaseDate,
                   camp.campaignType === "free_bootleg_drop" ||
@@ -1219,13 +1285,74 @@ export function ReleasesTab({
                       </div>
                     ) : null}
 
-                    {/* Linked Timeline Posts (REC-46) */}
-                    {campPosts.length > 0 ? (
+                        {/* Linked Timeline Posts (REC-46) */}
+                    {campPosts.length > 0 ? (() => {
+                      const emptyRolloutPosts = campPosts.filter(
+                        (p) => !p.videoUrl && p.status !== "posted" && p.reviewStatus !== "processing",
+                      );
+                      const trackHasAudio = Boolean(
+                        track && (track.masterAudioPath || track.audioPreviewUrl),
+                      );
+                      return (
                       <div className="space-y-1.5 border-t border-border/55 pt-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                            Rollout Posts ({campPosts.length})
-                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                              Rollout Posts ({campPosts.length})
+                            </p>
+                            {emptyRolloutPosts.length > 0 && track && trackHasAudio ? (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => {
+                                    setAutoFillSource(brollClips.length > 0 ? "vault" : "visualizer");
+                                    setAutoFillTarget({
+                                      campaign: camp,
+                                      emptyCount: emptyRolloutPosts.length,
+                                    });
+                                  }}
+                                >
+                                  <IconWand className="size-3.5 text-violet-300" />
+                                  <span>Auto-Fill ({emptyRolloutPosts.length})</span>
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() => {
+                                    const drops = track.audioAnalysis?.drops ?? [];
+                                    const items: BatchRolloutItem[] = emptyRolloutPosts.map(
+                                      (p, idx) => {
+                                        const drop = drops[idx % Math.max(1, drops.length)];
+                                        const startSec = drop
+                                          ? Math.max(0, Number((drop.dropImpactSec - 3.2).toFixed(1)))
+                                          : idx * 15;
+                                        const hookText = p.onScreenHookEn?.trim() || p.title;
+                                        const shots = (p.shotList ?? [])
+                                          .map((s) => `• ${s.text}`)
+                                          .join("\n");
+                                        return {
+                                          postId: p.id,
+                                          title: p.title,
+                                          startSec,
+                                          hookText,
+                                          teleprompterScript: shots
+                                            ? `${hookText}\n\n${shots}`
+                                            : hookText,
+                                        };
+                                      },
+                                    );
+                                    setBatchFilmSession({ campaign: camp, track, items });
+                                  }}
+                                >
+                                  <IconCamera className="size-3.5 text-violet-300" />
+                                  <span>Batch-Film ({emptyRolloutPosts.length})</span>
+                                </Button>
+                              </>
+                            ) : null}
+                          </div>
                           <div className="flex items-center gap-3 text-xs">
                             <Link
                               to="/socials"
@@ -1294,7 +1421,8 @@ export function ReleasesTab({
                           })}
                         </div>
                       </div>
-                    ) : null}
+                      );
+                    })() : null}
 
                     {/* Saved Story Assets on Campaign (REC-43) */}
                     {(camp.storyAssets?.length ?? 0) > 0 ? (
@@ -1868,7 +1996,7 @@ export function ReleasesTab({
                 const smartUrl = isFree
                   ? `${siteOrigin}/download?track=${encodeURIComponent(track.slug)}`
                   : `${siteOrigin}/listen/${encodeURIComponent(track.slug)}`;
-                const postCount = posts.filter((p) => p.catalogItemId === track.id).length;
+                const postCount = postCountByTrackId.get(track.id) ?? 0;
                 const links = track.streamingLinks ?? {};
                 const missingUrl = isFree
                   ? !links.soundcloud && !links.youtube
@@ -2022,6 +2150,25 @@ export function ReleasesTab({
             </div>
           )}
         </section>
+      ) : null}
+
+      {/* ====================================================================
+          SUB-TAB 5: DJ, LABEL & CURATOR PROMO KITS
+          ==================================================================== */}
+      {currentSection === "promos" ? (
+        <div
+          id={`${idPrefix}-rel-panel-promos`}
+          role="tabpanel"
+          aria-labelledby={`${idPrefix}-rel-tab-promos`}
+        >
+          <PromoKitManager
+            catalog={catalog}
+            campaigns={campaigns}
+            promoKits={promoKits}
+            studioTz={studioTz}
+            onRefresh={onRefresh}
+          />
+        </div>
       ) : null}
 
       {/* Dialog: Create Release Rollout (REC-02, REC-44) */}
@@ -2294,6 +2441,199 @@ export function ReleasesTab({
         isPending={publishingStory}
         onConfirm={handlePublishStoryNow}
       />
+
+      {/* Dialog: 1-Click Auto-Fill Empty Rollout Posts */}
+      <Dialog
+        open={Boolean(autoFillTarget)}
+        onOpenChange={(open) => {
+          if (!open && !isAutoFilling) setAutoFillTarget(null);
+        }}
+      >
+        <DialogContent className="max-w-md border-border bg-card text-foreground">
+          <DialogHeader>
+            <DialogTitle className="text-base">Auto-Fill Release Rollout</DialogTitle>
+            <DialogDescription className="text-xs">
+              Automatically render videos for {autoFillTarget?.emptyCount ?? 0} empty rollout
+              post{(autoFillTarget?.emptyCount ?? 0) === 1 ? "" : "s"} in &ldquo;
+              {autoFillTarget?.campaign.title ?? ""}&rdquo; across distinct drops.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-1">
+            <div className="grid gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                aria-pressed={autoFillSource === "visualizer"}
+                onClick={() => setAutoFillSource("visualizer")}
+                className={cn(
+                  "cursor-pointer rounded-[4px] border p-3 text-left transition-colors",
+                  autoFillSource === "visualizer"
+                    ? "border-primary bg-primary/15 text-foreground"
+                    : "border-border bg-well text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <p className="text-xs font-semibold text-foreground">Audio Visualizer (9:16)</p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  Zero footage required — beat-reactive cover art &amp; waveform.
+                </p>
+              </button>
+              <button
+                type="button"
+                aria-pressed={autoFillSource === "vault"}
+                disabled={brollClips.length === 0}
+                onClick={() => setAutoFillSource("vault")}
+                className={cn(
+                  "cursor-pointer rounded-[4px] border p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+                  autoFillSource === "vault"
+                    ? "border-primary bg-primary/15 text-foreground"
+                    : "border-border bg-well text-muted-foreground hover:text-foreground",
+                )}
+              >
+                <p className="text-xs font-semibold text-foreground">
+                  B-Roll Vault ({brollClips.length} clip{brollClips.length === 1 ? "" : "s"})
+                </p>
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  Anti-repeat Vault clips synced to each rollout drop.
+                </p>
+              </button>
+            </div>
+
+            {autoFillSource === "visualizer" ? (
+              <div className="space-y-1">
+                <label
+                  htmlFor={`${idPrefix}-autofill-tpl`}
+                  className="block text-xs font-medium text-muted-foreground"
+                >
+                  Visualizer Style
+                </label>
+                <StudioSelect
+                  id={`${idPrefix}-autofill-tpl`}
+                  value={autoFillTemplate}
+                  onChange={(e) => setAutoFillTemplate(e.target.value as VisualizerTemplate)}
+                >
+                  <option value="pulse_cover">Pulse Cover (Artwork + Spectrum)</option>
+                  <option value="vinyl_spin">Vinyl Spin (Rotating Disc)</option>
+                  <option value="kinetic_drop_card">Pressing Sheet Card (Editorial Waveform)</option>
+                </StudioSelect>
+              </div>
+            ) : null}
+          </div>
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={isAutoFilling}
+              onClick={() => setAutoFillTarget(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={isAutoFilling || !autoFillTarget}
+              onClick={async () => {
+                if (!autoFillTarget) return;
+                setIsAutoFilling(true);
+                try {
+                  const res = await autoFillCampaignPostsServerFn({
+                    data: {
+                      campaignId: autoFillTarget.campaign.id,
+                      source: autoFillSource,
+                      visualizerTemplate: autoFillTemplate,
+                      preset: profile.defaultEditPreset ?? "punchy",
+                    },
+                  });
+                  toast.success(
+                    `Queued ${res.filledCount} rollout render${res.filledCount === 1 ? "" : "s"}`,
+                    {
+                      description:
+                        "Track live progress in Review Inbox as each post finishes rendering.",
+                    },
+                  );
+                  setAutoFillTarget(null);
+                  await onRefresh();
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : "Could not auto-fill rollout");
+                } finally {
+                  setIsAutoFilling(false);
+                }
+              }}
+            >
+              {isAutoFilling ? <IconLoader2 className="size-3.5 animate-spin" /> : null}
+              <span>Auto-Fill Rollout</span>
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Batch-Film Rollout Camera Session */}
+      {batchFilmSession ? (
+        <InAppCameraStudio
+          track={batchFilmSession.track}
+          defaultCreatorMic={false}
+          preset={profile.defaultEditPreset ?? "punchy"}
+          multiFileBehavior="separate"
+          uploadStatusText={batchUploadStatus}
+          batchRolloutItems={batchFilmSession.items}
+          onSubmitBatchRollout={async (captured) => {
+            try {
+              for (let i = 0; i < captured.length; i++) {
+                const entry = captured[i]!;
+                setBatchUploadStatus(
+                  `Uploading rollout shot ${i + 1}/${captured.length}...`,
+                );
+                const file = new File([entry.take.blob], entry.take.fileName, {
+                  type: entry.take.blob.type || "video/mp4",
+                });
+                const up = await uploadMediaWithOptimization<{
+                  storageKey: string;
+                  fileName?: string;
+                  sizeBytes?: number;
+                  durationSec?: number;
+                  width?: number | null;
+                  height?: number | null;
+                  fps?: number | null;
+                }>({
+                  file,
+                  purpose: "raw",
+                  clientDurationSec: entry.take.durationSec,
+                });
+                await createAutoEditPostServerFn({
+                  data: {
+                    catalogItemId: batchFilmSession.track.id,
+                    existingPostId: entry.postId,
+                    rawClips: [
+                      {
+                        storageKey: up.storageKey,
+                        fileName: up.fileName ?? file.name,
+                        sizeBytes: up.sizeBytes ?? file.size,
+                        durationSec: up.durationSec ?? entry.take.durationSec,
+                        width: up.width ?? entry.take.width ?? null,
+                        height: up.height ?? entry.take.height ?? null,
+                        fps: up.fps ?? null,
+                        detectedOffsetSec: entry.take.detectedOffsetSec,
+                        syncConfidence: 1,
+                      },
+                    ],
+                    preset: profile.defaultEditPreset ?? "punchy",
+                  },
+                });
+              }
+              toast.success(
+                `Queued ${captured.length} batch-filmed rollout cut${captured.length === 1 ? "" : "s"} for Auto-Edit!`,
+              );
+              await onRefresh();
+            } finally {
+              setBatchUploadStatus(null);
+            }
+          }}
+          onSubmitTakes={async () => {}}
+          onClose={() => {
+            setBatchUploadStatus(null);
+            setBatchFilmSession(null);
+          }}
+        />
+      ) : null}
 
       {/* Confirm Delete Campaign with Dual-Option Choice (REC-45) */}
       <ConfirmActionDialog

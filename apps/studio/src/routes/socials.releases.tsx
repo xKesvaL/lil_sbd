@@ -7,7 +7,7 @@ import type {
 import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
-const VALID_RELEASE_SECTIONS: ReleasesSection[] = ["tracks", "rollouts", "stories", "links"];
+const VALID_RELEASE_SECTIONS: ReleasesSection[] = ["tracks", "rollouts", "stories", "links", "promos"];
 
 export const Route = createFileRoute("/socials/releases")({
   pendingComponent: StudioPageSkeleton,
@@ -40,6 +40,8 @@ function AdminSocialsReleasesPage() {
       catalog={data.catalog}
       campaigns={data.campaigns}
       posts={data.posts}
+      brollClips={data.brollClips}
+      promoKits={data.promoKits}
       connections={data.connections}
       recentJobs={data.recentJobs}
       activeSection={section ?? "rollouts"}

@@ -21,6 +21,7 @@ import {
 } from "./media-storage.server";
 import {
   computeReleasePhase,
+  formatShortUtcDate,
   isFreeDownloadBootleg,
   resolvePrimaryTrackLink,
 } from "./release-campaigns.server";
@@ -49,21 +50,30 @@ export function isDirectlyDeliverablePlatform(
   return isPublishablePlatform(p) || p === "instagram_story";
 }
 
+const EXISTING_HASHTAG_RE = /(?:^|\s)(#[^\s.,!?;:]+)/g;
+
 function normalizeHashtagsForAppend(body: string, hashtags?: string[] | null): string {
   const cleaned = (hashtags ?? [])
     .map((t) => t.trim())
     .filter(Boolean)
     .map((t) => (t.startsWith("#") ? t : `#${t}`));
   if (cleaned.length === 0) return "";
+
+  const existingInBody = new Set<string>();
   const lowerBody = body.toLowerCase();
+  EXISTING_HASHTAG_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EXISTING_HASHTAG_RE.exec(lowerBody)) !== null) {
+    if (match[1]) existingInBody.add(match[1]);
+  }
+
   const seen = new Set<string>();
   const missing: string[] = [];
   for (const tag of cleaned) {
     const key = tag.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (!new RegExp(`(?:^|\\s)${escaped}(?=$|\\s|[.,!?;:])`, "i").test(lowerBody)) {
+    if (!existingInBody.has(key)) {
       missing.push(tag);
     }
   }
@@ -210,30 +220,41 @@ export function buildAutoFirstCommentText(params: {
   if (custom) return custom.slice(0, 400);
 
   const track = params.track;
-  const bioFallback = params.profile?.defaultBioLink?.trim() || "https://lilsbd.com";
+  const bioFallback = params.profile?.defaultBioLink?.trim() || "";
   if (!track) {
-    return `More music & releases: ${bioFallback}`;
+    return bioFallback ? `More music & releases: ${bioFallback}` : "";
   }
 
-  const bpm = Math.round(track.audioAnalysis?.bpm || track.bpm || 200);
+  const bpm = Math.round(track.audioAnalysis?.bpm || track.bpm || 128);
   const isFree = isFreeDownloadBootleg(track);
-  const link = resolvePrimaryTrackLink(track, bioFallback);
+  const resolvedLink =
+    bioFallback ||
+    track.streamingLinks?.spotify ||
+    track.streamingLinks?.soundcloud ||
+    track.streamingLinks?.appleMusic ||
+    track.streamingLinks?.youtube ||
+    track.streamingLinks?.preSaveUrl ||
+    track.streamingLinks?.customUrl
+      ? resolvePrimaryTrackLink(track, bioFallback || undefined)
+      : "";
   const phase = computeReleasePhase(track.releaseDate, new Date(), isFree);
 
   if (!phase.canSayOutNow) {
-    const dateStr = new Date(track.releaseDate).toLocaleDateString("en-US", {
-      month: "short",
-      day: "numeric",
-      timeZone: "UTC",
-    });
-    return `Track ID: ${track.title} (${bpm} BPM) — drops ${dateStr}. Link: ${link}`;
+    const dateStr = formatShortUtcDate(track.releaseDate);
+    return resolvedLink
+      ? `Track ID: ${track.title} (${bpm} BPM) — drops ${dateStr}. Link: ${resolvedLink}`
+      : `Track ID: ${track.title} (${bpm} BPM) — drops ${dateStr}.`;
   }
 
   if (isFree) {
-    return `Track ID: ${track.title} (${bpm} BPM) — Free WAV/MP3 download: ${link}`;
+    return resolvedLink
+      ? `Track ID: ${track.title} (${bpm} BPM) — Free WAV/MP3 download: ${resolvedLink}`
+      : `Track ID: ${track.title} (${bpm} BPM) — Free WAV/MP3 download available.`;
   }
 
-  return `Track ID: ${track.title} (${bpm} BPM) — Stream everywhere: ${link}`;
+  return resolvedLink
+    ? `Track ID: ${track.title} (${bpm} BPM) — Stream everywhere: ${resolvedLink}`
+    : `Track ID: ${track.title} (${bpm} BPM) — Out now on all streaming platforms.`;
 }
 
 export async function postInstagramFirstComment(params: {
@@ -391,22 +412,110 @@ export function buildInstagramReelCreateParams(params: {
       !publicCoverUrl.includes("127.0.0.1");
     if (isPublicHttps) {
       createParams.set("cover_url", publicCoverUrl);
-    } else if (
-      typeof params.post.editRecipe?.coverOffsetSec === "number" &&
-      Number.isFinite(params.post.editRecipe.coverOffsetSec) &&
-      params.post.editRecipe.coverOffsetSec >= 0
-    ) {
-      createParams.set("thumb_offset", String(Math.round(params.post.editRecipe.coverOffsetSec * 1000)));
     }
-  } else if (
+  }
+
+  if (
+    !createParams.has("cover_url") &&
     typeof params.post.editRecipe?.coverOffsetSec === "number" &&
     Number.isFinite(params.post.editRecipe.coverOffsetSec) &&
     params.post.editRecipe.coverOffsetSec >= 0
   ) {
-    createParams.set("thumb_offset", String(Math.round(params.post.editRecipe.coverOffsetSec * 1000)));
+    createParams.set(
+      "thumb_offset",
+      String(Math.round(params.post.editRecipe.coverOffsetSec * 1000)),
+    );
   }
 
   return createParams;
+}
+
+const META_GRAPH_BASE = "https://graph.facebook.com/v21.0";
+
+function assertPublicMetaMediaUrl(rawUrl: string, errorMessage: string): string {
+  const publicUrl = resolvePublicVideoUrl(rawUrl);
+  if (publicUrl.includes("localhost") || publicUrl.includes("127.0.0.1")) {
+    throw new Error(errorMessage);
+  }
+  return publicUrl;
+}
+
+async function createMetaMediaContainer(
+  igUserId: string,
+  params: URLSearchParams,
+  label: string,
+): Promise<string> {
+  const res = await fetch(`${META_GRAPH_BASE}/${encodeURIComponent(igUserId)}/media`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: params.toString(),
+  });
+  const json = (await res.json()) as { id?: string; error?: { message?: string } };
+  if (!res.ok || !json.id) {
+    throw new Error(json.error?.message || `${label} creation failed (${res.status})`);
+  }
+  return json.id;
+}
+
+async function pollMetaContainerUntilReady(
+  creationId: string,
+  accessToken: string,
+  options: { pollIntervalMs: number; maxAttempts: number; label: string; retryMessage: string },
+): Promise<void> {
+  for (let attempt = 0; attempt < options.maxAttempts; attempt++) {
+    if (options.pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, options.pollIntervalMs));
+    }
+    const statusRes = await fetch(
+      `${META_GRAPH_BASE}/${encodeURIComponent(creationId)}?fields=status_code,status`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const statusJson = (await statusRes.json()) as { status_code?: string; status?: string };
+    if (statusJson.status_code === "FINISHED") {
+      return;
+    }
+    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
+      throw new Error(
+        `${options.label} processing failed: ${statusJson.status || statusJson.status_code}`,
+      );
+    }
+  }
+  throw new Error(options.retryMessage);
+}
+
+async function publishMetaContainer(
+  igUserId: string,
+  creationId: string,
+  accessToken: string,
+  label: string,
+): Promise<string> {
+  const res = await fetch(`${META_GRAPH_BASE}/${encodeURIComponent(igUserId)}/media_publish`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      creation_id: creationId,
+      access_token: accessToken,
+    }).toString(),
+  });
+  const json = (await res.json()) as { id?: string; error?: { message?: string } };
+  if (!res.ok || !json.id) {
+    throw new Error(json.error?.message || `${label} media_publish failed (${res.status})`);
+  }
+  return json.id;
+}
+
+async function fetchMetaPermalink(mediaId: string, accessToken: string): Promise<string> {
+  try {
+    const res = await fetch(
+      `${META_GRAPH_BASE}/${encodeURIComponent(mediaId)}?fields=permalink`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+    );
+    const json = (await res.json()) as { permalink?: string };
+    if (json.permalink) return json.permalink;
+  } catch {
+    // Keep fallback URL
+  }
+  return "https://www.instagram.com/";
 }
 
 async function publishToInstagramReels(
@@ -417,122 +526,28 @@ async function publishToInstagramReels(
     throw new Error("Attach a video (.mp4) before publishing to Instagram Reels.");
   }
 
-  const publicVideoUrl = resolvePublicVideoUrl(post.videoUrl);
-  if (publicVideoUrl.includes("localhost") || publicVideoUrl.includes("127.0.0.1")) {
-    throw new Error(
-      "Instagram Graph API requires a public HTTPS URL to fetch the Reel video. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain, or paste a public video URL.",
-    );
-  }
+  const publicVideoUrl = assertPublicMetaMediaUrl(
+    post.videoUrl,
+    "Instagram Graph API requires a public HTTPS URL to fetch the Reel video. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain, or paste a public video URL.",
+  );
 
   const igUserId = connection.externalAccountId.trim();
   const accessToken = await ensureFreshMetaToken(connection);
 
-  // Step 1: Create Reel Media Container (includes custom cover_url or thumb_offset)
-  const createParams = buildInstagramReelCreateParams({
-    post,
-    publicVideoUrl,
-    accessToken,
+  const createParams = buildInstagramReelCreateParams({ post, publicVideoUrl, accessToken });
+  const creationId = await createMetaMediaContainer(igUserId, createParams, "Instagram container");
+  await pollMetaContainerUntilReady(creationId, accessToken, {
+    pollIntervalMs: 3000,
+    maxAttempts: 15,
+    label: "Instagram video",
+    retryMessage: "Instagram video container is still processing. Retry in 30 seconds.",
   });
-
-  const createRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: createParams.toString(),
-    },
-  );
-
-  const createJson = (await createRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-
-  if (!createRes.ok || !createJson.id) {
-    throw new Error(
-      createJson.error?.message || `Instagram container creation failed (${createRes.status})`,
-    );
-  }
-
-  const creationId = createJson.id;
-
-  // Step 2: Poll until container status_code === FINISHED
-  let isReady = false;
-  for (let attempt = 0; attempt < 15; attempt++) {
-    await new Promise((r) => setTimeout(r, 3000));
-    const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
-    );
-    const statusJson = (await statusRes.json()) as {
-      status_code?: string;
-      status?: string;
-      error?: { message?: string };
-    };
-
-    if (statusJson.status_code === "FINISHED") {
-      isReady = true;
-      break;
-    }
-    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
-      throw new Error(
-        `Instagram video processing failed: ${statusJson.status || statusJson.status_code}`,
-      );
-    }
-  }
-
-  if (!isReady) {
-    throw new Error("Instagram video container is still processing. Retry in 30 seconds.");
-  }
-
-  // Step 3: Publish Container
-  const publishParams = new URLSearchParams({
-    creation_id: creationId,
-    access_token: accessToken,
-  });
-
-  const publishRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: publishParams.toString(),
-    },
-  );
-
-  const publishJson = (await publishRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-
-  if (!publishRes.ok || !publishJson.id) {
-    throw new Error(
-      publishJson.error?.message || `Instagram media_publish failed (${publishRes.status})`,
-    );
-  }
-
-  // Step 4: Fetch Permalink
-  let permalink = `https://www.instagram.com/`;
-  try {
-    const permRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(publishJson.id)}?fields=permalink`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
-    );
-    const permJson = (await permRes.json()) as { permalink?: string };
-    if (permJson.permalink) {
-      permalink = permJson.permalink;
-    }
-  } catch {
-    // Keep fallback URL
-  }
+  const mediaId = await publishMetaContainer(igUserId, creationId, accessToken, "Instagram");
+  const permalink = await fetchMetaPermalink(mediaId, accessToken);
 
   return {
     status: "published",
-    externalPostId: publishJson.id,
+    externalPostId: mediaId,
     externalUrl: permalink,
     updatedAt: new Date().toISOString(),
   };
@@ -561,100 +576,31 @@ export async function publishImageToInstagramStory(
     throw new Error("Generate or attach a 9:16 promo story image before publishing to IG Stories.");
   }
 
-  const publicImageUrl = resolvePublicVideoUrl(imageUrl);
-  if (publicImageUrl.includes("localhost") || publicImageUrl.includes("127.0.0.1")) {
-    throw new Error(
-      "Instagram Graph API requires a public HTTPS URL to fetch the Story image. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
-    );
-  }
+  const publicImageUrl = assertPublicMetaMediaUrl(
+    imageUrl,
+    "Instagram Graph API requires a public HTTPS URL to fetch the Story image. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
+  );
 
   const igUserId = connection.externalAccountId.trim();
   const accessToken = await ensureFreshMetaToken(connection);
 
-  const createParams = buildInstagramStoryCreateParams({
-    publicImageUrl,
-    accessToken,
-  });
-
-  const createRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: createParams.toString(),
-    },
+  const createParams = buildInstagramStoryCreateParams({ publicImageUrl, accessToken });
+  const creationId = await createMetaMediaContainer(
+    igUserId,
+    createParams,
+    "Instagram Story container",
   );
-
-  const createJson = (await createRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-
-  if (!createRes.ok || !createJson.id) {
-    throw new Error(
-      createJson.error?.message || `Instagram Story container creation failed (${createRes.status})`,
-    );
-  }
-
-  const creationId = createJson.id;
-
-  // Poll container status until FINISHED (images typically finish in 1-2s)
-  let isReady = false;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    await new Promise((r) => setTimeout(r, 1500));
-    const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
-      {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      },
-    );
-    const statusJson = (await statusRes.json()) as {
-      status_code?: string;
-      status?: string;
-    };
-    if (statusJson.status_code === "FINISHED") {
-      isReady = true;
-      break;
-    }
-    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
-      throw new Error(
-        `Instagram Story processing failed: ${statusJson.status || statusJson.status_code}`,
-      );
-    }
-  }
-
-  if (!isReady) {
-    throw new Error("Instagram Story container is still processing. Retry in a few seconds.");
-  }
-
-  const publishParams = new URLSearchParams({
-    creation_id: creationId,
-    access_token: accessToken,
+  await pollMetaContainerUntilReady(creationId, accessToken, {
+    pollIntervalMs: 1500,
+    maxAttempts: 10,
+    label: "Instagram Story",
+    retryMessage: "Instagram Story container is still processing. Retry in a few seconds.",
   });
-
-  const publishRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: publishParams.toString(),
-    },
-  );
-
-  const publishJson = (await publishRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-
-  if (!publishRes.ok || !publishJson.id) {
-    throw new Error(
-      publishJson.error?.message || `Instagram Story media_publish failed (${publishRes.status})`,
-    );
-  }
+  const mediaId = await publishMetaContainer(igUserId, creationId, accessToken, "Instagram Story");
 
   return {
     status: "published",
-    externalPostId: publishJson.id,
+    externalPostId: mediaId,
     externalUrl: "https://www.instagram.com/",
     updatedAt: new Date().toISOString(),
   };
@@ -669,12 +615,10 @@ export async function publishVideoToInstagramStory(
     throw new Error("Attach a 9:16 video (.mp4) before publishing a Video Story to Instagram.");
   }
 
-  const publicVideoUrl = resolvePublicVideoUrl(videoUrl);
-  if (publicVideoUrl.includes("localhost") || publicVideoUrl.includes("127.0.0.1")) {
-    throw new Error(
-      "Instagram Graph API requires a public HTTPS URL to fetch the Story video. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
-    );
-  }
+  const publicVideoUrl = assertPublicMetaMediaUrl(
+    videoUrl,
+    "Instagram Graph API requires a public HTTPS URL to fetch the Story video. Set PUBLIC_APP_URL or BETTER_AUTH_URL to your public domain.",
+  );
 
   const igUserId = connection.externalAccountId.trim();
   const accessToken = await ensureFreshMetaToken(connection);
@@ -684,76 +628,27 @@ export async function publishVideoToInstagramStory(
     access_token: accessToken,
   });
 
-  const createRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: createParams.toString(),
-    },
+  const creationId = await createMetaMediaContainer(
+    igUserId,
+    createParams,
+    "Instagram Video Story container",
   );
-  const createJson = (await createRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-  if (!createRes.ok || !createJson.id) {
-    throw new Error(
-      createJson.error?.message ||
-        `Instagram Video Story container creation failed (${createRes.status})`,
-    );
-  }
-
-  const creationId = createJson.id;
-  const pollIntervalMs = options?.pollIntervalMs ?? 3000;
-  const maxAttempts = options?.maxAttempts ?? 15;
-  let isReady = false;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (pollIntervalMs > 0) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
-    }
-    const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(creationId)}?fields=status_code,status`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-    );
-    const statusJson = (await statusRes.json()) as { status_code?: string; status?: string };
-    if (statusJson.status_code === "FINISHED") {
-      isReady = true;
-      break;
-    }
-    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
-      throw new Error(
-        `Instagram Video Story processing failed: ${statusJson.status || statusJson.status_code}`,
-      );
-    }
-  }
-  if (!isReady) {
-    throw new Error("Instagram Video Story container is still processing. Retry shortly.");
-  }
-
-  const publishRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        creation_id: creationId,
-        access_token: accessToken,
-      }).toString(),
-    },
+  await pollMetaContainerUntilReady(creationId, accessToken, {
+    pollIntervalMs: options?.pollIntervalMs ?? 3000,
+    maxAttempts: options?.maxAttempts ?? 15,
+    label: "Instagram Video Story",
+    retryMessage: "Instagram Video Story container is still processing. Retry shortly.",
+  });
+  const mediaId = await publishMetaContainer(
+    igUserId,
+    creationId,
+    accessToken,
+    "Instagram Video Story",
   );
-  const publishJson = (await publishRes.json()) as {
-    id?: string;
-    error?: { message?: string };
-  };
-  if (!publishRes.ok || !publishJson.id) {
-    throw new Error(
-      publishJson.error?.message || `Instagram Video Story media_publish failed (${publishRes.status})`,
-    );
-  }
 
   return {
     status: "published",
-    externalPostId: publishJson.id,
+    externalPostId: mediaId,
     externalUrl: "https://www.instagram.com/",
     updatedAt: new Date().toISOString(),
   };
@@ -778,40 +673,31 @@ export async function publishCarouselToInstagram(
 
   const igUserId = params.connection.externalAccountId.trim();
   const accessToken = await ensureFreshMetaToken(params.connection);
-  const childIds: string[] = [];
 
-  for (const item of params.items) {
-    const publicUrl = resolvePublicVideoUrl(item.url);
-    if (publicUrl.includes("localhost") || publicUrl.includes("127.0.0.1")) {
-      throw new Error("Instagram Carousel requires public HTTPS URLs for all media items.");
-    }
-    const childParams = new URLSearchParams({
-      is_carousel_item: "true",
-      access_token: accessToken,
-    });
-    if (item.kind === "video") {
-      childParams.set("media_type", "VIDEO");
-      childParams.set("video_url", publicUrl);
-    } else {
-      childParams.set("image_url", publicUrl);
-    }
+  // Validate all URLs upfront, then create child containers concurrently (preserving slide order)
+  const resolvedItems = params.items.map((item) => ({
+    kind: item.kind,
+    publicUrl: assertPublicMetaMediaUrl(
+      item.url,
+      "Instagram Carousel requires public HTTPS URLs for all media items.",
+    ),
+  }));
 
-    const childRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: childParams.toString(),
-      },
-    );
-    const childJson = (await childRes.json()) as { id?: string; error?: { message?: string } };
-    if (!childRes.ok || !childJson.id) {
-      throw new Error(
-        childJson.error?.message || `Instagram Carousel child creation failed (${childRes.status})`,
-      );
-    }
-    childIds.push(childJson.id);
-  }
+  const childIds = await Promise.all(
+    resolvedItems.map((item) => {
+      const childParams = new URLSearchParams({
+        is_carousel_item: "true",
+        access_token: accessToken,
+      });
+      if (item.kind === "video") {
+        childParams.set("media_type", "VIDEO");
+        childParams.set("video_url", item.publicUrl);
+      } else {
+        childParams.set("image_url", item.publicUrl);
+      }
+      return createMetaMediaContainer(igUserId, childParams, "Instagram Carousel child");
+    }),
+  );
 
   const parentParams = new URLSearchParams({
     media_type: "CAROUSEL",
@@ -819,80 +705,28 @@ export async function publishCarouselToInstagram(
     caption: params.caption,
     access_token: accessToken,
   });
-  const parentRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: parentParams.toString(),
-    },
+  const parentId = await createMetaMediaContainer(
+    igUserId,
+    parentParams,
+    "Instagram Carousel container",
   );
-  const parentJson = (await parentRes.json()) as { id?: string; error?: { message?: string } };
-  if (!parentRes.ok || !parentJson.id) {
-    throw new Error(
-      parentJson.error?.message || `Instagram Carousel container failed (${parentRes.status})`,
-    );
-  }
-
-  const pollIntervalMs = options?.pollIntervalMs ?? 2000;
-  const maxAttempts = options?.maxAttempts ?? 15;
-  let isReady = false;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    if (pollIntervalMs > 0) {
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
-    }
-    const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(parentJson.id)}?fields=status_code,status`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-    );
-    const statusJson = (await statusRes.json()) as { status_code?: string; status?: string };
-    if (statusJson.status_code === "FINISHED") {
-      isReady = true;
-      break;
-    }
-    if (statusJson.status_code === "ERROR" || statusJson.status_code === "EXPIRED") {
-      throw new Error(
-        `Instagram Carousel processing failed: ${statusJson.status || statusJson.status_code}`,
-      );
-    }
-  }
-  if (!isReady) {
-    throw new Error("Instagram Carousel container is still processing. Retry shortly.");
-  }
-
-  const publishRes = await fetch(
-    `https://graph.facebook.com/v21.0/${encodeURIComponent(igUserId)}/media_publish`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        creation_id: parentJson.id,
-        access_token: accessToken,
-      }).toString(),
-    },
+  await pollMetaContainerUntilReady(parentId, accessToken, {
+    pollIntervalMs: options?.pollIntervalMs ?? 2000,
+    maxAttempts: options?.maxAttempts ?? 15,
+    label: "Instagram Carousel",
+    retryMessage: "Instagram Carousel container is still processing. Retry shortly.",
+  });
+  const mediaId = await publishMetaContainer(
+    igUserId,
+    parentId,
+    accessToken,
+    "Instagram Carousel",
   );
-  const publishJson = (await publishRes.json()) as { id?: string; error?: { message?: string } };
-  if (!publishRes.ok || !publishJson.id) {
-    throw new Error(
-      publishJson.error?.message || `Instagram Carousel publish failed (${publishRes.status})`,
-    );
-  }
-
-  let permalink = "https://www.instagram.com/";
-  try {
-    const permRes = await fetch(
-      `https://graph.facebook.com/v21.0/${encodeURIComponent(publishJson.id)}?fields=permalink`,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-    );
-    const permJson = (await permRes.json()) as { permalink?: string };
-    if (permJson.permalink) permalink = permJson.permalink;
-  } catch {
-    // Keep fallback URL
-  }
+  const permalink = await fetchMetaPermalink(mediaId, accessToken);
 
   return {
     status: "published",
-    externalPostId: publishJson.id,
+    externalPostId: mediaId,
     externalUrl: permalink,
     updatedAt: new Date().toISOString(),
   };
@@ -1326,13 +1160,16 @@ export async function pollTikTokPublishStatus(
 async function publishToTikTok(
   post: SocialPostRecord,
   connection: SocialConnectionRecord,
+  getVideoBytes?: () => Promise<Uint8Array>,
 ): Promise<PlatformDeliveryState> {
   if (!post.videoUrl) {
     throw new Error("Attach a video (.mp4) before publishing to TikTok.");
   }
 
-  const accessToken = await ensureFreshTikTokToken(connection);
-  const videoBytes = await loadVideoBuffer(post.videoUrl);
+  const [accessToken, videoBytes] = await Promise.all([
+    ensureFreshTikTokToken(connection),
+    getVideoBytes ? getVideoBytes() : loadVideoBuffer(post.videoUrl),
+  ]);
   const videoSize = videoBytes.byteLength;
 
   if (videoSize === 0) {
@@ -1593,13 +1430,16 @@ export async function ensureFreshYouTubeToken(
 async function publishToYouTubeShorts(
   post: SocialPostRecord,
   connection: SocialConnectionRecord,
+  getVideoBytes?: () => Promise<Uint8Array>,
 ): Promise<PlatformDeliveryState> {
   if (!post.videoUrl) {
     throw new Error("Attach a video (.mp4) before publishing to YouTube Shorts.");
   }
 
-  let accessToken = await ensureFreshYouTubeToken(connection);
-  const videoBytes = await loadVideoBuffer(post.videoUrl);
+  let [accessToken, videoBytes] = await Promise.all([
+    ensureFreshYouTubeToken(connection),
+    getVideoBytes ? getVideoBytes() : loadVideoBuffer(post.videoUrl),
+  ]);
   const videoSize = videoBytes.byteLength;
 
   const ytCopy = assemblePlatformPostCopy(post, "youtube_shorts");
@@ -1714,14 +1554,28 @@ export async function publishSocialPostToPlatforms(
       .where(and(eq(socialPosts.id, postId), eq(socialPosts.userId, userId)))
       .limit(1),
     db.select().from(socialConnections).where(eq(socialConnections.userId, userId)),
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)),
   ]);
 
   const post = postRows[0];
   if (!post) {
     throw new Error("Post not found");
   }
-  const profile = profileRows[0] ?? null;
+  const profile =
+    (post.workspaceId
+      ? profileRows.find((p) => p.workspaceId === post.workspaceId)
+      : undefined) ??
+    profileRows[0] ??
+    null;
+
+  // Lazy shared buffer loader so parallel TikTok + YouTube Shorts uploads only read/download the MP4 once
+  let sharedVideoBytesPromise: Promise<Uint8Array> | null = null;
+  const getSharedVideoBytes = () => {
+    if (!sharedVideoBytesPromise) {
+      sharedVideoBytesPromise = loadVideoBuffer(post.videoUrl!);
+    }
+    return sharedVideoBytesPromise;
+  };
 
   const trackRows = post.catalogItemId
     ? await db
@@ -1827,9 +1681,9 @@ export async function publishSocialPostToPlatforms(
             deliveries[platform] = await publishImageToInstagramStory(storyImage, conn);
           }
         } else if (platform === "tiktok") {
-          deliveries[platform] = await publishToTikTok(post, conn);
+          deliveries[platform] = await publishToTikTok(post, conn, getSharedVideoBytes);
         } else if (platform === "youtube_shorts") {
-          const res = await publishToYouTubeShorts(post, conn);
+          const res = await publishToYouTubeShorts(post, conn, getSharedVideoBytes);
           if (shouldPostFirstComment && res.externalPostId && firstCommentMessage) {
             const freshToken = await ensureFreshYouTubeToken(conn);
             const commentRes = await postYouTubeFirstComment({

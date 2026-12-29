@@ -44,6 +44,7 @@ import { Switch } from "@lilsbd/ui/components/switch";
 import type {
   ArtistCatalogItemRecord,
   ArtistProfileRecord,
+  AutoReplenishMode,
   BackgroundJobRecord,
   ColorGradePreset,
   ContentMode,
@@ -95,6 +96,7 @@ import {
   type SafeSocialConnection,
   type SettingsSection,
   type StorageStatsSummary,
+  stringSetsEqual,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
 import { MediaStoragePanel } from "./media-storage-panel";
@@ -185,6 +187,16 @@ const HASHTAG_PLATFORM_LABELS: Record<"all" | "instagram" | "tiktok" | "youtube_
   youtube_shorts: "YouTube Shorts",
 };
 
+const PREVIEW_WEEKDAY_MAP: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
 function computeNextCadenceSlotPreview(
   cadenceDays: number[],
   cadenceTime: string,
@@ -196,37 +208,39 @@ function computeNextCadenceSlotPreview(
   const targetMin = Math.max(0, Math.min(59, Number(mRaw) || 0));
   const tz = getStudioTimeZone(timeZone);
   const now = new Date();
-  const weekdayMap: Record<string, number> = {
-    Sun: 0,
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-  };
+  const allowedDays = new Set(cadenceDays);
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    weekday: "short",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
 
   for (let offset = 0; offset < 14; offset++) {
     const probe = new Date(now.getTime() + offset * 86_400_000);
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone: tz,
-      weekday: "short",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(probe);
-    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-    const dayNum = weekdayMap[get("weekday")] ?? -1;
-    if (!cadenceDays.includes(dayNum)) continue;
-    const nowHour = Number(get("hour")) % 24;
-    const nowMin = Number(get("minute"));
-    if (offset === 0 && (nowHour > targetHour || (nowHour === targetHour && nowMin >= targetMin))) {
+    const parts = fmt.formatToParts(probe);
+    let weekday = "";
+    let month = "";
+    let day = "";
+    let hour = 0;
+    let minute = 0;
+    for (const p of parts) {
+      if (p.type === "weekday") weekday = p.value;
+      else if (p.type === "month") month = p.value;
+      else if (p.type === "day") day = p.value;
+      else if (p.type === "hour") hour = Number(p.value) % 24;
+      else if (p.type === "minute") minute = Number(p.value);
+    }
+    const dayNum = PREVIEW_WEEKDAY_MAP[weekday] ?? -1;
+    if (!allowedDays.has(dayNum)) continue;
+    if (offset === 0 && (hour > targetHour || (hour === targetHour && minute >= targetMin))) {
       continue;
     }
-    return `${get("weekday")} ${get("month")}/${get("day")} at ${String(targetHour).padStart(2, "0")}:${String(targetMin).padStart(2, "0")} (${tz})`;
+    return `${weekday} ${month}/${day} at ${String(targetHour).padStart(2, "0")}:${String(targetMin).padStart(2, "0")} (${tz})`;
   }
   return formatStudioDateTime(now, tz);
 }
@@ -293,6 +307,16 @@ export function TracksSettingsTab({
   const [avoidConsecutiveTrack, setAvoidConsecutiveTrack] = useState(
     profile.avoidConsecutiveTrack ?? true,
   );
+  const [smartSlotsEnabled, setSmartSlotsEnabled] = useState(profile.smartSlotsEnabled ?? false);
+  const [autoReplenishEnabled, setAutoReplenishEnabled] = useState(
+    profile.autoReplenishEnabled ?? false,
+  );
+  const [autoReplenishMinRunwayDays, setAutoReplenishMinRunwayDays] = useState(
+    String(profile.autoReplenishMinRunwayDays ?? 5),
+  );
+  const [autoReplenishMode, setAutoReplenishMode] = useState<AutoReplenishMode>(
+    profile.autoReplenishMode === "autopilot_queue" ? "autopilot_queue" : "review_inbox",
+  );
   const [defaultContentMode, setDefaultContentMode] = useState<ContentMode>(
     profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music",
   );
@@ -336,6 +360,12 @@ export function TracksSettingsTab({
     setCadenceTime(nextProfile.cadenceTime || "18:00");
     setTargetPlatforms(getProfilePublishablePlatforms(nextProfile));
     setAvoidConsecutiveTrack(nextProfile.avoidConsecutiveTrack ?? true);
+    setSmartSlotsEnabled(nextProfile.smartSlotsEnabled ?? false);
+    setAutoReplenishEnabled(nextProfile.autoReplenishEnabled ?? false);
+    setAutoReplenishMinRunwayDays(String(nextProfile.autoReplenishMinRunwayDays ?? 5));
+    setAutoReplenishMode(
+      nextProfile.autoReplenishMode === "autopilot_queue" ? "autopilot_queue" : "review_inbox",
+    );
     setDefaultContentMode(
       nextProfile.defaultContentMode === "creator_brand" ? "creator_brand" : "music",
     );
@@ -384,11 +414,15 @@ export function TracksSettingsTab({
     primaryLanguage !== ((profile.primaryLanguage as "en" | "fr" | "bilingual") || "en") ||
     defaultBioLink !== profile.defaultBioLink ||
     timezone !== (profile.timezone || "UTC") ||
-    JSON.stringify([...cadenceDays].sort()) !== JSON.stringify([...initialCadenceDays].sort()) ||
-    JSON.stringify([...targetPlatforms].sort()) !==
-      JSON.stringify([...initialTargetPlatforms].sort()) ||
+    !stringSetsEqual(cadenceDays.map(String), initialCadenceDays.map(String)) ||
+    !stringSetsEqual(targetPlatforms, initialTargetPlatforms) ||
     cadenceTime !== (profile.cadenceTime || "18:00") ||
     avoidConsecutiveTrack !== (profile.avoidConsecutiveTrack ?? true) ||
+    smartSlotsEnabled !== (profile.smartSlotsEnabled ?? false) ||
+    autoReplenishEnabled !== (profile.autoReplenishEnabled ?? false) ||
+    autoReplenishMinRunwayDays !== String(profile.autoReplenishMinRunwayDays ?? 5) ||
+    autoReplenishMode !==
+      (profile.autoReplenishMode === "autopilot_queue" ? "autopilot_queue" : "review_inbox") ||
     defaultContentMode !==
       (profile.defaultContentMode === "creator_brand" ? "creator_brand" : "music") ||
     fullAutopilot !== (profile.fullAutopilot ?? false) ||
@@ -622,6 +656,10 @@ export function TracksSettingsTab({
       7,
       Math.min(3650, Math.round(Number(renderedRetentionDays) || 90)),
     );
+    const parsedMinRunwayDays = Math.max(
+      1,
+      Math.min(30, Math.round(Number(autoReplenishMinRunwayDays) || 5)),
+    );
     const maxPlanCapGb = entitlements?.maxStorageCapGb ?? 500;
     const parsedCapGb = Math.max(1, Math.min(maxPlanCapGb, Math.round(Number(storageCapGb) || 2)));
     const normalizedStage = stageName.trim() || "Artist";
@@ -653,6 +691,10 @@ export function TracksSettingsTab({
           cadenceDays,
           cadenceTime,
           avoidConsecutiveTrack,
+          smartSlotsEnabled,
+          autoReplenishEnabled,
+          autoReplenishMinRunwayDays: parsedMinRunwayDays,
+          autoReplenishMode,
           fullAutopilot,
           alwaysPreviewSync,
           defaultEditPreset,
@@ -674,6 +716,7 @@ export function TracksSettingsTab({
       setBrandVoice(normalizedVoice);
       setDefaultBioLink(normalizedBioLink);
       setAudioHeadroomDb(String(clampedHeadroom));
+      setAutoReplenishMinRunwayDays(String(parsedMinRunwayDays));
       setRawRetentionDays(String(parsedRawDays));
       setRenderedRetentionDays(String(parsedRenderedDays));
       setStorageCapGb(String(parsedCapGb));
@@ -1732,7 +1775,7 @@ export function TracksSettingsTab({
                       className="h-9 w-full border border-border/80 bg-background/85 px-3 text-xs text-foreground focus-visible:border-violet-400 focus-visible:outline-none"
                     />
                     <p className="text-xs text-muted-foreground">
-                      Preserves uptempo loudness without -14 LUFS flattening.
+                      Preserves master loudness without -14 LUFS flattening.
                     </p>
                   </div>
 
@@ -1872,6 +1915,98 @@ export function TracksSettingsTab({
                       onCheckedChange={setAvoidConsecutiveTrack}
                     />
                   </label>
+
+                  <label
+                    htmlFor={`${idPrefix}-smart-slots`}
+                    className="flex cursor-pointer items-center justify-between gap-4 p-3.5"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-foreground">
+                        Smart Best-Time Slots
+                      </p>
+                      <p className="text-xs text-muted-foreground">
+                        Automatically prioritize data-proven peak posting windows once 8+ posts are
+                        tracked in Analytics.
+                      </p>
+                    </div>
+                    <Switch
+                      id={`${idPrefix}-smart-slots`}
+                      checked={smartSlotsEnabled}
+                      onCheckedChange={setSmartSlotsEnabled}
+                    />
+                  </label>
+
+                  <div className="space-y-3 p-3.5">
+                    <label
+                      htmlFor={`${idPrefix}-auto-replenish`}
+                      className="flex cursor-pointer items-center justify-between gap-4"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-semibold text-foreground">
+                          Auto-Replenish Queue Runway
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          When scheduled runway dips below your threshold, automatically render fresh
+                          anti-repeat B-Roll Vault cuts so channels never go silent.
+                        </p>
+                      </div>
+                      <Switch
+                        id={`${idPrefix}-auto-replenish`}
+                        checked={autoReplenishEnabled}
+                        onCheckedChange={setAutoReplenishEnabled}
+                      />
+                    </label>
+
+                    {autoReplenishEnabled ? (
+                      <div className="grid gap-3 border-t border-border/50 pt-3 sm:grid-cols-2">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`${idPrefix}-replenish-runway`}
+                            className="block text-[11px] font-medium text-muted-foreground"
+                          >
+                            Minimum Runway Threshold (days)
+                          </label>
+                          <input
+                            id={`${idPrefix}-replenish-runway`}
+                            type="number"
+                            min={1}
+                            max={30}
+                            value={autoReplenishMinRunwayDays}
+                            onChange={(e) => setAutoReplenishMinRunwayDays(e.target.value)}
+                            className="h-9 w-full rounded-[4px] border border-border/80 bg-well px-3 font-mono text-xs text-foreground tabular-nums focus-visible:border-violet-400 focus-visible:outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`${idPrefix}-replenish-mode`}
+                            className="block text-[11px] font-medium text-muted-foreground"
+                          >
+                            Replenished Draft Destination
+                          </label>
+                          <StudioSelect
+                            id={`${idPrefix}-replenish-mode`}
+                            value={autoReplenishMode}
+                            onChange={(e) =>
+                              setAutoReplenishMode(e.target.value as AutoReplenishMode)
+                            }
+                          >
+                            <option value="review_inbox">
+                              Stage in Review Inbox (Recommended)
+                            </option>
+                            <option
+                              value="autopilot_queue"
+                              disabled={entitlements ? !entitlements.allowFullAutopilot : false}
+                            >
+                              Auto-Queue to Autopilot
+                              {entitlements && !entitlements.allowFullAutopilot
+                                ? " (Creator Pro+)"
+                                : ""}
+                            </option>
+                          </StudioSelect>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
 
                   <label
                     htmlFor={`${idPrefix}-burn-hook-default`}

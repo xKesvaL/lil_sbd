@@ -305,24 +305,64 @@ export type SettingsSection =
   | "developers"
   | "compliance"
   | "system";
-export type ReleasesSection = "tracks" | "rollouts" | "stories" | "links";
+export type ReleasesSection = "tracks" | "rollouts" | "stories" | "links" | "promos";
+
+const VALIDATED_TZ_CACHE = new Map<string, string>();
+const FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
+let cachedBrowserTimeZone: string | null = null;
+
+const UTC_DATE_KEY_LONG_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "UTC",
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+
+const UTC_MONTH_DAY_FMT = new Intl.DateTimeFormat("en-US", {
+  timeZone: "UTC",
+  month: "short",
+  day: "numeric",
+});
+
+function getCachedIntlFormatter(
+  preset: string,
+  locale: string,
+  tz: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const key = `${preset}:${tz}`;
+  const existing = FORMATTER_CACHE.get(key);
+  if (existing) return existing;
+  const fmt = new Intl.DateTimeFormat(locale, { timeZone: tz, ...options });
+  if (FORMATTER_CACHE.size >= 128) FORMATTER_CACHE.clear();
+  FORMATTER_CACHE.set(key, fmt);
+  return fmt;
+}
 
 export function getStudioTimeZone(timeZone?: string | null): string {
   const tz = (timeZone || "Europe/Paris").trim();
+  const cached = VALIDATED_TZ_CACHE.get(tz);
+  if (cached) return cached;
+  let resolved = tz;
   try {
     Intl.DateTimeFormat(undefined, { timeZone: tz });
-    return tz;
   } catch {
-    return "Europe/Paris";
+    resolved = "Europe/Paris";
   }
+  if (VALIDATED_TZ_CACHE.size >= 128) VALIDATED_TZ_CACHE.clear();
+  VALIDATED_TZ_CACHE.set(tz, resolved);
+  return resolved;
 }
 
 export function getBrowserTimeZone(): string {
+  if (cachedBrowserTimeZone) return cachedBrowserTimeZone;
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    cachedBrowserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   } catch {
-    return "UTC";
+    cachedBrowserTimeZone = "UTC";
   }
+  return cachedBrowserTimeZone;
 }
 
 export function isBrowserTimezoneDifferent(studioTz?: string | null): boolean {
@@ -337,8 +377,7 @@ export function getStudioDateKey(dateLike?: Date | string | null, timeZone?: str
   if (Number.isNaN(d.getTime())) return "";
   const tz = getStudioTimeZone(timeZone);
   try {
-    return new Intl.DateTimeFormat("en-CA", {
-      timeZone: tz,
+    return getCachedIntlFormatter("dateKey", "en-CA", tz, {
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -356,8 +395,7 @@ export function formatStudioDateTime(
   const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
   if (Number.isNaN(d.getTime())) return "Unscheduled";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+  return getCachedIntlFormatter("dateTime", "en-US", tz, {
     weekday: "short",
     month: "short",
     day: "numeric",
@@ -377,11 +415,24 @@ export function formatStudioDateShort(
       : new Date(dateLike);
   if (Number.isNaN(d.getTime())) return "TBD";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+  return getCachedIntlFormatter("dateShort", "en-US", tz, {
     month: "short",
     day: "numeric",
     year: "numeric",
+  }).format(d);
+}
+
+export function formatStudioMonthDay(
+  dateLike?: Date | string | null,
+  timeZone?: string | null,
+): string {
+  if (!dateLike) return "";
+  const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
+  if (Number.isNaN(d.getTime())) return "";
+  const tz = getStudioTimeZone(timeZone);
+  return getCachedIntlFormatter("monthDay", "en-US", tz, {
+    month: "short",
+    day: "numeric",
   }).format(d);
 }
 
@@ -393,8 +444,7 @@ export function formatStudioTime(
   const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
   if (Number.isNaN(d.getTime())) return "";
   const tz = getStudioTimeZone(timeZone);
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+  return getCachedIntlFormatter("time", "en-US", tz, {
     hour: "2-digit",
     minute: "2-digit",
   }).format(d);
@@ -408,8 +458,7 @@ export function formatStudioInputDateTime(
   const d = typeof dateLike === "string" ? new Date(dateLike) : dateLike;
   if (Number.isNaN(d.getTime())) return "";
   const tz = getStudioTimeZone(timeZone);
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: tz,
+  const parts = getCachedIntlFormatter("inputDateTime", "en-GB", tz, {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -417,9 +466,19 @@ export function formatStudioInputDateTime(
     minute: "2-digit",
     hour12: false,
   }).formatToParts(d);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  const hour = get("hour") === "24" ? "00" : get("hour");
-  return `${get("year")}-${get("month")}-${get("day")}T${hour}:${get("minute")}`;
+  let year = "0000";
+  let month = "01";
+  let day = "01";
+  let hour = "00";
+  let minute = "00";
+  for (const p of parts) {
+    if (p.type === "year") year = p.value;
+    else if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "hour") hour = p.value === "24" ? "00" : p.value;
+    else if (p.type === "minute") minute = p.value;
+  }
+  return `${year}-${month}-${day}T${hour}:${minute}`;
 }
 
 export function parseStudioDateTimeLocalToIso(
@@ -430,6 +489,14 @@ export function parseStudioDateTimeLocalToIso(
   if (!match) return null;
   const [, yStr, mStr, dStr, hStr, minStr] = match;
   const tz = getStudioTimeZone(timeZone);
+  const fmt = getCachedIntlFormatter("inputDateTime", "en-GB", tz, {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
   const desiredUtcMs = Date.UTC(
     Number(yStr),
     Number(mStr) - 1,
@@ -441,18 +508,22 @@ export function parseStudioDateTimeLocalToIso(
   // Iteratively resolve offset in target timezone
   let guess = desiredUtcMs;
   for (let i = 0; i < 3; i++) {
-    const parts = new Intl.DateTimeFormat("en-GB", {
-      timeZone: tz,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).formatToParts(new Date(guess));
-    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
-    const hr = get("hour") === 24 ? 0 : get("hour");
-    const renderedMs = Date.UTC(get("year"), get("month") - 1, get("day"), hr, get("minute"), 0);
+    const parts = fmt.formatToParts(new Date(guess));
+    let y = 0;
+    let m = 1;
+    let d = 1;
+    let hr = 0;
+    let min = 0;
+    for (const p of parts) {
+      if (p.type === "year") y = Number(p.value);
+      else if (p.type === "month") m = Number(p.value);
+      else if (p.type === "day") d = Number(p.value);
+      else if (p.type === "hour") {
+        const h = Number(p.value);
+        hr = h === 24 ? 0 : h;
+      } else if (p.type === "minute") min = Number(p.value);
+    }
+    const renderedMs = Date.UTC(y, m - 1, d, hr, min, 0);
     const diff = desiredUtcMs - renderedMs;
     if (diff === 0) break;
     guess += diff;
@@ -494,20 +565,67 @@ export function formatStudioDateKeyLong(dateKey?: string | null): string {
   if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey.trim())) return "Select date";
   const dt = new Date(`${dateKey.trim()}T12:00:00.000Z`);
   if (Number.isNaN(dt.getTime())) return "Select date";
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "UTC",
-    weekday: "short",
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(dt);
+  return UTC_DATE_KEY_LONG_FMT.format(dt);
+}
+
+export function formatDurationSec(
+  sec?: number | null,
+  options?: { floor?: boolean; allowNegative?: boolean },
+): string {
+  if (sec === null || sec === undefined || Number.isNaN(sec)) return "0:00";
+  const raw = options?.floor ? Math.floor(sec) : Math.round(sec);
+  const sign = options?.allowNegative && raw < 0 ? "-" : "";
+  const s = options?.allowNegative ? Math.abs(raw) : Math.max(0, raw);
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${sign}${m}:${String(rem).padStart(2, "0")}`;
+}
+
+export function formatCompactNumber(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
+}
+
+export function stringSetsEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  const setA = new Set(a);
+  if (setA.size !== new Set(b).size) return false;
+  for (const item of b) {
+    if (!setA.has(item)) return false;
+  }
+  return true;
+}
+
+export function downsampleWaveformEnvelope(envelope: number[], targetBars = 72): number[] {
+  if (envelope.length === 0) return Array.from({ length: targetBars }, () => 0.15);
+  if (envelope.length <= targetBars) return envelope;
+  const out: number[] = [];
+  const step = envelope.length / targetBars;
+  for (let i = 0; i < targetBars; i++) {
+    const start = Math.floor(i * step);
+    const end = Math.max(start + 1, Math.floor((i + 1) * step));
+    let peak = 0;
+    for (let j = start; j < end && j < envelope.length; j++) {
+      if (envelope[j]! > peak) peak = envelope[j]!;
+    }
+    out.push(peak);
+  }
+  return out;
 }
 
 export const JOB_TYPE_LABELS: Record<string, string> = {
   render_video: "Video Render",
+  render_visualizer: "Audio Visualizer",
+  render_creator_video: "Creator Retention Edit",
   analyze_track: "Audio Analysis",
   publish_post: "Auto-Publish",
   media_cleanup: "Media Cleanup",
+  cleanup_media: "Media Cleanup",
+  sync_analytics: "Analytics Sync",
+  auto_replenish: "Auto-Replenish",
 };
 
 export function formatRelativeTime(dateLike?: Date | string | null): string {
@@ -522,11 +640,7 @@ export function formatRelativeTime(dateLike?: Date | string | null): string {
   if (diffHr < 24) return `${diffHr}h ago`;
   const diffDays = Math.round(diffHr / 24);
   if (diffDays < 7) return `${diffDays}d ago`;
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "UTC",
-    month: "short",
-    day: "numeric",
-  }).format(d);
+  return UTC_MONTH_DAY_FMT.format(d);
 }
 
 export const COLOR_GRADE_META: Record<

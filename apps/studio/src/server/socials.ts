@@ -1,16 +1,26 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import {
+  applyOptimalCadenceInputSchema,
   applyWeeklyAiSyncInputSchema,
   approveReviewPostInputSchema,
+  autoFillCampaignPostsInputSchema,
   createAutoEditPostInputSchema,
   createAutopilotDraftInputSchema,
   createContentPackInputSchema,
   createGrowthExperimentInputSchema,
+  createHookVariantPackInputSchema,
+  createPromoKitInputSchema,
+  createVisualizerPostInputSchema,
+  getPublicPromoKitInputSchema,
+  importTrackLinksInputSchema,
   previewSyncRawClipsInputSchema,
   recordManualPostMetricsInputSchema,
+  renderCreatorVideoInputSchema,
   rerenderPostInputSchema,
+  revokePromoKitInputSchema,
   setPostCoverFrameInputSchema,
+  submitPublicPromoKitFeedbackInputSchema,
   updateArtistProfileInputSchema,
   updateDirectorConfigInputSchema,
   updateFeatureIdeaStatusInputSchema,
@@ -124,6 +134,13 @@ export const updateArtistProfileServerFn = createServerFn({ method: "POST" })
     });
   });
 
+export const applyOptimalCadenceServerFn = createServerFn({ method: "POST" })
+  .validator(applyOptimalCadenceInputSchema)
+  .handler(async ({ data }) => {
+    const { applyOptimalCadenceImpl } = await import("./socials.server");
+    return applyOptimalCadenceImpl(data);
+  });
+
 export const testDiscordWebhookServerFn = createServerFn({ method: "POST" })
   .validator(
     z.object({
@@ -213,6 +230,37 @@ export const createContentPackServerFn = createServerFn({ method: "POST" })
       ...data,
       platforms: data.platforms as PublishablePlatform[] | undefined,
     });
+  });
+
+export const createVisualizerPostServerFn = createServerFn({ method: "POST" })
+  .validator(createVisualizerPostInputSchema)
+  .handler(async ({ data }) => {
+    const { createVisualizerPostImpl } = await import("./socials.server");
+    return createVisualizerPostImpl({
+      ...data,
+      platforms: data.platforms as PublishablePlatform[] | undefined,
+    });
+  });
+
+export const autoFillCampaignPostsServerFn = createServerFn({ method: "POST" })
+  .validator(autoFillCampaignPostsInputSchema)
+  .handler(async ({ data }) => {
+    const { autoFillCampaignPostsImpl } = await import("./socials.server");
+    return autoFillCampaignPostsImpl(data);
+  });
+
+export const renderCreatorVideoServerFn = createServerFn({ method: "POST" })
+  .validator(renderCreatorVideoInputSchema)
+  .handler(async ({ data }) => {
+    const { renderCreatorVideoImpl } = await import("./socials.server");
+    return renderCreatorVideoImpl(data);
+  });
+
+export const createHookVariantPackServerFn = createServerFn({ method: "POST" })
+  .validator(createHookVariantPackInputSchema)
+  .handler(async ({ data }) => {
+    const { createHookVariantPackImpl } = await import("./socials.server");
+    return createHookVariantPackImpl(data);
   });
 
 export const previewSyncRawClipsServerFn = createServerFn({ method: "POST" })
@@ -1165,3 +1213,42 @@ export const exportComplianceBundleServerFn = createServerFn({ method: "POST" })
     return exportComplianceBundleImpl();
   },
 );
+
+// ============================================================================
+// 13. Industry & Release Leverage — Track URL Auto-Import & DJ / Press Promo Kits
+// ============================================================================
+
+export const importTrackLinksServerFn = createServerFn({ method: "POST" })
+  .validator(importTrackLinksInputSchema)
+  .handler(async ({ data }) => {
+    const { importTrackLinksImpl } = await import("./socials.server");
+    return importTrackLinksImpl(data);
+  });
+
+export const createPromoKitServerFn = createServerFn({ method: "POST" })
+  .validator(createPromoKitInputSchema)
+  .handler(async ({ data }) => {
+    const { createPromoKitImpl } = await import("./socials.server");
+    return createPromoKitImpl(data);
+  });
+
+export const revokePromoKitServerFn = createServerFn({ method: "POST" })
+  .validator(revokePromoKitInputSchema)
+  .handler(async ({ data }) => {
+    const { revokePromoKitImpl } = await import("./socials.server");
+    return revokePromoKitImpl(data);
+  });
+
+export const getPublicPromoKitServerFn = createServerFn({ method: "GET" })
+  .validator(getPublicPromoKitInputSchema)
+  .handler(async ({ data }) => {
+    const { getPublicPromoKitImpl } = await import("./socials.server");
+    return getPublicPromoKitImpl(data);
+  });
+
+export const submitPublicPromoKitFeedbackServerFn = createServerFn({ method: "POST" })
+  .validator(submitPublicPromoKitFeedbackInputSchema)
+  .handler(async ({ data }) => {
+    const { submitPublicPromoKitFeedbackImpl } = await import("./socials.server");
+    return submitPublicPromoKitFeedbackImpl(data);
+  });

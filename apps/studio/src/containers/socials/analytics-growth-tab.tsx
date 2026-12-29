@@ -84,8 +84,9 @@ import {
   syncWorkspaceAnalyticsServerFn,
   updateDirectorConfigServerFn,
 } from "#/server/socials";
+import { BestTimeHeatmap } from "./best-time-heatmap";
 import { GrowthExperimentsPanel } from "./growth-experiments-panel";
-import { PLATFORM_META } from "./social-constants";
+import { formatCompactNumber, PLATFORM_META } from "./social-constants";
 import { ConfirmActionDialog, StudioSelect, StudioStamp, StudioSubNav } from "./studio-ui";
 import { WeeklyAiSyncDialog } from "./weekly-ai-sync-dialog";
 import { WeeklySyncBacklogPanel } from "./weekly-sync-backlog-panel";
@@ -122,13 +123,6 @@ const modeChartConfig = {
   },
 } satisfies ChartConfig;
 
-function formatCompactNumber(n: number): string {
-  if (!Number.isFinite(n)) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return String(Math.round(n));
-}
-
 export function AnalyticsGrowthTab({
   workspaceName,
   posts,
@@ -143,6 +137,14 @@ export function AnalyticsGrowthTab({
   const [weeklySyncOpen, setWeeklySyncOpen] = useState(false);
   const [blockTab, setBlockTab] = useState<BuildingBlockTab>("presets");
   const [unretiringKey, setUnretiringKey] = useState<string | null>(null);
+
+  const retiredVariantSet = useMemo(
+    () =>
+      new Set(
+        analytics.directorState.config.retiredVariants.map((r) => `${r.variable}:${r.value}`),
+      ),
+    [analytics.directorState.config.retiredVariants],
+  );
 
   // Log Metrics Dialog state
   const [logDialogOpen, setLogDialogOpen] = useState(false);
@@ -651,9 +653,7 @@ export function AnalyticsGrowthTab({
               <div className="space-y-1.5">
                 {directorState.guardrailAlerts.map((alert) => {
                   const key = `${alert.variable}:${alert.value}`;
-                  const isPersistedRetired = directorState.config.retiredVariants.some(
-                    (r) => r.variable === alert.variable && r.value === alert.value,
-                  );
+                  const isPersistedRetired = retiredVariantSet.has(key);
                   return (
                     <div
                       key={key}
@@ -704,6 +704,11 @@ export function AnalyticsGrowthTab({
         exploreRatioPct={directorState.exploreRatioPct}
         onRefresh={onRefresh}
       />
+
+      {/* 2B. Best Posting Times & Background Auto-Sync */}
+      {analytics.postingTimes ? (
+        <BestTimeHeatmap postingTimes={analytics.postingTimes} onRefresh={onRefresh} />
+      ) : null}
 
       {/* 3. Building Blocks Attribution (Hook Style, Pacing Preset, CTA, Mode) */}
       <section className="space-y-4 border-t border-border pt-6">

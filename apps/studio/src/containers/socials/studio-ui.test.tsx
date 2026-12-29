@@ -10,15 +10,23 @@ import type {
 import { UploadPipelinePanel } from "./upload-pipeline-panel";
 import type { BatchUploadController, BatchUploadSnapshot } from "#/lib/batch-upload-pipeline";
 import {
+  applyOptimalCadenceInputSchema,
   applyWeeklyAiSyncInputSchema,
   approveReviewPostInputSchema,
+  autoFillCampaignPostsInputSchema,
   createAutoEditPostInputSchema,
   createAutopilotDraftInputSchema,
   createContentPackInputSchema,
   createGrowthExperimentInputSchema,
+  createHookVariantPackInputSchema,
+  createPromoKitInputSchema,
+  createVisualizerPostInputSchema,
+  importTrackLinksInputSchema,
   previewSyncRawClipsInputSchema,
   recordManualPostMetricsInputSchema,
+  renderCreatorVideoInputSchema,
   rerenderPostInputSchema,
+  revokePromoKitInputSchema,
   updateArtistProfileInputSchema,
   updateDirectorConfigInputSchema,
   updateFeatureIdeaStatusInputSchema,
@@ -63,6 +71,71 @@ const mockRerenderPost = vi.fn(async (input: { data: unknown }) => {
 });
 const mockUpdateArtistProfile = vi.fn(async (input: { data: unknown }) => {
   updateArtistProfileInputSchema.parse(input.data);
+  return { ok: true };
+});
+const mockApplyOptimalCadence = vi.fn(async (input: { data: unknown }) => {
+  const parsed = applyOptimalCadenceInputSchema.parse(input.data);
+  return { ok: true, cadenceDays: parsed.cadenceDays, cadenceTime: parsed.cadenceTime };
+});
+const mockCreateVisualizerPost = vi.fn(async (input: { data: unknown }) => {
+  createVisualizerPostInputSchema.parse(input.data);
+  return { postId: "vis-post-1", jobId: "job-vis-1", scheduledFor: new Date().toISOString() };
+});
+const mockAutoFillCampaignPosts = vi.fn(async (input: { data: unknown }) => {
+  autoFillCampaignPostsInputSchema.parse(input.data);
+  return { filledCount: 2, postIds: ["p-1", "p-2"], jobIds: ["j-1", "j-2"] };
+});
+const mockRenderCreatorVideo = vi.fn(async (input: { data: unknown }) => {
+  renderCreatorVideoInputSchema.parse(input.data);
+  return { ok: true, postId: "post-creator-1", jobId: "job-creator-1" };
+});
+const mockCreateHookVariantPack = vi.fn(async (input: { data: unknown }) => {
+  createHookVariantPackInputSchema.parse(input.data);
+  return {
+    experimentId: "exp-ab-1",
+    postIds: ["p-a", "p-b", "p-c"],
+    jobIds: ["j-a", "j-b", "j-c"],
+    variants: [],
+    aiSource: "deterministic_fallback",
+  };
+});
+const mockImportTrackLinks = vi.fn(async (input: { data: unknown }) => {
+  const parsed = importTrackLinksInputSchema.parse(input.data);
+  return {
+    platform: "spotify" as const,
+    canonicalUrl: parsed.url,
+    title: "IMPORTED ANTHEM",
+    artists: ["Lil SBD", "Guest Artist"],
+    artworkUrl: "https://i.scdn.co/image/imported-art",
+    streamingLinks: { spotify: parsed.url },
+  };
+});
+const mockCreatePromoKit = vi.fn(async (input: { data: unknown }) => {
+  const parsed = createPromoKitInputSchema.parse(input.data);
+  return {
+    ok: true,
+    kit: {
+      id: "kit-new-1",
+      token: "tok-new-1",
+      workspaceId: "ws-u-1",
+      createdByUserId: "u-1",
+      catalogItemId: parsed.catalogItemId,
+      campaignId: parsed.campaignId ?? null,
+      title: parsed.title ?? "Promo Kit",
+      pressNote: parsed.pressNote ?? "",
+      requireFeedbackForDownload: parsed.requireFeedbackForDownload ?? true,
+      allowMasterDownload: parsed.allowMasterDownload ?? true,
+      includeTeaserClips: parsed.includeTeaserClips ?? true,
+      viewsCount: 0,
+      downloadsCount: 0,
+      expiresAt: new Date(Date.now() + 30 * 86_400_000),
+      revokedAt: null,
+      createdAt: new Date(),
+    },
+  };
+});
+const mockRevokePromoKit = vi.fn(async (input: { data: unknown }) => {
+  revokePromoKitInputSchema.parse(input.data);
   return { ok: true };
 });
 const mockApplyWeeklyAiSync = vi.fn(async (input: { data: unknown }) => {
@@ -155,6 +228,14 @@ vi.mock("#/server/socials", () => ({
   testSocialConnectionServerFn: vi.fn(),
   toggleCampaignChecklistItemServerFn: vi.fn(),
   updateArtistProfileServerFn: (input: { data: unknown }) => mockUpdateArtistProfile(input),
+  applyOptimalCadenceServerFn: (input: { data: unknown }) => mockApplyOptimalCadence(input),
+  createVisualizerPostServerFn: (input: { data: unknown }) => mockCreateVisualizerPost(input),
+  autoFillCampaignPostsServerFn: (input: { data: unknown }) => mockAutoFillCampaignPosts(input),
+  renderCreatorVideoServerFn: (input: { data: unknown }) => mockRenderCreatorVideo(input),
+  createHookVariantPackServerFn: (input: { data: unknown }) => mockCreateHookVariantPack(input),
+  importTrackLinksServerFn: (input: { data: unknown }) => mockImportTrackLinks(input),
+  createPromoKitServerFn: (input: { data: unknown }) => mockCreatePromoKit(input),
+  revokePromoKitServerFn: (input: { data: unknown }) => mockRevokePromoKit(input),
   updateCampaignDetailsServerFn: vi.fn(),
   updateCampaignStatusServerFn: vi.fn(),
   updateDirectorConfigServerFn: (input: { data: unknown }) => mockUpdateDirectorConfig(input),
@@ -199,6 +280,11 @@ const MOCK_PROFILE: ArtistProfileRecord = {
   cadenceDays: [1, 3, 5, 0],
   cadenceTime: "18:00",
   avoidConsecutiveTrack: true,
+  smartSlotsEnabled: false,
+  autoReplenishEnabled: false,
+  autoReplenishMinRunwayDays: 5,
+  autoReplenishMode: "review_inbox",
+  lastAnalyticsSyncAt: null,
   fullAutopilot: false,
   alwaysPreviewSync: false,
   defaultEditPreset: "punchy",
@@ -2035,6 +2121,43 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
         activeExperiments: [],
         recentPosts7d: [],
       },
+      postingTimes: {
+        timezone: "Europe/Paris",
+        minSamplePosts: 8,
+        currentSamplePosts: 2,
+        isBaselineMet: false,
+        lastAutoSyncAt: null,
+        recommendedSlots: [],
+        recommendedDays: [],
+        recommendedCadenceTime: null,
+        heatmapCells: [],
+        platformBestTimes: [
+          {
+            platform: "instagram_reels",
+            postsTracked: 0,
+            bestWeekday: null,
+            bestHourBlock: null,
+            bestTimeLabel: null,
+            avgViews: 0,
+          },
+          {
+            platform: "tiktok",
+            postsTracked: 0,
+            bestWeekday: null,
+            bestHourBlock: null,
+            bestTimeLabel: null,
+            avgViews: 0,
+          },
+          {
+            platform: "youtube_shorts",
+            postsTracked: 0,
+            bestWeekday: null,
+            bestHourBlock: null,
+            bestTimeLabel: null,
+            avgViews: 0,
+          },
+        ],
+      },
     };
 
     const onRefresh = vi.fn(async () => {});
@@ -2133,6 +2256,581 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
     fireEvent.click(confirmBtn);
     await waitFor(() => {
       expect(mockApplyWeeklyAiSync).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("renders BestTimeHeatmap peak windows with 1-click cadence apply and persists Smart Slots + Auto-Replenish settings through Zod schemas", async () => {
+    mockApplyOptimalCadence.mockClear();
+    mockUpdateArtistProfile.mockClear();
+
+    const onRefresh = vi.fn(async () => {});
+    const { BestTimeHeatmap } = await import("./best-time-heatmap");
+    const { unmount } = render(
+      <BestTimeHeatmap
+        postingTimes={{
+          timezone: "Europe/Paris",
+          minSamplePosts: 8,
+          currentSamplePosts: 10,
+          isBaselineMet: true,
+          lastAutoSyncAt: NOW.toISOString(),
+          recommendedSlots: [
+            {
+              weekday: 1,
+              hourBlock: 18,
+              timeLabel: "18:00",
+              postsTracked: 4,
+              avgViews: 9400,
+              engagementRatePct: 8.2,
+              score: 96,
+              topPlatform: "instagram_reels",
+            },
+            {
+              weekday: 5,
+              hourBlock: 20,
+              timeLabel: "20:00",
+              postsTracked: 3,
+              avgViews: 7800,
+              engagementRatePct: 7.4,
+              score: 84,
+              topPlatform: "tiktok",
+            },
+          ],
+          recommendedDays: [1, 5],
+          recommendedCadenceTime: "18:00",
+          heatmapCells: [
+            {
+              weekday: 1,
+              hourBlock: 18,
+              timeLabel: "18:00",
+              postsTracked: 4,
+              avgViews: 9400,
+              engagementRatePct: 8.2,
+              score: 96,
+              topPlatform: "instagram_reels",
+            },
+          ],
+          platformBestTimes: [
+            {
+              platform: "instagram_reels",
+              postsTracked: 4,
+              bestWeekday: 1,
+              bestHourBlock: 18,
+              bestTimeLabel: "18:00",
+              avgViews: 9400,
+            },
+            {
+              platform: "tiktok",
+              postsTracked: 3,
+              bestWeekday: 5,
+              bestHourBlock: 20,
+              bestTimeLabel: "20:00",
+              avgViews: 7800,
+            },
+            {
+              platform: "youtube_shorts",
+              postsTracked: 0,
+              bestWeekday: null,
+              bestHourBlock: null,
+              bestTimeLabel: null,
+              avgViews: 0,
+            },
+          ],
+        }}
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(screen.getAllByText(/Mon 18:00/i).length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole("button", { name: /Apply Top Slots to Cadence/i }));
+    await waitFor(() => {
+      expect(mockApplyOptimalCadence).toHaveBeenCalledTimes(1);
+    });
+    expect(mockApplyOptimalCadence.mock.calls[0]?.[0]?.data).toEqual({
+      cadenceDays: [1, 5],
+      cadenceTime: "18:00",
+      enableSmartSlots: true,
+    });
+    unmount();
+
+    render(
+      <TracksSettingsTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        hashtagPresets={[]}
+        connections={[]}
+        oauthEnvConfigured={{ instagram_reels: false, tiktok: false, youtube_shorts: false }}
+        activeSection="cadence"
+        onRefresh={onRefresh}
+      />,
+    );
+
+    const smartSlotsToggle = screen.getByRole("switch", { name: /Smart Best-Time Slots/i });
+    fireEvent.click(smartSlotsToggle);
+
+    const autoReplenishToggle = screen.getByRole("switch", {
+      name: /Auto-Replenish Queue Runway/i,
+    });
+    fireEvent.click(autoReplenishToggle);
+
+    const runwayInput = await screen.findByLabelText(/Minimum Runway Threshold/i);
+    fireEvent.change(runwayInput, { target: { value: "7" } });
+
+    const saveBtn = screen.getAllByRole("button", { name: /Save Defaults/i })[0]!;
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(mockUpdateArtistProfile).toHaveBeenCalledTimes(1);
+    });
+    const submitted = mockUpdateArtistProfile.mock.calls[0]?.[0]?.data as Record<string, unknown>;
+    expect(submitted.smartSlotsEnabled).toBe(true);
+    expect(submitted.autoReplenishEnabled).toBe(true);
+    expect(submitted.autoReplenishMinRunwayDays).toBe(7);
+    expect(submitted.autoReplenishMode).toBe("review_inbox");
+  });
+
+  it("renders DailyShootBriefCard + VisualizerModal and submits Audio Reel & Rollout Auto-Fill payloads through Zod schemas", async () => {
+    mockCreateVisualizerPost.mockClear();
+    mockAutoFillCampaignPosts.mockClear();
+
+    const onShoot = vi.fn();
+    const onGenVis = vi.fn();
+    const onRefresh = vi.fn(async () => {});
+    const { DailyShootBriefCard } = await import("./daily-shoot-brief");
+    const { VisualizerModal } = await import("./visualizer-modal");
+
+    const { unmount: unmountBrief } = render(
+      <DailyShootBriefCard
+        briefs={[
+          {
+            id: "brief-1",
+            priorityReason: "Rollout · Countdown (T-3d)",
+            priorityTone: "warning",
+            title: "PHONKYZAAG — 3-Day Countdown Push",
+            catalogItemId: "track-1",
+            trackTitle: "PHONKYZAAG",
+            trackBpm: 200,
+            targetPostId: "post-empty-1",
+            campaignId: "camp-1",
+            campaignTitle: "PHONKYZAAG Rollout",
+            dropLabel: "1st Drop",
+            startSec: 38,
+            recommendedDurationSec: 15,
+            hookText: "PHONKYZAAG drops in 3 days",
+            teleprompterScript: "PHONKYZAAG drops in 3 days",
+            shotSteps: ["Cue track at 0:38", "Hold energy on drop"],
+            estimatedMinutes: 3,
+            contentMode: "music",
+            hasTrackAudio: true,
+          },
+          {
+            id: "brief-2",
+            priorityReason: "Creator Brand · No Track Sync Needed",
+            priorityTone: "neutral",
+            title: "2-Min Studio Update",
+            catalogItemId: null,
+            trackTitle: null,
+            trackBpm: null,
+            targetPostId: null,
+            campaignId: null,
+            campaignTitle: null,
+            dropLabel: null,
+            startSec: 0,
+            recommendedDurationSec: 20,
+            hookText: "Quick studio takeaway",
+            teleprompterScript: "Quick studio takeaway",
+            shotSteps: ["Open straight into the hook"],
+            estimatedMinutes: 2,
+            contentMode: "creator_brand",
+            hasTrackAudio: false,
+          },
+        ]}
+        onShootBrief={onShoot}
+        onGenerateVisualizer={onGenVis}
+      />,
+    );
+
+    expect(screen.getByText(/PHONKYZAAG — 3-Day Countdown Push/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /Shoot This Now/i }));
+    expect(onShoot).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Audio Reel Instead/i }));
+    expect(onGenVis).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: /Next Idea \(1\/2\)/i }));
+    expect(screen.getByText(/2-Min Studio Update/i)).toBeTruthy();
+    unmountBrief();
+
+    const { unmount: unmountModal } = render(
+      <VisualizerModal
+        open={true}
+        onOpenChange={() => {}}
+        catalog={MOCK_CATALOG}
+        initialTrackId="track-1"
+        initialStartSec={38}
+        initialHookText="Wait for the switch"
+        onCreated={onRefresh}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Vinyl Spin/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Render Audio Reel/i }));
+
+    await waitFor(() => {
+      expect(mockCreateVisualizerPost).toHaveBeenCalledTimes(1);
+    });
+    expect(mockCreateVisualizerPost.mock.calls[0]?.[0]?.data).toMatchObject({
+      catalogItemId: "track-1",
+      template: "vinyl_spin",
+      hookOverlayText: "Wait for the switch",
+      overrideMasterStartSec: 38,
+    });
+    unmountModal();
+
+    // ReleasesTab 1-click Auto-Fill Rollout modal validated via autoFillCampaignPostsInputSchema
+    const emptyCampaign: ReleaseCampaignRecord = {
+      id: "camp-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      catalogItemId: "track-1",
+      title: "PHONKYZAAG Rollout",
+      campaignType: "single_release",
+      status: "active",
+      startDate: NOW,
+      releaseDate: new Date("2026-12-20T00:00:00.000Z"),
+      endDate: new Date("2026-12-30T00:00:00.000Z"),
+      notes: "",
+      checklist: [],
+      storyAssets: [],
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+    const emptyRolloutPost: SocialPostRecord = {
+      id: "post-rollout-empty-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: "camp-1",
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "PHONKYZAAG — First Teaser",
+      status: "idea",
+      platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
+      pillar: "drop_showcase",
+      scheduledFor: new Date("2026-12-15T18:00:00.000Z"),
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: null,
+      videoFileName: null,
+      videoSizeBytes: null,
+      thumbnailUrl: null,
+      editMode: "manual",
+      reviewStatus: "needs_review",
+      editRecipe: null,
+      rawCleanedAt: null,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: "New ID dropping soon",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: "0:38 - 0:54",
+      captionEn: "",
+      captionFr: "",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: false,
+        coverFrameSelected: false,
+        audioSynced: false,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={[emptyCampaign]}
+        posts={[emptyRolloutPost]}
+        brollClips={[]}
+        connections={[]}
+        activeSection="rollouts"
+        onRefresh={onRefresh}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Auto-Fill \(1\)/i }));
+    const confirmFillBtn = await screen.findByRole("button", { name: /^Auto-Fill Rollout$/i });
+    fireEvent.click(confirmFillBtn);
+
+    await waitFor(() => {
+      expect(mockAutoFillCampaignPosts).toHaveBeenCalledTimes(1);
+    });
+    expect(mockAutoFillCampaignPosts.mock.calls[0]?.[0]?.data).toMatchObject({
+      campaignId: "camp-1",
+      source: "visualizer",
+      visualizerTemplate: "pulse_cover",
+    });
+  });
+
+  it("renders CreatorEditControls and submits silence-cut, edited captions transcript, and ducked background track through renderCreatorVideoInputSchema", async () => {
+    mockRenderCreatorVideo.mockClear();
+    const onQueued = vi.fn(async () => {});
+    const { CreatorEditControls } = await import("./creator-edit-controls");
+
+    const creatorPost: SocialPostRecord = {
+      id: "post-creator-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "creator_brand",
+      campaignId: null,
+      catalogItemId: null,
+      templateId: null,
+      title: "Studio Breakdown",
+      status: "ready",
+      platforms: ["instagram_reels", "tiktok"],
+      pillar: "behind_the_scenes",
+      scheduledFor: null,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/socials/talking.mp4",
+      videoFileName: "talking.mp4",
+      videoSizeBytes: 2_000_000,
+      thumbnailUrl: null,
+      editMode: "manual",
+      reviewStatus: "needs_review",
+      editRecipe: {
+        mode: "manual",
+        preset: "subtle",
+        masterStartSec: 0,
+        masterEndSec: 12,
+        audioHeadroomDb: 0,
+        burnHookOverlay: false,
+        segments: [],
+        fxEvents: [],
+        creatorEdit: {
+          silenceCutMode: "natural",
+          captionsEnabled: true,
+          captionStyle: "studio_clean",
+          transcript: [
+            { word: "Wait", startSec: 0.1, endSec: 0.4 },
+            { word: "for", startSec: 0.4, endSec: 0.6 },
+            { word: "the", startSec: 0.6, endSec: 0.8 },
+            { word: "drop", startSec: 0.8, endSec: 1.2 },
+          ],
+          backgroundTrackId: null,
+          musicVolumeDb: -18,
+        },
+      },
+      rawCleanedAt: null,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "",
+      captionFr: "",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: false,
+        coverFrameSelected: false,
+        audioSynced: false,
+        linkInBioUpdated: false,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    render(
+      <CreatorEditControls
+        post={creatorPost}
+        catalog={MOCK_CATALOG}
+        onQueued={onQueued}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Tight$/i }));
+    fireEvent.change(screen.getByLabelText(/Caption visual style/i), {
+      target: { value: "kinetic_pop" },
+    });
+    fireEvent.change(screen.getByLabelText(/Background Track/i), {
+      target: { value: "track-1" },
+    });
+    fireEvent.change(screen.getByLabelText(/Transcript/i), {
+      target: { value: "Wait for this drop" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Render Retention Edit/i }));
+
+    await waitFor(() => {
+      expect(mockRenderCreatorVideo).toHaveBeenCalledTimes(1);
+    });
+    expect(mockRenderCreatorVideo.mock.calls[0]?.[0]?.data).toMatchObject({
+      postId: "post-creator-1",
+      silenceCutMode: "tight",
+      captionsEnabled: true,
+      captionStyle: "kinetic_pop",
+      backgroundTrackId: "track-1",
+      musicVolumeDb: -18,
+      transcript: [
+        { word: "Wait", startSec: 0.1, endSec: 0.4 },
+        { word: "for", startSec: 0.4, endSec: 0.6 },
+        { word: "this", startSec: 0.6, endSec: 0.8 },
+        { word: "drop", startSec: 0.8, endSec: 1.2 },
+      ],
+    });
+  });
+
+  it("renders PromoKitManager in ReleasesTab promos sub-tab, creates a kit via createPromoKitInputSchema, and revokes via revokePromoKitInputSchema", async () => {
+    mockCreatePromoKit.mockClear();
+    mockRevokePromoKit.mockClear();
+    const onRefresh = vi.fn(async () => {});
+
+    render(
+      <ReleasesTab
+        profile={MOCK_PROFILE}
+        catalog={MOCK_CATALOG}
+        campaigns={[]}
+        posts={[]}
+        brollClips={[]}
+        promoKits={[
+          {
+            id: "kit-existing-1",
+            token: "tok-existing-1",
+            workspaceId: "ws-u-1",
+            createdByUserId: "u-1",
+            catalogItemId: "track-1",
+            campaignId: null,
+            title: "PHONKYZAAG — DJ Promo Pool",
+            pressNote: "200 BPM uptempo promo.",
+            requireFeedbackForDownload: true,
+            allowMasterDownload: true,
+            includeTeaserClips: true,
+            viewsCount: 12,
+            downloadsCount: 4,
+            expiresAt: new Date("2027-01-10T00:00:00.000Z"),
+            revokedAt: null,
+            createdAt: NOW,
+            trackTitle: "PHONKYZAAG",
+            trackBpm: 200,
+            artworkUrl: null,
+            feedbackCount: 1,
+            avgRating: 5,
+            supportCount: 1,
+            feedback: [
+              {
+                id: "fb-1",
+                promoKitId: "kit-existing-1",
+                recipientName: "DJ Alpha",
+                recipientEmail: "alpha@club.fm",
+                affiliation: "Club Alpha",
+                rating: 5,
+                willSupport: true,
+                favoriteDropLabel: "1st Drop",
+                comment: "Massive kick switch!",
+                downloadedAt: NOW,
+                createdAt: NOW,
+              },
+            ],
+          },
+        ]}
+        connections={[]}
+        activeSection="promos"
+        onRefresh={onRefresh}
+      />,
+    );
+
+    expect(screen.getByText("PHONKYZAAG — DJ Promo Pool")).toBeTruthy();
+    expect(screen.getByText("DJ Alpha")).toBeTruthy();
+    expect(screen.getByText("Massive kick switch!")).toBeTruthy();
+
+    // Open Create Promo Kit dialog & submit
+    fireEvent.click(screen.getByRole("button", { name: /New Promo Kit/i }));
+    const noteInput = await screen.findByLabelText(/Press \/ DJ Note/i);
+    fireEvent.change(noteInput, { target: { value: "Embargo until Friday." } });
+    fireEvent.click(screen.getByRole("button", { name: /Create & Copy Link/i }));
+
+    await waitFor(() => {
+      expect(mockCreatePromoKit).toHaveBeenCalledTimes(1);
+    });
+    expect(mockCreatePromoKit.mock.calls[0]?.[0]?.data).toMatchObject({
+      catalogItemId: "track-1",
+      pressNote: "Embargo until Friday.",
+      requireFeedbackForDownload: true,
+    });
+
+    // Revoke existing kit
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke$/i }));
+    const confirmRevokeBtn = await screen.findByRole("button", { name: /Revoke Link/i });
+    fireEvent.click(confirmRevokeBtn);
+
+    await waitFor(() => {
+      expect(mockRevokePromoKit).toHaveBeenCalledWith({
+        data: { kitId: "kit-existing-1" },
+      });
+    });
+  });
+
+  it("auto-fills Track Editor fields via 1-Paste URL import validated against importTrackLinksInputSchema", async () => {
+    mockImportTrackLinks.mockClear();
+    const { UnifiedTrackEditorModal } = await import("./track-catalog-section");
+
+    render(
+      <UnifiedTrackEditorModal
+        open={true}
+        onOpenChange={() => {}}
+        editingItem={null}
+        profile={MOCK_PROFILE}
+        onSaved={async () => {}}
+      />,
+    );
+
+    const urlInput = screen.getByLabelText(/1-Paste Auto-Import/i);
+    fireEvent.change(urlInput, {
+      target: { value: "https://open.spotify.com/track/abc123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Import$/i }));
+
+    await waitFor(() => {
+      expect(mockImportTrackLinks).toHaveBeenCalledWith({
+        data: { url: "https://open.spotify.com/track/abc123" },
+      });
+    });
+
+    await waitFor(() => {
+      const titleInput = screen.getByLabelText(/^Title \*/i) as HTMLInputElement;
+      expect(titleInput.value).toBe("IMPORTED ANTHEM");
     });
   });
 });

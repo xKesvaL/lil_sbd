@@ -354,8 +354,38 @@ export type BackgroundJobType =
   | "analyze_track"
   | "sync_and_direct"
   | "render_video"
+  | "render_visualizer"
+  | "render_creator_video"
   | "publish_post"
-  | "cleanup_media";
+  | "cleanup_media"
+  | "sync_analytics"
+  | "auto_replenish";
+
+export type AutoReplenishMode = "review_inbox" | "autopilot_queue";
+
+export type VisualizerTemplate = "pulse_cover" | "vinyl_spin" | "kinetic_drop_card";
+
+export type HookOverlayStyle = "clean_pill" | "kinetic_pop" | "bold_headline";
+
+export type SilenceCutMode = "off" | "natural" | "tight";
+
+export type CaptionStylePreset = "studio_clean" | "kinetic_pop" | "minimal_mono";
+
+export interface TimedCaptionWord {
+  word: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface CreatorEditConfig {
+  silenceCutMode: SilenceCutMode;
+  captionsEnabled: boolean;
+  captionStyle: CaptionStylePreset;
+  transcript?: TimedCaptionWord[];
+  backgroundTrackId?: string | null;
+  backgroundTrackStartSec?: number;
+  musicVolumeDb?: number;
+}
 
 export type BackgroundJobStatus = "queued" | "running" | "succeeded" | "failed";
 
@@ -470,6 +500,9 @@ export interface PostEditRecipe {
   mode: EditMode;
   preset: EditPreset;
   colorGrade?: ColorGradePreset;
+  visualizerTemplate?: VisualizerTemplate;
+  hookOverlayStyle?: HookOverlayStyle;
+  creatorEdit?: CreatorEditConfig;
   coverOffsetSec?: number;
   coverTitleText?: string;
   coverCandidates?: CoverFrameCandidate[];
@@ -505,7 +538,7 @@ export interface PostEditRecipe {
     evaluatedAt: string;
   };
   vaultSource?: {
-    kind: "broll_vault" | "evergreen_recycle";
+    kind: "broll_vault" | "evergreen_recycle" | "auto_replenish" | "visualizer";
     brollClipIds: string[];
     dropKey?: string;
     recycledFromPostId?: string;
@@ -558,6 +591,14 @@ export const artistProfiles = pgTable("artist_profiles", {
   cadenceDays: jsonb("cadence_days").$type<number[]>().notNull().default([1, 3, 5, 0]),
   cadenceTime: text("cadence_time").notNull().default("18:00"),
   avoidConsecutiveTrack: boolean("avoid_consecutive_track").notNull().default(true),
+  smartSlotsEnabled: boolean("smart_slots_enabled").notNull().default(false),
+  autoReplenishEnabled: boolean("auto_replenish_enabled").notNull().default(false),
+  autoReplenishMinRunwayDays: integer("auto_replenish_min_runway_days").notNull().default(5),
+  autoReplenishMode: text("auto_replenish_mode")
+    .$type<AutoReplenishMode>()
+    .notNull()
+    .default("review_inbox"),
+  lastAnalyticsSyncAt: timestamp("last_analytics_sync_at"),
   fullAutopilot: boolean("full_autopilot").notNull().default(false),
   alwaysPreviewSync: boolean("always_preview_sync").notNull().default(false),
   defaultEditPreset: text("default_edit_preset").$type<EditPreset>().notNull().default("punchy"),
@@ -1121,6 +1162,49 @@ export const webhookDeliveries = pgTable("webhook_deliveries", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+export const promoKits = pgTable("promo_kits", {
+  id: text("id").primaryKey(),
+  token: text("token").notNull().unique(),
+  workspaceId: text("workspace_id")
+    .notNull()
+    .references(() => workspaces.id, { onDelete: "cascade" }),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" }),
+  catalogItemId: text("catalog_item_id")
+    .notNull()
+    .references(() => artistCatalogItems.id, { onDelete: "cascade" }),
+  campaignId: text("campaign_id").references(() => releaseCampaigns.id, {
+    onDelete: "set null",
+  }),
+  title: text("title").notNull(),
+  pressNote: text("press_note").notNull().default(""),
+  requireFeedbackForDownload: boolean("require_feedback_for_download").notNull().default(true),
+  allowMasterDownload: boolean("allow_master_download").notNull().default(true),
+  includeTeaserClips: boolean("include_teaser_clips").notNull().default(true),
+  expiresAt: timestamp("expires_at"),
+  revokedAt: timestamp("revoked_at"),
+  viewsCount: integer("views_count").notNull().default(0),
+  downloadsCount: integer("downloads_count").notNull().default(0),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const promoKitFeedback = pgTable("promo_kit_feedback", {
+  id: text("id").primaryKey(),
+  promoKitId: text("promo_kit_id")
+    .notNull()
+    .references(() => promoKits.id, { onDelete: "cascade" }),
+  recipientName: text("recipient_name").notNull(),
+  recipientEmail: text("recipient_email").notNull(),
+  affiliation: text("affiliation").notNull().default(""),
+  rating: integer("rating").notNull().default(5),
+  willSupport: boolean("will_support").notNull().default(true),
+  favoriteDropLabel: text("favorite_drop_label"),
+  comment: text("comment").notNull().default(""),
+  downloadedAt: timestamp("downloaded_at"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
 export type OrganizationRecord = typeof organizations.$inferSelect;
 export type WorkspaceRecord = typeof workspaces.$inferSelect;
 export type WorkspaceMembershipRecord = typeof workspaceMemberships.$inferSelect;
@@ -1139,6 +1223,8 @@ export type ReferralCodeRecord = typeof referralCodes.$inferSelect;
 export type ApiKeyRecord = typeof apiKeys.$inferSelect;
 export type OutboundWebhookRecord = typeof outboundWebhooks.$inferSelect;
 export type WebhookDeliveryRecord = typeof webhookDeliveries.$inferSelect;
+export type PromoKitRecord = typeof promoKits.$inferSelect;
+export type PromoKitFeedbackRecord = typeof promoKitFeedback.$inferSelect;
 export type ArtistProfileRecord = typeof artistProfiles.$inferSelect;
 export type SocialConnectionRecord = typeof socialConnections.$inferSelect;
 export type ArtistCatalogItemRecord = typeof artistCatalogItems.$inferSelect;

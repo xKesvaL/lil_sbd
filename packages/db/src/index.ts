@@ -12,6 +12,7 @@ type DrizzleDb = ReturnType<typeof drizzlePostgres<typeof schema>>;
 const globalForDb = globalThis as unknown as {
   __lilSbdDb?: DrizzleDb;
   __lilSbdPgClient?: ReturnType<typeof postgres>;
+  __lilSbdPgliteClient?: { exec: (sql: string) => Promise<unknown> };
   __lilSbdSchemaInitPromise?: Promise<void>;
 };
 
@@ -46,6 +47,7 @@ function createPgliteConnection(dataDir?: string): DrizzleDb {
     drizzlePglitePkg,
   ) as typeof import("drizzle-orm/pglite");
   const pglite = dataDir ? new PGlite(dataDir) : new PGlite();
+  globalForDb.__lilSbdPgliteClient = pglite;
   return drizzlePglite(pglite, { schema }) as unknown as DrizzleDb;
 }
 
@@ -240,9 +242,9 @@ CREATE TABLE IF NOT EXISTS "artist_catalog_items" (
   "release_date" timestamp NOT NULL,
   "artwork_url" text,
   "audio_preview_url" text,
-  "bpm" integer DEFAULT 200,
-  "key_signature" text DEFAULT 'F Minor',
-  "genre_tag" text DEFAULT 'Uptempo Hardcore',
+  "bpm" integer DEFAULT 128,
+  "key_signature" text DEFAULT 'A Minor',
+  "genre_tag" text DEFAULT 'Electronic',
   "description" text,
   "streaming_links" jsonb DEFAULT '{}'::jsonb NOT NULL,
   "hook_timestamps" jsonb DEFAULT '[]'::jsonb NOT NULL,
@@ -369,6 +371,11 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "timezone" text DEFAULT '
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_days" jsonb DEFAULT '[1,3,5,0]'::jsonb NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "cadence_time" text DEFAULT '18:00' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "avoid_consecutive_track" boolean DEFAULT true NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "smart_slots_enabled" boolean DEFAULT false NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "auto_replenish_enabled" boolean DEFAULT false NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "auto_replenish_min_runway_days" integer DEFAULT 5 NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "auto_replenish_mode" text DEFAULT 'review_inbox' NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "last_analytics_sync_at" timestamp;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "full_autopilot" boolean DEFAULT false NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "always_preview_sync" boolean DEFAULT false NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "default_edit_preset" text DEFAULT 'punchy' NOT NULL;
@@ -378,7 +385,7 @@ ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "auto_first_comment" bool
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "audio_headroom_db" double precision DEFAULT -1.5 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "raw_retention_days" integer DEFAULT 7 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "rendered_retention_days" integer DEFAULT 90 NOT NULL;
-ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "storage_cap_gb" integer DEFAULT 8 NOT NULL;
+ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "storage_cap_gb" integer DEFAULT 2 NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "gemini_model" text DEFAULT '' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "discord_webhook_url" text DEFAULT '' NOT NULL;
 ALTER TABLE "artist_profiles" ADD COLUMN IF NOT EXISTS "copy_templates" jsonb DEFAULT '{}'::jsonb NOT NULL;
@@ -710,15 +717,70 @@ CREATE TABLE IF NOT EXISTS "webhook_deliveries" (
 CREATE INDEX IF NOT EXISTS "api_keys_workspace_idx" ON "api_keys" ("workspace_id");
 CREATE INDEX IF NOT EXISTS "outbound_webhooks_workspace_active_idx" ON "outbound_webhooks" ("workspace_id", "active");
 CREATE INDEX IF NOT EXISTS "webhook_deliveries_webhook_created_idx" ON "webhook_deliveries" ("webhook_id", "created_at");
+
+CREATE TABLE IF NOT EXISTS "promo_kits" (
+  "id" text PRIMARY KEY NOT NULL,
+  "token" text NOT NULL UNIQUE,
+  "workspace_id" text NOT NULL REFERENCES "workspaces"("id") ON DELETE CASCADE,
+  "created_by_user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "catalog_item_id" text NOT NULL REFERENCES "artist_catalog_items"("id") ON DELETE CASCADE,
+  "campaign_id" text REFERENCES "release_campaigns"("id") ON DELETE SET NULL,
+  "title" text NOT NULL,
+  "press_note" text DEFAULT '' NOT NULL,
+  "require_feedback_for_download" boolean DEFAULT true NOT NULL,
+  "allow_master_download" boolean DEFAULT true NOT NULL,
+  "include_teaser_clips" boolean DEFAULT true NOT NULL,
+  "expires_at" timestamp,
+  "revoked_at" timestamp,
+  "views_count" integer DEFAULT 0 NOT NULL,
+  "downloads_count" integer DEFAULT 0 NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS "promo_kit_feedback" (
+  "id" text PRIMARY KEY NOT NULL,
+  "promo_kit_id" text NOT NULL REFERENCES "promo_kits"("id") ON DELETE CASCADE,
+  "recipient_name" text NOT NULL,
+  "recipient_email" text NOT NULL,
+  "affiliation" text DEFAULT '' NOT NULL,
+  "rating" integer DEFAULT 5 NOT NULL,
+  "will_support" boolean DEFAULT true NOT NULL,
+  "favorite_drop_label" text,
+  "comment" text DEFAULT '' NOT NULL,
+  "downloaded_at" timestamp,
+  "created_at" timestamp DEFAULT now() NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "promo_kits_workspace_idx" ON "promo_kits" ("workspace_id", "created_at");
+CREATE INDEX IF NOT EXISTS "promo_kits_active_workspace_idx" ON "promo_kits" ("workspace_id", "created_by_user_id", "created_at") WHERE "revoked_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "promo_kits_track_idx" ON "promo_kits" ("catalog_item_id");
+CREATE INDEX IF NOT EXISTS "promo_kit_feedback_kit_idx" ON "promo_kit_feedback" ("promo_kit_id", "created_at");
+
+CREATE INDEX IF NOT EXISTS "background_jobs_post_type_status_idx" ON "background_jobs" ("post_id", "job_type", "status");
+CREATE INDEX IF NOT EXISTS "background_jobs_status_type_run_after_idx" ON "background_jobs" ("status", "job_type", "run_after", "created_at");
+CREATE INDEX IF NOT EXISTS "background_jobs_running_locked_idx" ON "background_jobs" ("locked_at") WHERE "status" = 'running';
+CREATE INDEX IF NOT EXISTS "social_posts_workspace_track_updated_idx" ON "social_posts" ("workspace_id", "catalog_item_id", "updated_at");
+CREATE INDEX IF NOT EXISTS "social_posts_user_status_posted_idx" ON "social_posts" ("user_id", "status", "posted_at");
+CREATE INDEX IF NOT EXISTS "social_posts_workspace_status_scheduled_idx" ON "social_posts" ("workspace_id", "status", "scheduled_for");
+CREATE INDEX IF NOT EXISTS "organizations_stripe_customer_idx" ON "organizations" ("stripe_customer_id") WHERE "stripe_customer_id" IS NOT NULL;
+CREATE INDEX IF NOT EXISTS "usage_events_org_created_idx" ON "usage_events" ("organization_id", "created_at");
+CREATE INDEX IF NOT EXISTS "review_links_active_workspace_idx" ON "review_links" ("workspace_id", "created_by_user_id", "created_at") WHERE "revoked_at" IS NULL;
+CREATE INDEX IF NOT EXISTS "post_metrics_workspace_user_captured_idx" ON "post_metrics_snapshots" ("workspace_id", "user_id", "captured_at");
+CREATE INDEX IF NOT EXISTS "notifications_user_workspace_created_idx" ON "notifications" ("user_id", "workspace_id", "created_at");
 `;
 
 export async function ensureSchemaInitialized(): Promise<void> {
   if (!globalForDb.__lilSbdSchemaInitPromise) {
     globalForDb.__lilSbdSchemaInitPromise = (async () => {
-      // On remote Postgres, execute the idempotent bootstrap DDL in a single round-trip
-      // instead of 110+ sequential WAN queries (~80ms vs ~11s on cold boot).
+      // Execute the idempotent bootstrap DDL in a single round-trip on both remote Postgres
+      // and local PGlite (~10-50x faster cold boot than splitting into 130+ sequential queries).
       if (globalForDb.__lilSbdPgClient) {
         await globalForDb.__lilSbdPgClient.unsafe(BOOTSTRAP_DDL);
+        return;
+      }
+
+      if (globalForDb.__lilSbdPgliteClient) {
+        await globalForDb.__lilSbdPgliteClient.exec(BOOTSTRAP_DDL);
         return;
       }
 

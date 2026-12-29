@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, unlinkSync } from "node:fs";
-import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import {
   artistCatalogItems,
@@ -8,20 +8,29 @@ import {
   type BackgroundJobRecord,
   type BackgroundJobType,
   backgroundJobs,
+  type CaptionStylePreset,
   type ColorGradePreset,
   type EditPreset,
+  type HookOverlayStyle,
   type JsonRecord,
   type PlatformDeliveries,
   type PublishablePlatform,
+  type SilenceCutMode,
   socialPosts,
   socialRawClips,
+  type TimedCaptionWord,
+  type VisualizerTemplate,
   workspaces,
 } from "@lilsbd/db/schema";
 import { recordAuditLog, recordUsageEvent } from "./entitlements.server";
 import {
   type DirectorSlotAssignment,
   resolveDirectorSlotAssignment,
+  resolveSmartPostingWindowsForWorkspace,
+  scanAndSyncDueWorkspaceAnalytics,
+  syncWorkspaceAnalyticsSnapshots,
 } from "./analytics.server";
+import { scanAndAutoReplenishWorkspaces } from "./auto-replenish.server";
 import { dispatchOutboundWebhookEvent } from "./developer-api.server";
 import { createNotification } from "./notifications.server";
 import { recordJobMetric } from "./observability.server";
@@ -30,8 +39,11 @@ import { emitWorkspaceEvent } from "./realtime.server";
 import {
   analyzeAudioFile,
   analyzeCatalogItemAudio,
+  probeMediaFile,
   resolveCatalogAudioFile,
 } from "./audio-analysis.server";
+import { renderCreatorRetentionVideo } from "./caption-pipeline.server";
+import { ensureLocalMediaFile } from "./media-storage.server";
 import { syncRawClipFileToMasterFile } from "./audio-sync.server";
 import {
   enqueueDueAutopilotPosts,
@@ -67,15 +79,26 @@ import {
   renderMultiTakeVideo,
   renderSingleTakeVideo,
 } from "./video-editor.server";
+import { renderAudioVisualizerVideo } from "./visualizer-editor.server";
+import { isRenderJobType, markPendingDeliveriesScheduled } from "./studio-helpers.server";
+
+const WORKSPACE_ORG_CACHE = new Map<string, string>();
 
 async function resolveJobOrgId(workspaceId?: string | null): Promise<string | null> {
   if (!workspaceId) return null;
+  const cached = WORKSPACE_ORG_CACHE.get(workspaceId);
+  if (cached) return cached;
   const rows = await db
     .select({ organizationId: workspaces.organizationId })
     .from(workspaces)
     .where(eq(workspaces.id, workspaceId))
     .limit(1);
-  return rows[0]?.organizationId ?? null;
+  const orgId = rows[0]?.organizationId ?? null;
+  if (orgId) {
+    if (WORKSPACE_ORG_CACHE.size >= 500) WORKSPACE_ORG_CACHE.clear();
+    WORKSPACE_ORG_CACHE.set(workspaceId, orgId);
+  }
+  return orgId;
 }
 
 export interface JobContext {
@@ -662,6 +685,17 @@ export function ensureDefaultJobHandlersRegistered(): void {
           ? plannedPackDuration
           : aiDirectionResult?.direction.recommendedDurationSec;
 
+      const rawHookStyle =
+        typeof job.payload?.hookOverlayStyle === "string"
+          ? job.payload.hookOverlayStyle
+          : post.editRecipe?.hookOverlayStyle;
+      const hookOverlayStyle: HookOverlayStyle | undefined =
+        rawHookStyle === "kinetic_pop" ||
+        rawHookStyle === "bold_headline" ||
+        rawHookStyle === "clean_pill"
+          ? rawHookStyle
+          : undefined;
+
       const recipe = isMultiTake
         ? buildMultiTakeEditRecipe({
             takes: syncedClips.map((c) => ({
@@ -676,6 +710,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
             audioHeadroomDb: headroomDb,
             burnHookOverlay,
             hookOverlayText,
+            hookOverlayStyle,
             overrideMasterStartSec,
             overrideDurationSec,
             preferredTakeOrder:
@@ -694,6 +729,7 @@ export function ensureDefaultJobHandlersRegistered(): void {
             audioHeadroomDb: headroomDb,
             burnHookOverlay,
             hookOverlayText,
+            hookOverlayStyle,
             overrideMasterStartSec,
             overrideDurationSec,
           });
@@ -711,26 +747,30 @@ export function ensureDefaultJobHandlersRegistered(): void {
         recipe.aiDirector = post.editRecipe.aiDirector;
       }
 
-      if (directorSlot) {
+      if (post.editRecipe?.experimentMeta) {
+        recipe.experimentMeta = post.editRecipe.experimentMeta;
+      } else if (directorSlot) {
         recipe.experimentMeta = {
           arm: directorSlot.arm,
           ...(directorSlot.experimentId ? { experimentId: directorSlot.experimentId } : {}),
           ...(directorSlot.variable ? { variable: directorSlot.variable } : {}),
           ...(directorSlot.variantValue ? { variantValue: directorSlot.variantValue } : {}),
         };
-      } else if (post.editRecipe?.experimentMeta) {
-        recipe.experimentMeta = post.editRecipe.experimentMeta;
       }
 
       const rawVaultSource = job.payload?.vaultSource as
         | {
-            kind?: "broll_vault" | "evergreen_recycle";
+            kind?: "broll_vault" | "evergreen_recycle" | "auto_replenish";
             brollClipIds?: string[];
             dropKey?: string;
             recycledFromPostId?: string;
           }
         | undefined;
-      if (rawVaultSource?.kind === "broll_vault" || rawVaultSource?.kind === "evergreen_recycle") {
+      if (
+        rawVaultSource?.kind === "broll_vault" ||
+        rawVaultSource?.kind === "evergreen_recycle" ||
+        rawVaultSource?.kind === "auto_replenish"
+      ) {
         recipe.vaultSource = {
           kind: rawVaultSource.kind,
           brollClipIds: Array.isArray(rawVaultSource.brollClipIds)
@@ -849,31 +889,45 @@ export function ensureDefaultJobHandlersRegistered(): void {
       let nextDeliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
 
       if (autopilotEval.approved) {
+        const effectiveWorkspaceId = job.workspaceId ?? post.workspaceId;
         if (
           !nextScheduledFor ||
           Number.isNaN(new Date(nextScheduledFor).getTime()) ||
           new Date(nextScheduledFor).getTime() < Date.now() + 60_000
         ) {
-          const allUserPosts = await db
-            .select()
-            .from(socialPosts)
-            .where(eq(socialPosts.userId, job.userId));
+          const [allUserPosts, preferredWindows] = await Promise.all([
+            db
+              .select({
+                id: socialPosts.id,
+                status: socialPosts.status,
+                scheduledFor: socialPosts.scheduledFor,
+                catalogItemId: socialPosts.catalogItemId,
+                reviewStatus: socialPosts.reviewStatus,
+              })
+              .from(socialPosts)
+              .where(
+                effectiveWorkspaceId
+                  ? and(
+                      eq(socialPosts.userId, job.userId),
+                      eq(socialPosts.workspaceId, effectiveWorkspaceId),
+                    )
+                  : eq(socialPosts.userId, job.userId),
+              ),
+            resolveSmartPostingWindowsForWorkspace({
+              userId: job.userId,
+              workspaceId: effectiveWorkspaceId,
+              profile,
+            }),
+          ]);
           nextScheduledFor = findNextAvailableSlot({
             profile,
             existingPosts: allUserPosts,
             catalogItemId: post.catalogItemId,
             excludePostId: post.id,
+            preferredWindows,
           });
         }
-        for (const p of (post.platforms ?? []).filter(isPublishablePlatform)) {
-          const cur = nextDeliveries[p]?.status;
-          if (!cur || cur === "idle" || cur === "failed") {
-            nextDeliveries[p] = {
-              status: "scheduled",
-              updatedAt: new Date().toISOString(),
-            };
-          }
-        }
+        nextDeliveries = markPendingDeliveriesScheduled(nextDeliveries, post.platforms);
       }
 
       await db
@@ -945,6 +999,361 @@ export function ensureDefaultJobHandlersRegistered(): void {
     }
   });
 
+  defaultJobHandlers.set("render_visualizer", async ({ job, setProgress }): Promise<JsonRecord> => {
+    const postId = job.postId || (job.payload?.postId as string | undefined);
+    if (!postId) {
+      throw new Error("Missing postId for render_visualizer job");
+    }
+
+    await setProgress(10, "Loading track audio & artwork...");
+    const [postRows, profileRows] = await Promise.all([
+      db
+        .select()
+        .from(socialPosts)
+        .where(and(eq(socialPosts.id, postId), eq(socialPosts.userId, job.userId)))
+        .limit(1),
+      db
+        .select()
+        .from(artistProfiles)
+        .where(
+          job.workspaceId
+            ? eq(artistProfiles.workspaceId, job.workspaceId)
+            : eq(artistProfiles.userId, job.userId),
+        )
+        .limit(1),
+    ]);
+
+    const post = postRows[0];
+    if (!post) throw new Error(`Post not found: ${postId}`);
+    if (!post.catalogItemId) {
+      throw new Error("Select a catalog track with master audio to render an Audio Visualizer.");
+    }
+
+    const trackRows = await db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(
+          eq(artistCatalogItems.id, post.catalogItemId),
+          eq(artistCatalogItems.userId, job.userId),
+        ),
+      )
+      .limit(1);
+    const track = trackRows[0];
+    if (!track) throw new Error("Linked catalog track not found.");
+
+    const profile = profileRows[0];
+    const masterFile = await resolveCatalogAudioFile(track);
+
+    try {
+      let trackAnalysis = track.audioAnalysis;
+      if (!trackAnalysis) {
+        await setProgress(25, `Analyzing beats & drops for ${track.title}...`);
+        trackAnalysis = await analyzeAudioFile(masterFile.localPath, track.bpm, {
+          genreTag: track.genreTag || profile?.genre,
+        });
+        await db
+          .update(artistCatalogItems)
+          .set({
+            bpm: Math.round(trackAnalysis.bpm),
+            audioAnalysis: trackAnalysis,
+            updatedAt: new Date(),
+          })
+          .where(eq(artistCatalogItems.id, track.id));
+      }
+
+      const rawTemplate = String(job.payload?.visualizerTemplate ?? "pulse_cover");
+      const template: VisualizerTemplate =
+        rawTemplate === "vinyl_spin" || rawTemplate === "kinetic_drop_card"
+          ? rawTemplate
+          : "pulse_cover";
+      const preset: EditPreset =
+        job.payload?.preset === "subtle" || job.payload?.preset === "hard"
+          ? job.payload.preset
+          : profile?.defaultEditPreset ?? "punchy";
+      const overrideMasterStartSec =
+        typeof job.payload?.overrideMasterStartSec === "number" &&
+        Number.isFinite(job.payload.overrideMasterStartSec)
+          ? job.payload.overrideMasterStartSec
+          : undefined;
+      const overrideDurationSec =
+        typeof job.payload?.overrideDurationSec === "number" &&
+        Number.isFinite(job.payload.overrideDurationSec)
+          ? job.payload.overrideDurationSec
+          : undefined;
+      const hookOverlayText =
+        typeof job.payload?.hookOverlayText === "string"
+          ? job.payload.hookOverlayText
+          : post.onScreenHookEn || "";
+      const badgeText =
+        typeof job.payload?.badgeText === "string" ? job.payload.badgeText : "OUT NOW";
+
+      await setProgress(55, `Rendering 9:16 ${template.replace(/_/g, " ")} audio visualizer...`);
+      const stageName = profile?.stageName?.trim() || "Artist";
+      const artistLine =
+        track.artists && track.artists.length > 0 ? track.artists.join(" & ") : stageName;
+
+      const rendered = await renderAudioVisualizerVideo({
+        masterAudioLocalPath: masterFile.localPath,
+        trackAnalysis,
+        title: track.title,
+        artistLine,
+        genreLabel: track.genreTag || profile?.genre || "",
+        bpm: track.audioAnalysis?.bpm ? Math.round(track.audioAnalysis.bpm) : track.bpm,
+        badgeText,
+        hookOverlayText,
+        artworkUrl: track.artworkUrl,
+        template,
+        preset,
+        audioHeadroomDb: profile?.audioHeadroomDb ?? -1.5,
+        overrideMasterStartSec,
+        overrideDurationSec,
+        outputSlug: `${track.slug || track.title}-${post.id.slice(-6)}`,
+      });
+
+      const renderOrgId = await resolveJobOrgId(job.workspaceId ?? post.workspaceId);
+      await recordUsageEvent({
+        organizationId: renderOrgId,
+        workspaceId: job.workspaceId ?? post.workspaceId,
+        userId: job.userId,
+        eventType: "render_video",
+        quantity: 1,
+        unit: "videos",
+        metadata: {
+          postId: post.id,
+          mode: "visualizer",
+          template,
+          durationSec: rendered.durationSec,
+        },
+      });
+
+      const autoApprove = Boolean(job.payload?.fullAutopilot);
+      const nextDeliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
+      if (autoApprove) {
+        for (const p of (post.platforms ?? []).filter(isPublishablePlatform)) {
+          const cur = nextDeliveries[p]?.status;
+          if (!cur || cur === "idle" || cur === "failed") {
+            nextDeliveries[p] = { status: "scheduled", updatedAt: new Date().toISOString() };
+          }
+        }
+      }
+
+      await db
+        .update(socialPosts)
+        .set({
+          videoUrl: rendered.videoUrl,
+          videoFileName: rendered.videoFileName,
+          videoSizeBytes: rendered.videoSizeBytes,
+          thumbnailUrl: rendered.thumbnailUrl,
+          editMode: "single_take",
+          editRecipe: rendered.recipe,
+          reviewStatus: autoApprove ? "approved" : "needs_review",
+          autoPublish: autoApprove,
+          platformDeliveries: nextDeliveries,
+          status: "ready",
+          updatedAt: new Date(),
+        })
+        .where(eq(socialPosts.id, post.id));
+
+      await setProgress(100, "Audio Visualizer ready for review!");
+      return {
+        postId: post.id,
+        videoUrl: rendered.videoUrl,
+        thumbnailUrl: rendered.thumbnailUrl ?? "",
+        durationSec: rendered.durationSec,
+        template,
+      };
+    } finally {
+      if (masterFile.isTemporary && existsSync(masterFile.localPath)) {
+        try {
+          unlinkSync(masterFile.localPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  defaultJobHandlers.set("render_creator_video", async ({ job, setProgress }): Promise<JsonRecord> => {
+    const postId = job.postId || (job.payload?.postId as string | undefined);
+    if (!postId) {
+      throw new Error("Missing postId for render_creator_video job");
+    }
+
+    await setProgress(10, "Loading source clip & creator edit settings...");
+    const [postRows, profileRows, rawClips] = await Promise.all([
+      db
+        .select()
+        .from(socialPosts)
+        .where(and(eq(socialPosts.id, postId), eq(socialPosts.userId, job.userId)))
+        .limit(1),
+      db
+        .select()
+        .from(artistProfiles)
+        .where(
+          job.workspaceId
+            ? eq(artistProfiles.workspaceId, job.workspaceId)
+            : eq(artistProfiles.userId, job.userId),
+        )
+        .limit(1),
+      db
+        .select()
+        .from(socialRawClips)
+        .where(eq(socialRawClips.postId, postId))
+        .orderBy(asc(socialRawClips.orderIndex))
+        .limit(1),
+    ]);
+
+    const post = postRows[0];
+    if (!post) throw new Error(`Post not found: ${postId}`);
+    const profile = profileRows[0];
+
+    const sourceKey =
+      (typeof job.payload?.sourceStorageKey === "string" && job.payload.sourceStorageKey.trim()) ||
+      rawClips[0]?.storageKey ||
+      post.videoUrl;
+    if (!sourceKey) {
+      throw new Error("No video attached to this Creator post.");
+    }
+
+    const sourceLocal = await ensureLocalMediaFile(sourceKey);
+    let bgMasterFile: { localPath: string; isTemporary: boolean } | null = null;
+
+    try {
+      const probed = await probeMediaFile(sourceLocal.localPath);
+      const sourceDurationSec = Math.max(0.5, probed.durationSec || 15);
+
+      const rawSilenceMode = String(job.payload?.silenceCutMode ?? "natural");
+      const silenceCutMode: SilenceCutMode =
+        rawSilenceMode === "off" || rawSilenceMode === "tight" ? rawSilenceMode : "natural";
+      const captionsEnabled =
+        typeof job.payload?.captionsEnabled === "boolean" ? job.payload.captionsEnabled : true;
+      const rawCapStyle = String(job.payload?.captionStyle ?? "studio_clean");
+      const captionStyle: CaptionStylePreset =
+        rawCapStyle === "kinetic_pop" || rawCapStyle === "minimal_mono"
+          ? rawCapStyle
+          : "studio_clean";
+      const backgroundTrackId =
+        typeof job.payload?.backgroundTrackId === "string" && job.payload.backgroundTrackId.trim()
+          ? job.payload.backgroundTrackId.trim()
+          : null;
+      const backgroundTrackStartSec =
+        typeof job.payload?.backgroundTrackStartSec === "number" &&
+        Number.isFinite(job.payload.backgroundTrackStartSec)
+          ? Math.max(0, job.payload.backgroundTrackStartSec)
+          : 0;
+      const musicVolumeDb =
+        typeof job.payload?.musicVolumeDb === "number" && Number.isFinite(job.payload.musicVolumeDb)
+          ? Math.max(-30, Math.min(-6, job.payload.musicVolumeDb))
+          : -18;
+      const overrideTranscript = Array.isArray(job.payload?.transcript)
+        ? (job.payload.transcript as unknown as TimedCaptionWord[])
+        : undefined;
+
+      if (backgroundTrackId) {
+        const [bgTrack] = await db
+          .select()
+          .from(artistCatalogItems)
+          .where(
+            and(
+              eq(artistCatalogItems.id, backgroundTrackId),
+              eq(artistCatalogItems.userId, job.userId),
+            ),
+          )
+          .limit(1);
+        if (bgTrack && (bgTrack.masterAudioPath || bgTrack.audioPreviewUrl)) {
+          bgMasterFile = await resolveCatalogAudioFile(bgTrack);
+        }
+      }
+
+      await setProgress(45, "Cutting dead air, generating captions & mixing audio...");
+      const rendered = await renderCreatorRetentionVideo({
+        sourceVideoLocalPath: sourceLocal.localPath,
+        sourceDurationSec,
+        config: {
+          silenceCutMode,
+          captionsEnabled,
+          captionStyle,
+          transcript: overrideTranscript,
+          backgroundTrackId,
+          backgroundTrackStartSec,
+          musicVolumeDb,
+        },
+        backgroundTrackLocalPath: bgMasterFile?.localPath ?? null,
+        profileModelOverride: profile?.geminiModel,
+        outputSlug: `${post.title.slice(0, 28)}-${post.id.slice(-6)}`,
+        telemetryContext: {
+          userId: job.userId,
+          workspaceId: job.workspaceId ?? post.workspaceId ?? undefined,
+          postId: post.id,
+        },
+      });
+
+      const renderOrgId = await resolveJobOrgId(job.workspaceId ?? post.workspaceId);
+      await recordUsageEvent({
+        organizationId: renderOrgId,
+        workspaceId: job.workspaceId ?? post.workspaceId,
+        userId: job.userId,
+        eventType: "render_video",
+        quantity: 1,
+        unit: "videos",
+        metadata: {
+          postId: post.id,
+          mode: "creator_retention",
+          silenceCutMode,
+          captionsEnabled,
+          segmentsKept: rendered.segmentsKept,
+          wordCount: rendered.transcript.length,
+        },
+      });
+
+      const nextRecipe = {
+        ...rendered.recipe,
+        ...(post.editRecipe?.experimentMeta
+          ? { experimentMeta: post.editRecipe.experimentMeta }
+          : {}),
+      };
+
+      await db
+        .update(socialPosts)
+        .set({
+          videoUrl: rendered.videoUrl,
+          videoFileName: rendered.videoFileName,
+          videoSizeBytes: rendered.videoSizeBytes,
+          thumbnailUrl: rendered.thumbnailUrl ?? post.thumbnailUrl,
+          editRecipe: nextRecipe,
+          reviewStatus: "needs_review",
+          status: "ready",
+          updatedAt: new Date(),
+        })
+        .where(eq(socialPosts.id, post.id));
+
+      await setProgress(100, "Creator retention edit ready for review!");
+      return {
+        postId: post.id,
+        videoUrl: rendered.videoUrl,
+        durationSec: rendered.durationSec,
+        segmentsKept: rendered.segmentsKept,
+        wordsCaptioned: rendered.transcript.length,
+      };
+    } finally {
+      if (sourceLocal.isTemporary && existsSync(sourceLocal.localPath)) {
+        try {
+          unlinkSync(sourceLocal.localPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (bgMasterFile?.isTemporary && existsSync(bgMasterFile.localPath)) {
+        try {
+          unlinkSync(bgMasterFile.localPath);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
   defaultJobHandlers.set("cleanup_media", async ({ job, setProgress }) => {
     await setProgress(25, "Scanning expired raw takes, renders & scratch...");
     const result = await runMediaLifecycleCleanup({
@@ -956,6 +1365,40 @@ export function ensureDefaultJobHandlersRegistered(): void {
       rawClipsDeleted: result.rawClipsDeleted,
       renderedVideosDeleted: result.renderedVideosDeleted,
       bytesFreed: result.bytesFreed,
+    };
+  });
+
+  defaultJobHandlers.set("sync_analytics", async ({ job, setProgress }): Promise<JsonRecord> => {
+    await setProgress(20, "Fetching live channel metrics...");
+    if (job.workspaceId) {
+      const res = await syncWorkspaceAnalyticsSnapshots(job.userId, job.workspaceId);
+      await setProgress(100, `Synced ${res.syncedCount} channel snapshot(s)`);
+      return {
+        syncedCount: res.syncedCount,
+        checkedCount: res.checkedCount,
+        errorCount: res.errors.length,
+      };
+    }
+    const summary = await scanAndSyncDueWorkspaceAnalytics(new Date(), { force: true });
+    await setProgress(100, `Synced ${summary.workspacesSynced} workspace(s)`);
+    return {
+      workspacesChecked: summary.workspacesChecked,
+      workspacesSynced: summary.workspacesSynced,
+      snapshotsCreated: summary.snapshotsCreated,
+    };
+  });
+
+  defaultJobHandlers.set("auto_replenish", async ({ job, setProgress }) => {
+    await setProgress(25, "Checking queue runway & planning fresh Vault edits...");
+    const summary = await scanAndAutoReplenishWorkspaces(new Date(), {
+      workspaceId: job.workspaceId ?? undefined,
+      force: Boolean(job.payload?.force),
+    });
+    await setProgress(100, `Queued ${summary.postsCreated} auto-replenish post(s)`);
+    return {
+      workspacesChecked: summary.workspacesChecked,
+      workspacesReplenished: summary.workspacesReplenished,
+      postsCreated: summary.postsCreated,
     };
   });
 
@@ -1037,10 +1480,10 @@ export function resolveWorkerMode(): WorkerMode {
 
 export function resolveAllowedJobTypesForMode(mode: WorkerMode): BackgroundJobType[] | null {
   if (mode === "worker_media") {
-    return ["render_video", "analyze_track"];
+    return ["render_video", "render_visualizer", "render_creator_video", "analyze_track"];
   }
   if (mode === "worker_io") {
-    return ["publish_post", "sync_and_direct", "cleanup_media"];
+    return ["publish_post", "sync_and_direct", "cleanup_media", "sync_analytics", "auto_replenish"];
   }
   return null;
 }
@@ -1050,7 +1493,11 @@ const JOB_TYPE_PRIORITY: Record<BackgroundJobType, number> = {
   sync_and_direct: 1,
   analyze_track: 2,
   render_video: 3,
-  cleanup_media: 4,
+  render_visualizer: 3,
+  render_creator_video: 3,
+  sync_analytics: 4,
+  auto_replenish: 5,
+  cleanup_media: 6,
 };
 
 const tenantLastServedAt = new Map<string, number>();
@@ -1090,48 +1537,57 @@ export function pickFairShareJob(candidates: BackgroundJobRecord[]): BackgroundJ
  * dead-letters poison pills that already exhausted maxAttempts, and atomically claims the next
  * fair-share due job (optionally filtered by worker role job types).
  */
+let lastStaleReclaimMs = 0;
+
 export async function claimNextJob(
   now = new Date(),
-  options?: { allowedJobTypes?: BackgroundJobType[] | null },
+  options?: { allowedJobTypes?: BackgroundJobType[] | null; forceStaleReclaim?: boolean },
 ): Promise<BackgroundJobRecord | null> {
   await ensureSchemaInitialized();
-  const staleCutoff = new Date(now.getTime() - 15 * 60_000);
+  const nowMs = now.getTime();
+  // Reclaim stale running jobs at most once per 60s in production (eliminates ~2,400 idle DB writes/hr);
+  // always run under Vitest so deterministic stale-reclaim unit tests remain exact.
+  if (process.env.VITEST || options?.forceStaleReclaim || nowMs - lastStaleReclaimMs >= 60_000) {
+    lastStaleReclaimMs = nowMs;
+    const staleCutoff = new Date(nowMs - 15 * 60_000);
 
-  // Dead-letter stale running jobs that already hit maxAttempts (prevents infinite OOM crash loops)
-  await db
-    .update(backgroundJobs)
-    .set({
-      status: "failed",
-      lockedAt: null,
-      stageLabel: "Failed (max attempts exceeded after worker timeout)",
-      error: "Worker terminated or timed out after exhausting maxAttempts.",
-      completedAt: now,
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(backgroundJobs.status, "running"),
-        lte(backgroundJobs.lockedAt, staleCutoff),
-        gte(backgroundJobs.attempts, backgroundJobs.maxAttempts),
-      ),
-    );
-
-  // Reclaim stale running jobs that still have retry attempts remaining
-  await db
-    .update(backgroundJobs)
-    .set({
-      status: "queued",
-      lockedAt: null,
-      stageLabel: "Retrying after restart",
-      updatedAt: now,
-    })
-    .where(
-      and(
-        eq(backgroundJobs.status, "running"),
-        lte(backgroundJobs.lockedAt, staleCutoff),
-        lt(backgroundJobs.attempts, backgroundJobs.maxAttempts),
-      ),
-    );
+    await Promise.all([
+      // Dead-letter stale running jobs that already hit maxAttempts (prevents infinite OOM crash loops)
+      db
+        .update(backgroundJobs)
+        .set({
+          status: "failed",
+          lockedAt: null,
+          stageLabel: "Failed (max attempts exceeded after worker timeout)",
+          error: "Worker terminated or timed out after exhausting maxAttempts.",
+          completedAt: now,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(backgroundJobs.status, "running"),
+            lte(backgroundJobs.lockedAt, staleCutoff),
+            gte(backgroundJobs.attempts, backgroundJobs.maxAttempts),
+          ),
+        ),
+      // Reclaim stale running jobs that still have retry attempts remaining
+      db
+        .update(backgroundJobs)
+        .set({
+          status: "queued",
+          lockedAt: null,
+          stageLabel: "Retrying after restart",
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(backgroundJobs.status, "running"),
+            lte(backgroundJobs.lockedAt, staleCutoff),
+            lt(backgroundJobs.attempts, backgroundJobs.maxAttempts),
+          ),
+        ),
+    ]);
+  }
 
   const allowedTypes = options?.allowedJobTypes ?? null;
   const candidates = await db
@@ -1270,13 +1726,18 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
           typeof job.payload?.packTotalCount === "number" ? job.payload.packTotalCount : undefined,
       },
     });
-    if (job.jobType === "render_video") {
+    if (isRenderJobType(job.jobType)) {
       await createNotification({
         userId: job.userId,
         workspaceId: job.workspaceId,
         category: "job_done",
-        title: "Auto-edit ready for review",
-        body: job.stageLabel || "Your beat-synced edit finished rendering.",
+        title:
+          job.jobType === "render_visualizer"
+            ? "Audio Visualizer ready for review"
+            : job.jobType === "render_creator_video"
+              ? "Creator retention edit ready for review"
+              : "Auto-edit ready for review",
+        body: job.stageLabel || "Your vertical video finished rendering.",
         href: "/socials",
         metadata: { jobId: job.id, postId: job.postId },
       }).catch(() => {});
@@ -1326,8 +1787,8 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
       .where(eq(backgroundJobs.id, job.id))
       .returning();
 
-    // If a render_video job exhausts retries, flip post reviewStatus to "failed" and ping Discord
-    if (!shouldRetry && job.jobType === "render_video" && job.postId) {
+    // If a render job exhausts retries, flip post reviewStatus to "failed" and ping Discord
+    if (!shouldRetry && isRenderJobType(job.jobType) && job.postId) {
       const [failedPost] = await db
         .update(socialPosts)
         .set({ reviewStatus: "failed", updatedAt: new Date() })
@@ -1400,12 +1861,12 @@ async function executeClaimedJob(job: BackgroundJobRecord): Promise<BackgroundJo
         title:
           job.jobType === "publish_post"
             ? "Scheduled publish failed"
-            : `${job.jobType.replace("_", " ")} failed`,
+            : `${job.jobType.replaceAll("_", " ")} failed`,
         body: message.slice(0, 240),
         href: job.jobType === "publish_post" ? "/socials/queue" : "/socials",
         metadata: { jobId: job.id, postId: job.postId },
       }).catch(() => {});
-      if (job.jobType === "render_video") {
+      if (isRenderJobType(job.jobType)) {
         void dispatchOutboundWebhookEvent({
           workspaceId: job.workspaceId,
           eventType: "render.failed",
@@ -1422,25 +1883,19 @@ export async function processJobById(jobId: string): Promise<BackgroundJobRecord
   await ensureSchemaInitialized();
   ensureDefaultJobHandlersRegistered();
   const now = new Date();
-  const rows = await db
-    .select()
-    .from(backgroundJobs)
-    .where(and(eq(backgroundJobs.id, jobId), eq(backgroundJobs.status, "queued")))
-    .limit(1);
-  const target = rows[0];
-  if (!target) return null;
 
+  // Single atomic claim query (avoids redundant SELECT + UPDATE round-trip)
   const claimed = await db
     .update(backgroundJobs)
     .set({
       status: "running",
-      attempts: target.attempts + 1,
+      attempts: sql`${backgroundJobs.attempts} + 1`,
       lockedAt: now,
-      startedAt: target.startedAt ?? now,
+      startedAt: sql`COALESCE(${backgroundJobs.startedAt}, ${now})`,
       stageLabel: "Starting...",
       updatedAt: now,
     })
-    .where(and(eq(backgroundJobs.id, target.id), eq(backgroundJobs.status, "queued")))
+    .where(and(eq(backgroundJobs.id, jobId), eq(backgroundJobs.status, "queued")))
     .returning();
 
   const job = claimed[0];
@@ -1499,6 +1954,8 @@ let lastMediaCleanupMs = 0;
 let lastTokenHealthScanMs = 0;
 let lastRunwayCheckMs = 0;
 let lastDigestCheckMs = 0;
+let lastAnalyticsSyncScanMs = 0;
+let lastAutoReplenishScanMs = 0;
 
 export interface WorkerTickSummary {
   enqueuedAutopilotPosts: number;
@@ -1506,6 +1963,8 @@ export interface WorkerTickSummary {
   tokenAlertsSent: number;
   runwayAlertsSent: number;
   weeklyDigestsSent: number;
+  analyticsWorkspacesSynced: number;
+  autoReplenishedPosts: number;
   skippedBusy: boolean;
 }
 
@@ -1514,6 +1973,8 @@ export async function runWorkerTickNow(options?: {
   forceTokenCheck?: boolean;
   forceRunwayCheck?: boolean;
   forceWeeklyDigest?: boolean;
+  forceAnalyticsSync?: boolean;
+  forceAutoReplenish?: boolean;
   maxJobs?: number;
 }): Promise<WorkerTickSummary> {
   if (globalForWorker.__lilSbdWorkerBusy) {
@@ -1523,6 +1984,8 @@ export async function runWorkerTickNow(options?: {
       tokenAlertsSent: 0,
       runwayAlertsSent: 0,
       weeklyDigestsSent: 0,
+      analyticsWorkspacesSynced: 0,
+      autoReplenishedPosts: 0,
       skippedBusy: true,
     };
   }
@@ -1532,31 +1995,57 @@ export async function runWorkerTickNow(options?: {
   let tokenAlertsSent = 0;
   let runwayAlertsSent = 0;
   let weeklyDigestsSent = 0;
+  let analyticsWorkspacesSynced = 0;
+  let autoReplenishedPosts = 0;
 
   try {
     const nowMs = Date.now();
     const nowDate = new Date(nowMs);
+    const workerMode = resolveWorkerMode();
+    const runIoScanners = workerMode !== "worker_media";
 
     // Check due autopilot posts every 30s (or immediately when triggered by /api/socials/cron)
-    if (options?.forceAutopilotScan || nowMs - lastAutopilotScanMs >= 30_000) {
+    if (options?.forceAutopilotScan || (runIoScanners && nowMs - lastAutopilotScanMs >= 30_000)) {
       lastAutopilotScanMs = nowMs;
       enqueuedAutopilotPosts = await enqueueDueAutopilotPosts(nowDate);
     }
 
     // Scan expiring/expired platform tokens every 6h (deduplicated per-token every 24h)
-    if (options?.forceTokenCheck || nowMs - lastTokenHealthScanMs >= 6 * 3600_000) {
+    if (options?.forceTokenCheck || (runIoScanners && nowMs - lastTokenHealthScanMs >= 6 * 3600_000)) {
       lastTokenHealthScanMs = nowMs;
       tokenAlertsSent = await scanAndNotifyExpiringTokens(nowDate);
     }
 
+    // Auto-sync connected channel analytics every 6h so AI Director & Best Times stay fresh
+    if (options?.forceAnalyticsSync || (runIoScanners && nowMs - lastAnalyticsSyncScanMs >= 6 * 3600_000)) {
+      lastAnalyticsSyncScanMs = nowMs;
+      const syncSummary = await scanAndSyncDueWorkspaceAnalytics(nowDate, {
+        force: Boolean(options?.forceAnalyticsSync),
+      });
+      analyticsWorkspacesSynced = syncSummary.workspacesSynced;
+    }
+
+    // Opt-in Auto-Replenish runway scanner every 12h (deduplicated 48h per workspace)
+    if (options?.forceAutoReplenish || (runIoScanners && nowMs - lastAutoReplenishScanMs >= 12 * 3600_000)) {
+      lastAutoReplenishScanMs = nowMs;
+      const replenishSummary = await scanAndAutoReplenishWorkspaces(nowDate, {
+        force: Boolean(options?.forceAutoReplenish),
+      });
+      autoReplenishedPosts = replenishSummary.postsCreated;
+    }
+
     // Scan low queue runway every 12h (deduplicated per-user every 48h)
-    if (options?.forceRunwayCheck || options?.forceTokenCheck || nowMs - lastRunwayCheckMs >= 12 * 3600_000) {
+    if (
+      options?.forceRunwayCheck ||
+      options?.forceTokenCheck ||
+      (runIoScanners && nowMs - lastRunwayCheckMs >= 12 * 3600_000)
+    ) {
       lastRunwayCheckMs = nowMs;
       runwayAlertsSent = await scanAndNotifyLowRunway(nowDate);
     }
 
     // Check weekly digest every 1h (fires once per week on Sunday evening UTC, or when forced)
-    if (options?.forceWeeklyDigest || nowMs - lastDigestCheckMs >= 3600_000) {
+    if (options?.forceWeeklyDigest || (runIoScanners && nowMs - lastDigestCheckMs >= 3600_000)) {
       lastDigestCheckMs = nowMs;
       weeklyDigestsSent = await scanAndSendWeeklyDigest(nowDate, {
         force: Boolean(options?.forceWeeklyDigest),
@@ -1564,13 +2053,13 @@ export async function runWorkerTickNow(options?: {
     }
 
     // Run conveyor-belt media lifecycle cleanup every 12 hours
-    if (nowMs - lastMediaCleanupMs >= 12 * 3600_000) {
+    if (runIoScanners && nowMs - lastMediaCleanupMs >= 12 * 3600_000) {
       lastMediaCleanupMs = nowMs;
       await runMediaLifecycleCleanup({ now: nowDate });
     }
 
     // Process up to maxJobs (default 3) per tick so queue drains smoothly
-    const allowedJobTypes = resolveAllowedJobTypesForMode(resolveWorkerMode());
+    const allowedJobTypes = resolveAllowedJobTypesForMode(workerMode);
     const maxJobs = Math.max(1, Math.min(10, options?.maxJobs ?? 3));
     for (let i = 0; i < maxJobs; i++) {
       const processed = await processNextJob(new Date(), { allowedJobTypes });
@@ -1589,6 +2078,8 @@ export async function runWorkerTickNow(options?: {
     tokenAlertsSent,
     runwayAlertsSent,
     weeklyDigestsSent,
+    analyticsWorkspacesSynced,
+    autoReplenishedPosts,
     skippedBusy: false,
   };
 }

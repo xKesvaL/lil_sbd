@@ -33,6 +33,60 @@ export const publishablePlatformSchema = z.enum([
 
 export const editPresetSchema = z.enum(["subtle", "punchy", "hard"]);
 
+export const visualizerTemplateSchema = z.enum([
+  "pulse_cover",
+  "vinyl_spin",
+  "kinetic_drop_card",
+]);
+
+export const hookOverlayStyleSchema = z.enum(["clean_pill", "kinetic_pop", "bold_headline"]);
+
+export const silenceCutModeSchema = z.enum(["off", "natural", "tight"]);
+
+export const captionStylePresetSchema = z.enum(["studio_clean", "kinetic_pop", "minimal_mono"]);
+
+export const timedCaptionWordSchema = z.object({
+  word: z.string().min(1).max(40),
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+});
+
+export const renderCreatorVideoInputSchema = z.object({
+  postId: z.string().min(1),
+  silenceCutMode: silenceCutModeSchema.default("natural"),
+  captionsEnabled: z.boolean().default(true),
+  captionStyle: captionStylePresetSchema.default("studio_clean"),
+  transcript: z.array(timedCaptionWordSchema).max(600).optional(),
+  backgroundTrackId: z.string().nullable().optional(),
+  backgroundTrackStartSec: z.number().min(0).max(3600).optional(),
+  musicVolumeDb: z.number().min(-30).max(-6).optional(),
+});
+
+export const createHookVariantPackInputSchema = z.object({
+  sourcePostId: z.string().min(1),
+  hookOverlayStyle: hookOverlayStyleSchema.default("kinetic_pop"),
+});
+
+export const createVisualizerPostInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  existingPostId: z.string().min(1).optional(),
+  template: visualizerTemplateSchema.default("pulse_cover"),
+  preset: editPresetSchema.optional(),
+  hookOverlayText: z.string().max(90).optional(),
+  badgeText: z.string().max(32).optional(),
+  overrideMasterStartSec: z.number().finite().min(0).optional(),
+  overrideDurationSec: z.number().finite().min(4).max(35).optional(),
+  platforms: z.array(publishablePlatformSchema).optional(),
+  fullAutopilot: z.boolean().optional(),
+});
+
+export const autoFillCampaignPostsInputSchema = z.object({
+  campaignId: z.string().min(1),
+  source: z.enum(["vault", "visualizer"]).default("visualizer"),
+  visualizerTemplate: visualizerTemplateSchema.default("pulse_cover"),
+  preset: editPresetSchema.optional(),
+});
+
 export const colorGradePresetSchema = z.enum([
   "clean_natural",
   "midnight_purple",
@@ -124,6 +178,7 @@ export const createAutoEditPostInputSchema = z.object({
   platforms: z.array(publishablePlatformSchema).optional(),
   burnHookOverlay: z.boolean().optional(),
   hookOverlayText: z.string().optional(),
+  hookOverlayStyle: hookOverlayStyleSchema.optional(),
   fullAutopilot: z.boolean().optional(),
   overrideMasterStartSec: z.number().finite().min(0).optional(),
   overrideDurationSec: z.number().finite().min(3).max(45).optional(),
@@ -137,6 +192,7 @@ export const createContentPackInputSchema = z.object({
   platforms: z.array(publishablePlatformSchema).optional(),
   burnHookOverlay: z.boolean().optional(),
   hookOverlayText: z.string().optional(),
+  hookOverlayStyle: hookOverlayStyleSchema.optional(),
   fullAutopilot: z.boolean().optional(),
 });
 
@@ -164,6 +220,7 @@ export const rerenderPostInputSchema = z.object({
   audioHeadroomDb: z.number().min(-6).max(0).optional(),
   burnHookOverlay: z.boolean().optional(),
   hookOverlayText: z.string().optional(),
+  hookOverlayStyle: hookOverlayStyleSchema.optional(),
   forceResync: z.boolean().optional(),
   variationSeed: z.number().int().optional(),
 });
@@ -200,6 +257,14 @@ export const copyTemplatesConfigSchema = z.object({
   hashtags: z.string().max(300).optional(),
 });
 
+export const autoReplenishModeSchema = z.enum(["review_inbox", "autopilot_queue"]);
+
+export const applyOptimalCadenceInputSchema = z.object({
+  cadenceDays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+  cadenceTime: z.string().regex(/^\d{1,2}:\d{2}$/, "Use HH:MM format"),
+  enableSmartSlots: z.boolean().optional(),
+});
+
 export const updateArtistProfileInputSchema = z.object({
   stageName: z.string().min(1),
   genre: z.string().min(1),
@@ -214,6 +279,10 @@ export const updateArtistProfileInputSchema = z.object({
   cadenceDays: z.array(z.number().int().min(0).max(6)).optional(),
   cadenceTime: z.string().optional(),
   avoidConsecutiveTrack: z.boolean().optional(),
+  smartSlotsEnabled: z.boolean().optional(),
+  autoReplenishEnabled: z.boolean().optional(),
+  autoReplenishMinRunwayDays: z.number().int().min(1).max(30).optional(),
+  autoReplenishMode: autoReplenishModeSchema.optional(),
   fullAutopilot: z.boolean().optional(),
   alwaysPreviewSync: z.boolean().optional(),
   defaultEditPreset: editPresetSchema.optional(),
@@ -381,4 +450,42 @@ export const applyWeeklyAiSyncInputSchema = z.object({
   rawAiResponse: z.string().min(10).max(40_000),
   payload: weeklyAiSyncPayloadSchema,
   activateFirstExperiment: z.boolean().default(true),
+});
+
+// ============================================================================
+// Industry & Release Leverage (Zero-API Track Import & DJ Promo Kits)
+// ============================================================================
+
+export const importTrackLinksInputSchema = z.object({
+  url: z.string().url("Enter a valid https:// track URL"),
+});
+
+export const createPromoKitInputSchema = z.object({
+  catalogItemId: z.string().min(1),
+  campaignId: z.string().nullable().optional(),
+  title: z.string().max(140).optional(),
+  pressNote: z.string().max(1500).optional(),
+  requireFeedbackForDownload: z.boolean().optional(),
+  allowMasterDownload: z.boolean().optional(),
+  includeTeaserClips: z.boolean().optional(),
+  expiresInDays: z.number().int().min(1).max(180).optional(),
+});
+
+export const revokePromoKitInputSchema = z.object({
+  kitId: z.string().min(1),
+});
+
+export const getPublicPromoKitInputSchema = z.object({
+  token: z.string().min(1),
+});
+
+export const submitPublicPromoKitFeedbackInputSchema = z.object({
+  token: z.string().min(1),
+  recipientName: z.string().min(1).max(80),
+  recipientEmail: z.string().email().max(140),
+  affiliation: z.string().max(100).optional(),
+  rating: z.number().int().min(1).max(5),
+  willSupport: z.boolean(),
+  favoriteDropLabel: z.string().max(60).nullable().optional(),
+  comment: z.string().max(1000).optional(),
 });

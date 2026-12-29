@@ -22,9 +22,24 @@ export {
   resolvePrimaryTrackLink,
 };
 
-import { getZonedDateParts, zonedWallClockToUtc } from "./autopilot-scheduler.server";
+import {
+  getZonedDateParts,
+  parseCadenceTime,
+  zonedWallClockToUtc,
+} from "./autopilot-scheduler.server";
 
 const DAY_MS = 86_400_000;
+const SHORT_UTC_DATE_FMT = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+
+export function formatShortUtcDate(date: Date | string): string {
+  const d = typeof date === "string" ? new Date(date) : date;
+  if (Number.isNaN(d.getTime())) return "";
+  return SHORT_UTC_DATE_FMT.format(d);
+}
 
 export function extractCollaborators(
   artists?: string[] | null,
@@ -105,11 +120,7 @@ export function computeReleasePhase(
     (startOfUtcDayMs(releaseDate) - startOfUtcDayMs(referenceDate)) / DAY_MS,
   );
 
-  const formattedDate = releaseDate.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  });
+  const formattedDate = formatShortUtcDate(releaseDate);
 
   if (daysUntilRelease >= 4) {
     return {
@@ -168,8 +179,8 @@ export function computeReleasePhase(
     label: "Catalog",
     badgeSuggestion: isFreeDownload ? "FREE DL" : "OUT NOW",
     aiCopyDirective: isFreeDownload
-      ? `CATALOG FREE DOWNLOAD: Highlight the track's energy and remind DJs/listeners the free download is available on lilsbd.com.`
-      : `CATALOG TRACK: Direct music showcase highlighting the drop or kick switch, with the /listen smart link.`,
+      ? `CATALOG FREE DOWNLOAD: Highlight the track's energy and remind DJs/listeners the free download is available at the download link.`
+      : `CATALOG TRACK: Direct music showcase highlighting the drop or standout section, with the smart link.`,
   };
 }
 
@@ -199,37 +210,46 @@ export function buildDateAtCadenceTime(
   cadenceTime = "18:00",
   timezone = "UTC",
 ): Date {
-  const [hStr, mStr] = cadenceTime.split(":");
-  const hours = Number.isFinite(Number(hStr)) ? Math.max(0, Math.min(23, Number(hStr))) : 18;
-  const mins = Number.isFinite(Number(mStr)) ? Math.max(0, Math.min(59, Number(mStr))) : 0;
+  const { hour: hours, minute: mins } = parseCadenceTime(cadenceTime);
   const shifted = new Date(releaseDate.getTime() + dayOffset * DAY_MS);
   const zoned = getZonedDateParts(shifted, timezone || "UTC");
   return zonedWallClockToUtc(zoned.year, zoned.month, zoned.day, hours, mins, timezone || "UTC");
 }
 
 export function buildReleaseRolloutPlan(params: {
-  track?: Pick<
-    ArtistCatalogItemRecord,
-    "title" | "slug" | "bpm" | "artists" | "collaboratorHandles" | "isFreeDownload" | "streamingLinks"
-  > | null;
+  track?:
+    | (Pick<
+        ArtistCatalogItemRecord,
+        "title" | "slug" | "bpm" | "artists" | "collaboratorHandles" | "isFreeDownload" | "streamingLinks"
+      > & { genreTag?: string | null })
+    | null;
   title: string;
   campaignType: CampaignType;
   releaseDate: Date;
   stageName?: string;
+  genre?: string | null;
   defaultBioLink?: string;
   cadenceTime?: string;
   timezone?: string;
 }): ReleaseRolloutPlan {
   const title = params.track?.title || params.title;
-  const bpm = params.track?.bpm ?? 200;
+  const bpm = params.track?.bpm ?? 128;
+  const resolvedGenre = (params.genre ?? params.track?.genreTag ?? "").trim();
+  const genreDescriptor = resolvedGenre ? ` ${resolvedGenre}` : "";
   const freeBootleg =
     params.campaignType === "free_bootleg_drop" ||
     (params.track ? isFreeDownloadBootleg(params.track) : false);
+  const rawBio = params.defaultBioLink?.trim() || "";
   const smartLink = params.track?.slug
     ? freeBootleg
-      ? buildTrackDownloadLink(params.track.slug, params.defaultBioLink)
-      : buildTrackSmartLink(params.track.slug, params.defaultBioLink)
-    : normalizeBaseSiteUrl(params.defaultBioLink);
+      ? buildTrackDownloadLink(params.track.slug, rawBio || undefined)
+      : buildTrackSmartLink(params.track.slug, rawBio || undefined)
+    : rawBio
+      ? normalizeBaseSiteUrl(rawBio)
+      : "";
+  const linkTail = smartLink ? ` — ${smartLink}` : "";
+  const linkLine = smartLink ? `\n\nListen everywhere: ${smartLink}` : "";
+  const downloadLine = smartLink ? `\n\nGrab it directly at ${smartLink}` : "";
 
   const collaborators = extractCollaborators(params.track?.artists, params.stageName);
   const handles = normalizeCollaboratorHandles(params.track?.collaboratorHandles);
@@ -240,11 +260,7 @@ export function buildReleaseRolloutPlan(params: {
         ? ` with ${collaborators.join(" & ")}`
         : "";
 
-  const releaseDateStr = params.releaseDate.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    timeZone: "UTC",
-  });
+  const releaseDateStr = formatShortUtcDate(params.releaseDate);
 
   let rawSteps: PlannedRolloutStep[];
 
@@ -286,7 +302,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:42 - 1:00 (Main Drop)",
         onScreenHook: `${title} — Free Download Out Now`,
-        caption: `${title}${collabSuffix} (${bpm} BPM) is live now as a free WAV & MP3 download.\n\nGrab it directly at ${smartLink}`,
+        caption: `${title}${collabSuffix} (${bpm} BPM) is live now as a free WAV & MP3 download.${downloadLine}`,
         shotList: [
           "Post highest-energy drop cut",
           "Publish the FREE DL 9:16 Promo Story Card to IG Stories",
@@ -295,12 +311,12 @@ export function buildReleaseRolloutPlan(params: {
       {
         dayOffset: 4,
         phase: "post_release",
-        titleSuffix: "Second Drop / Kick Switch Cut",
+        titleSuffix: "Second Drop / Switch Cut",
         pillar: "drop_showcase",
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "1:15 - 1:32 (2nd Drop)",
-        onScreenHook: `2nd drop switch on ${title} (${bpm} BPM)`,
-        caption: `Second half of ${title}${collabSuffix}. Free WAV & MP3 still up for DJ sets — ${smartLink}`,
+        onScreenHook: `2nd drop on ${title} (${bpm} BPM)`,
+        caption: `Second half of ${title}${collabSuffix}. Free WAV & MP3 still up for DJ sets${linkTail}`,
         shotList: ["Pair 2nd drop with fresh Vault B-roll or performance take"],
       },
     ];
@@ -314,19 +330,19 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:40 - 0:56 (Lead Drop)",
         onScreenHook: `${title} — dropping ${releaseDateStr}`,
-        caption: `First look at ${title}${collabSuffix} (${bpm} BPM). Full project lands ${releaseDateStr}.`,
+        caption: `First look at ${title}${collabSuffix} (${bpm} BPM${genreDescriptor}). Full project lands ${releaseDateStr}.`,
         shotList: ["Quick performance cut or studio teaser on the lead drop"],
       },
       {
         dayOffset: -5,
         phase: "teaser",
-        titleSuffix: "Heavy vs. Melodic Contrast Cut",
+        titleSuffix: "Contrast & Energy Cut",
         pillar: "drop_showcase",
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:55 - 1:15 (Switch)",
-        onScreenHook: `${title} — melodic tension into zaag pressure`,
-        caption: `How ${title}${collabSuffix} balances atmosphere and raw zaag impact. Out ${releaseDateStr}.`,
-        shotList: ["Frame buildup -> drop switch transition cleanly"],
+        onScreenHook: `${title} — buildup into full impact`,
+        caption: `How ${title}${collabSuffix} builds tension into the main drop. Out ${releaseDateStr}.`,
+        shotList: ["Frame buildup -> drop transition cleanly"],
       },
       {
         dayOffset: -1,
@@ -336,7 +352,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:42 - 0:58 (Climax)",
         onScreenHook: `${title} drops tomorrow`,
-        caption: `Tomorrow. ${title}${collabSuffix} goes live everywhere — ${smartLink}`,
+        caption: `Tomorrow. ${title}${collabSuffix} goes live everywhere${linkTail}`,
         shotList: ["Generate TOMORROW Promo Story Card and schedule IG Story"],
       },
       {
@@ -347,18 +363,18 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:42 - 1:02 (Main Drop)",
         onScreenHook: `${title} — Out Now Everywhere`,
-        caption: `${title}${collabSuffix} is officially out on all streaming platforms.\n\nListen everywhere: ${smartLink}`,
+        caption: `${title}${collabSuffix} is officially out on all streaming platforms.${linkLine}`,
         shotList: ["Publish launch Reel/Short + OUT NOW Promo Story Card"],
       },
       {
         dayOffset: 4,
         phase: "post_release",
-        titleSuffix: "Standout Kick Switch Showcase",
+        titleSuffix: "Standout Section Showcase",
         pillar: "drop_showcase",
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "1:12 - 1:30 (2nd Drop)",
-        onScreenHook: `Favorite switch from ${title} (${bpm} BPM)`,
-        caption: `One of the hardest sections on ${title}${collabSuffix}. Full project live now — ${smartLink}`,
+        onScreenHook: `Favorite moment from ${title} (${bpm} BPM)`,
+        caption: `One of the standout sections on ${title}${collabSuffix}. Full project live now${linkTail}`,
         shotList: ["Use 2nd drop or Vault B-roll mashup"],
       },
       {
@@ -369,7 +385,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "1:35 - 1:52 (Final Drop)",
         onScreenHook: `${title} · ${bpm} BPM`,
-        caption: `Still spinning ${title}${collabSuffix} at full volume. Stream it here: ${smartLink}`,
+        caption: `Still spinning ${title}${collabSuffix} at full volume.${smartLink ? ` Stream it here: ${smartLink}` : ""}`,
         shotList: ["High-energy cut highlighting the climax drop"],
       },
     ];
@@ -384,7 +400,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:40 - 0:56 (1st Drop)",
         onScreenHook: `New ID: ${title} (${bpm} BPM) — out ${releaseDateStr}`,
-        caption: `First preview of ${title}${collabSuffix} (${bpm} BPM). Heavy zaag kicks with a real melodic backbone. Dropping ${releaseDateStr}.`,
+        caption: `First preview of ${title}${collabSuffix} (${bpm} BPM${genreDescriptor}). Dropping ${releaseDateStr}.`,
         shotList: [
           "Film raw vertical performance take or pull high-energy Vault clip",
           "Sync buildup into 1st drop impact",
@@ -393,13 +409,13 @@ export function buildReleaseRolloutPlan(params: {
       {
         dayOffset: -6,
         phase: "teaser",
-        titleSuffix: "Kick Switch Preview",
+        titleSuffix: "Second Section Preview",
         pillar: "drop_showcase",
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
-        audioTimestamp: "1:08 - 1:24 (Kick Switch)",
-        onScreenHook: `${title} — kick switch test (${bpm} BPM)`,
-        caption: `Dialing in the second section of ${title}${collabSuffix}. Drops ${releaseDateStr} — ${smartLink}`,
-        shotList: ["Frame the kick switch transition on a bar boundary"],
+        audioTimestamp: "1:08 - 1:24 (2nd Section)",
+        onScreenHook: `${title} — second section preview (${bpm} BPM)`,
+        caption: `Dialing in the second section of ${title}${collabSuffix}. Drops ${releaseDateStr}${linkTail}`,
+        shotList: ["Frame the section switch transition on a bar boundary"],
       },
       {
         dayOffset: -3,
@@ -409,7 +425,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:38 - 0:56 (Buildup + Drop)",
         onScreenHook: `${title} drops in 3 days`,
-        caption: `3 days until ${title}${collabSuffix} (${bpm} BPM) goes live. Pre-save / details: ${smartLink}`,
+        caption: `3 days until ${title}${collabSuffix} (${bpm} BPM) goes live.${smartLink ? ` Pre-save / details: ${smartLink}` : ""}`,
         shotList: [
           "Generate 3 DAYS 9:16 Promo Story Card",
           "Share countdown Reel across IG, TikTok & Shorts",
@@ -423,7 +439,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:42 - 1:00 (Peak Drop)",
         onScreenHook: `${title} drops tomorrow`,
-        caption: `Tomorrow. ${title}${collabSuffix} lands on Spotify, SoundCloud, Apple Music & YouTube Music — ${smartLink}`,
+        caption: `Tomorrow. ${title}${collabSuffix} lands on Spotify, SoundCloud, Apple Music & YouTube Music${linkTail}`,
         shotList: ["Generate TOMORROW Promo Story Card and publish/schedule to IG Stories"],
       },
       {
@@ -434,7 +450,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:42 - 1:02 (Main Drop)",
         onScreenHook: `${title} — Out Now (${bpm} BPM)`,
-        caption: `${title}${collabSuffix} (${bpm} BPM) is officially out everywhere.\n\nListen on Spotify, SoundCloud, Apple Music & YouTube: ${smartLink}`,
+        caption: `${title}${collabSuffix} (${bpm} BPM) is officially out everywhere.${smartLink ? `\n\nListen on Spotify, SoundCloud, Apple Music & YouTube: ${smartLink}` : ""}`,
         shotList: [
           "Publish main Release Day Reel/Short/TikTok",
           "Publish OUT NOW 9:16 Promo Story Card to IG Stories",
@@ -448,7 +464,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "1:15 - 1:32 (2nd Drop)",
         onScreenHook: `2nd drop on ${title} (${bpm} BPM)`,
-        caption: `The second drop on ${title}${collabSuffix} hits differently on full volume. Stream it everywhere: ${smartLink}`,
+        caption: `The second drop on ${title}${collabSuffix} hits differently on full volume.${smartLink ? ` Stream it everywhere: ${smartLink}` : ""}`,
         shotList: ["Cut right into the 2nd drop switch"],
       },
       {
@@ -459,7 +475,7 @@ export function buildReleaseRolloutPlan(params: {
         platforms: ["instagram_reels", "tiktok", "youtube_shorts"],
         audioTimestamp: "0:44 - 1:00 (Drop Cut)",
         onScreenHook: `${title} · ${bpm} BPM`,
-        caption: `${title}${collabSuffix} is out now across all platforms — ${smartLink}`,
+        caption: `${title}${collabSuffix} is out now across all platforms${linkTail}`,
         shotList: ["Quick 1-click Vault B-roll cut for sustained week-2 momentum"],
       },
     ];
@@ -468,14 +484,16 @@ export function buildReleaseRolloutPlan(params: {
   const checklist: ReleaseChecklistItem[] = [
     {
       id: "chk-master",
-      label: "Upload master WAV/MP3 & run Audio Brain v2 analysis",
+      label: "Upload master WAV/MP3 & run Audio Brain analysis",
       phase: "teaser",
       dayOffset: -10,
       completed: false,
     },
     {
       id: "chk-smartlink",
-      label: `Verify smart link & collaborator handles (${smartLink})`,
+      label: smartLink
+        ? `Verify smart link & collaborator handles (${smartLink})`
+        : "Verify streaming links & collaborator handles",
       phase: "countdown",
       dayOffset: -3,
       completed: false,

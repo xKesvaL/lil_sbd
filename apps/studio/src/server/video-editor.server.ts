@@ -1,6 +1,5 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type {
   ColorGradePreset,
@@ -8,10 +7,20 @@ import type {
   EditPreset,
   EditRecipeFxEvent,
   EditRecipeSegment,
+  HookOverlayStyle,
   PostEditRecipe,
   TrackAudioAnalysis,
   TrackDropSection,
 } from "@lilsbd/db/schema";
+import { buildMusicHookAssSubtitles } from "./caption-pipeline.server";
+import {
+  buildDrawtextFontArg,
+  buildMasterAudioFilter,
+  extractAndUploadThumbnail,
+  runFfmpeg as runSharedFfmpeg,
+  sanitizeMediaSlug,
+  wrapBalancedTwoLines,
+} from "./ffmpeg-utils.server";
 import {
   buildStorageKey,
   ensureLocalMediaFile,
@@ -35,6 +44,7 @@ export interface SingleTakePlanInput {
   audioHeadroomDb: number;
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
+  hookOverlayStyle?: HookOverlayStyle;
   /** Optional user override from Quick Tweak */
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
@@ -292,6 +302,7 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
     audioHeadroomDb,
     burnHookOverlay = false,
     hookOverlayText,
+    hookOverlayStyle,
   } = input;
 
   // Overlap window in master track coordinates where BOTH raw clip and master track exist
@@ -493,6 +504,7 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
     audioHeadroomDb: Number(Math.max(-6, Math.min(0, audioHeadroomDb)).toFixed(2)),
     burnHookOverlay,
     hookOverlayText: hookOverlayText?.trim() || undefined,
+    ...(hookOverlayStyle ? { hookOverlayStyle } : {}),
     segments: [
       {
         clipId,
@@ -503,46 +515,6 @@ export function buildSingleTakeEditRecipe(input: SingleTakePlanInput): PostEditR
     ],
     fxEvents,
   };
-}
-
-/**
- * Splits a hook text line into at most 2 balanced lines for crisp 9:16 readability
- * so longer hooks never clip near the left/right edges of Reels/TikTok/Shorts.
- */
-function wrapHookOverlayLines(rawText: string, maxCharsPerLine = 26): string[] {
-  const clean = rawText.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 68);
-  if (!clean) return [];
-  if (clean.length <= maxCharsPerLine) return [clean];
-
-  const words = clean.split(" ");
-  if (words.length <= 1) return [clean];
-
-  const targetMid = Math.ceil(clean.length / 2);
-  let bestSplit = 1;
-  let bestDiff = Infinity;
-  for (let i = 1; i < words.length; i++) {
-    const leftLen = words.slice(0, i).join(" ").length;
-    const diff = Math.abs(leftLen - targetMid);
-    if (diff < bestDiff) {
-      bestDiff = diff;
-      bestSplit = i;
-    }
-  }
-
-  return [words.slice(0, bestSplit).join(" "), words.slice(bestSplit).join(" ")].filter(Boolean);
-}
-
-function findDrawtextFontFile(): string | null {
-  const candidates = [
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    "C:/Windows/Fonts/arialbd.ttf",
-    "C:/Windows/Fonts/segoeui.ttf",
-  ];
-  for (const path of candidates) {
-    if (existsSync(path)) return path;
-  }
-  return null;
 }
 
 /**
@@ -558,6 +530,8 @@ export function buildColorGradeFilters(
   contrastBoostExpr?: string,
 ): string[] {
   const grade: ColorGradePreset = colorGrade ?? "clean_natural";
+  const isDynamic = brightnessExpr !== "0" || Boolean(contrastBoostExpr);
+  const evalSuffix = isDynamic ? ":eval=frame" : "";
   const formatContrast = (c: number) =>
     contrastBoostExpr ? `'${c}+${contrastBoostExpr}'` : String(c);
 
@@ -566,7 +540,7 @@ export function buildColorGradeFilters(
       const c = Number((baseContrast * 1.06).toFixed(3));
       const s = Number((baseSaturation * 1.03).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.95:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.95:brightness='${brightnessExpr}'${evalSuffix}`,
         `colorbalance=rs=0.022:gs=-0.032:bs=0.155:rm=0.008:gm=-0.026:bm=0.115:rh=-0.004:gh=-0.008:bh=0.048`,
       ];
     }
@@ -574,7 +548,7 @@ export function buildColorGradeFilters(
       const c = Number((baseContrast * 1.07).toFixed(3));
       const s = Number((baseSaturation * 1.02).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.93:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.93:brightness='${brightnessExpr}'${evalSuffix}`,
         `colorbalance=rs=-0.018:gs=-0.010:bs=0.020:rm=0.044:gm=0.008:bm=-0.056:rh=0.068:gh=0.022:bh=-0.072`,
       ];
     }
@@ -582,7 +556,7 @@ export function buildColorGradeFilters(
       const c = Number((baseContrast * 1.11).toFixed(3));
       const s = Number((baseSaturation * 0.78).toFixed(3));
       return [
-        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.94:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(c)}:saturation=${s}:gamma=0.94:brightness='${brightnessExpr}'${evalSuffix}`,
         `colorbalance=rs=-0.022:gs=-0.004:bs=0.026:rm=-0.012:gm=0.000:bm=0.016:rh=0.006:gh=0.006:bh=0.010`,
         `unsharp=3:3:0.55:3:3:0.0`,
       ];
@@ -590,7 +564,7 @@ export function buildColorGradeFilters(
     case "clean_natural":
     default:
       return [
-        `eq=contrast=${formatContrast(baseContrast)}:saturation=${baseSaturation}:brightness='${brightnessExpr}':eval=frame`,
+        `eq=contrast=${formatContrast(baseContrast)}:saturation=${baseSaturation}:brightness='${brightnessExpr}'${evalSuffix}`,
       ];
   }
 }
@@ -808,13 +782,36 @@ export function buildSingleTakeFiltergraph(
       : []),
   ];
 
-  // Optional burned-in hook text: crisp bold safe-zone pill with intro fade-in & timed fade-out
+  // Optional burned-in hook text: supports kinetic ASS pop-in / bold headline OR classic safe-zone pill
   if (recipe.burnHookOverlay && recipe.hookOverlayText) {
-    const lines = wrapHookOverlayLines(recipe.hookOverlayText);
     const tempFiles: string[] = [];
+    const hookStyle: HookOverlayStyle = recipe.hookOverlayStyle ?? "clean_pill";
+
+    if (hookStyle === "kinetic_pop" || hookStyle === "bold_headline") {
+      const assPath = join(getScratchDir(), `music-hook-${randomUUID()}.ass`);
+      const assContent = buildMusicHookAssSubtitles({
+        hookText: recipe.hookOverlayText,
+        style: hookStyle,
+        durationSec,
+        dropImpactRelSec: primaryDropFlash?.timeSec ?? null,
+        playResX: width,
+        playResY: height,
+      });
+      writeFileSync(assPath, assContent, "utf8");
+      tempFiles.push(assPath);
+      chain.push(`ass='${escapeFfmpegFilterPath(assPath)}'`);
+
+      return {
+        videoFilter: [...chain, "format=yuv420p"].join(","),
+        audioFilter: buildMasterAudioFilter(recipe.audioHeadroomDb, durationSec),
+        durationSec,
+        tempFiles,
+      };
+    }
+
+    const lines = wrapBalancedTwoLines(recipe.hookOverlayText, 26, 68);
     if (lines.length > 0) {
-      const fontFile = findDrawtextFontFile();
-      const fontArg = fontFile ? `fontfile='${escapeFfmpegFilterPath(fontFile)}':` : "";
+      const fontArg = buildDrawtextFontArg(true);
       const fontSize = Math.max(26, Math.round(width * (lines.length > 1 ? 0.042 : 0.047)));
       const lineStepPx = Math.round(fontSize * 1.42);
       const fadeInEnd = 0.25;
@@ -838,7 +835,7 @@ export function buildSingleTakeFiltergraph(
     }
     return {
       videoFilter: [...chain, "format=yuv420p"].join(","),
-      audioFilter: `volume=${recipe.audioHeadroomDb.toFixed(2)}dB,afade=t=in:st=0:d=${Math.min(0.12, durationSec * 0.1).toFixed(3)},afade=t=out:st=${Math.max(0, Number((durationSec - Math.min(0.35, durationSec * 0.18)).toFixed(3)))}:d=${Math.min(0.35, durationSec * 0.18).toFixed(3)}`,
+      audioFilter: buildMasterAudioFilter(recipe.audioHeadroomDb, durationSec),
       durationSec,
       tempFiles,
     };
@@ -846,12 +843,8 @@ export function buildSingleTakeFiltergraph(
 
   chain.push("format=yuv420p");
 
-  const fadeInSec = Math.min(0.12, durationSec * 0.1);
-  const fadeOutSec = Math.min(0.35, durationSec * 0.18);
-  const fadeOutStart = Math.max(0, Number((durationSec - fadeOutSec).toFixed(3)));
-
   // Master audio used directly at full uptempo loudness with light headroom trim (no -14 LUFS flattening!)
-  const audioFilter = `volume=${recipe.audioHeadroomDb.toFixed(2)}dB,afade=t=in:st=0:d=${fadeInSec.toFixed(3)},afade=t=out:st=${fadeOutStart}:d=${fadeOutSec.toFixed(3)}`;
+  const audioFilter = buildMasterAudioFilter(recipe.audioHeadroomDb, durationSec);
 
   return {
     videoFilter: chain.join(","),
@@ -863,39 +856,11 @@ export function buildSingleTakeFiltergraph(
 
 const DEFAULT_FFMPEG_TIMEOUT_MS = 10 * 60_000;
 
-function runFfmpeg(args: string[], timeoutMs = DEFAULT_FFMPEG_TIMEOUT_MS): Promise<void> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const safeArgs = ["-protocol_whitelist", "file,pipe", ...args];
-    const proc = spawn("ffmpeg", safeArgs, { windowsHide: true });
-    let stderr = "";
-    let timedOut = false;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill("SIGKILL");
-    }, timeoutMs);
-
-    proc.stderr.on("data", (chunk: Buffer) => {
-      if (stderr.length < 24_000) {
-        stderr += chunk.toString("utf8");
-      }
-    });
-    proc.on("error", (err) => {
-      clearTimeout(timer);
-      rejectPromise(new Error(`FFmpeg spawn failed: ${err.message}`));
-    });
-    proc.on("close", (code) => {
-      clearTimeout(timer);
-      if (timedOut) {
-        rejectPromise(new Error(`FFmpeg timed out after ${Math.round(timeoutMs / 1000)}s`));
-        return;
-      }
-      if (code !== 0) {
-        rejectPromise(new Error(`FFmpeg exited (${code}): ${stderr.slice(-500).trim()}`));
-        return;
-      }
-      resolvePromise();
-    });
+async function runFfmpeg(args: string[], timeoutMs = DEFAULT_FFMPEG_TIMEOUT_MS): Promise<void> {
+  await runSharedFfmpeg(args, {
+    timeoutMs,
+    label: "FFmpeg",
+    maxStderrBytes: 24_000,
   });
 }
 
@@ -1177,6 +1142,7 @@ export interface MultiTakePlanInput {
   audioHeadroomDb: number;
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
+  hookOverlayStyle?: HookOverlayStyle;
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
   preferredTakeOrder?: number[];
@@ -1198,6 +1164,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
     audioHeadroomDb,
     burnHookOverlay = false,
     hookOverlayText,
+    hookOverlayStyle,
     variationSeed = 0,
   } = input;
 
@@ -1216,6 +1183,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
       audioHeadroomDb,
       burnHookOverlay,
       hookOverlayText,
+      hookOverlayStyle,
       overrideMasterStartSec: input.overrideMasterStartSec,
       overrideDurationSec: input.overrideDurationSec,
     });
@@ -1449,6 +1417,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
     audioHeadroomDb,
     burnHookOverlay,
     hookOverlayText,
+    hookOverlayStyle,
     overrideMasterStartSec: masterStartSec,
     overrideDurationSec: finalDuration,
   });
@@ -1495,6 +1464,7 @@ export function buildMultiTakeEditRecipe(input: MultiTakePlanInput): PostEditRec
     audioHeadroomDb: Number(Math.max(-6, Math.min(0, audioHeadroomDb)).toFixed(2)),
     burnHookOverlay,
     hookOverlayText: hookOverlayText?.trim() || undefined,
+    ...(hookOverlayStyle ? { hookOverlayStyle } : {}),
     segments,
     fxEvents,
   };
@@ -1660,24 +1630,28 @@ export async function renderMultiTakeVideo(params: {
   const height = params.height ?? 1920;
   const fps = params.fps ?? 30;
 
-  // Ensure every unique raw clip referenced is locally readable
+  // Ensure every unique raw clip referenced is locally readable (download concurrently)
   const resolvedLocalClips = new Map<string, { localPath: string; isTemporary: boolean }>();
   const scratch = getScratchDir();
   const stamp = randomUUID();
   const outMp4Path = join(scratch, `mashup-${stamp}.mp4`);
-  const outThumbPath = join(scratch, `mashup-thumb-${stamp}.jpg`);
   const drawtextTempFiles: string[] = [];
 
   try {
-    for (const seg of params.recipe.segments) {
-      if (resolvedLocalClips.has(seg.clipId)) continue;
-      const source = params.clipsById.get(seg.clipId);
-      if (!source) throw new Error(`Missing clip source for ${seg.clipId}`);
-      const loc =
-        isWithinManagedMediaDirs(source) && existsSync(source)
-          ? { localPath: source, isTemporary: false }
-          : await ensureLocalMediaFile(source);
-      resolvedLocalClips.set(seg.clipId, loc);
+    const uniqueClipIds = Array.from(new Set(params.recipe.segments.map((s) => s.clipId)));
+    const resolvedEntries = await Promise.all(
+      uniqueClipIds.map(async (clipId) => {
+        const source = params.clipsById.get(clipId);
+        if (!source) throw new Error(`Missing clip source for ${clipId}`);
+        const loc =
+          isWithinManagedMediaDirs(source) && existsSync(source)
+            ? { localPath: source, isTemporary: false }
+            : await ensureLocalMediaFile(source);
+        return [clipId, loc] as const;
+      }),
+    );
+    for (const [clipId, loc] of resolvedEntries) {
+      resolvedLocalClips.set(clipId, loc);
     }
 
     const { videoFilter, audioFilter, durationSec, tempFiles } = buildSingleTakeFiltergraph(
@@ -1780,81 +1754,69 @@ export async function renderMultiTakeVideo(params: {
 
     await runFfmpeg(ffmpegArgs);
 
-    const firstFlash = params.recipe.fxEvents.find((e) => e.type === "drop_flash");
-    const thumbTimeSec = Math.min(
-      Math.max(0.1, durationSec - 0.2),
-      firstFlash ? firstFlash.timeSec + 0.25 : durationSec * 0.35,
-    );
-
-    await runFfmpeg([
-      "-y",
-      "-v",
-      "error",
-      "-ss",
-      thumbTimeSec.toFixed(3),
-      "-i",
+    const cleanSlug = sanitizeMediaSlug(params.outputTitleSlug, "mashup", 36);
+    return await finalizeRenderedVideo({
       outMp4Path,
-      "-vframes",
-      "1",
-      "-q:v",
-      "3",
-      outThumbPath,
-    ]);
-
-    const cleanSlug =
-      params.outputTitleSlug
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/(^-|-$)/g, "")
-        .slice(0, 36) || "mashup";
-
-    const videoFileName = `${cleanSlug}-mashup-${params.recipe.preset}.mp4`;
-    const videoKey = buildStorageKey("rendered", videoFileName);
-    const thumbKey = buildStorageKey("thumbs", `${cleanSlug}-mashup.jpg`);
-
-    const [storedVideo, storedThumb, coverCandidates] = await Promise.all([
-      putMediaObject(videoKey, outMp4Path, "video/mp4"),
-      putMediaObject(thumbKey, outThumbPath, "image/jpeg"),
-      extractCoverCandidatesFromLocalMp4({
-        localMp4Path: outMp4Path,
-        durationSec,
-        dropImpactRelSec: firstFlash?.timeSec,
-        cleanSlug: `${cleanSlug}-mashup`,
-      }),
-    ]);
-
-    return {
-      videoStorageKey: storedVideo.key,
-      videoUrl: storedVideo.publicUrl,
-      videoFileName,
-      videoSizeBytes: storedVideo.sizeBytes,
-      thumbnailStorageKey: storedThumb.key,
-      thumbnailUrl: storedThumb.publicUrl,
-      coverOffsetSec: Number(thumbTimeSec.toFixed(2)),
-      coverCandidates,
+      recipe: params.recipe,
       durationSec,
-    };
+      videoFileName: `${cleanSlug}-mashup-${params.recipe.preset}.mp4`,
+      thumbFileName: `${cleanSlug}-mashup.jpg`,
+      candidateSlug: `${cleanSlug}-mashup`,
+    });
   } finally {
-    cleanupTempFiles(drawtextTempFiles);
-    for (const p of [outMp4Path, outThumbPath]) {
-      if (existsSync(p)) {
-        try {
-          unlinkSync(p);
-        } catch {
-          // Ignore scratch cleanup
-        }
-      }
-    }
-    for (const loc of resolvedLocalClips.values()) {
-      if (loc.isTemporary && existsSync(loc.localPath)) {
-        try {
-          unlinkSync(loc.localPath);
-        } catch {
-          // Ignore scratch cleanup
-        }
-      }
-    }
+    cleanupTempFiles([
+      ...drawtextTempFiles,
+      outMp4Path,
+      ...Array.from(resolvedLocalClips.values())
+        .filter((loc) => loc.isTemporary)
+        .map((loc) => loc.localPath),
+    ]);
   }
+}
+
+async function finalizeRenderedVideo(params: {
+  outMp4Path: string;
+  recipe: PostEditRecipe;
+  durationSec: number;
+  videoFileName: string;
+  thumbFileName: string;
+  candidateSlug: string;
+}): Promise<RenderedVideoResult> {
+  const firstFlash = params.recipe.fxEvents.find((e) => e.type === "drop_flash");
+  const thumbTimeSec = Math.min(
+    Math.max(0.1, params.durationSec - 0.2),
+    firstFlash ? firstFlash.timeSec + 0.25 : params.durationSec * 0.35,
+  );
+  const videoKey = buildStorageKey("rendered", params.videoFileName);
+
+  // Run full MP4 upload, poster thumbnail extraction/upload, and 5 cover candidates concurrently
+  const [storedVideo, storedThumb, coverCandidates] = await Promise.all([
+    putMediaObject(videoKey, params.outMp4Path, "video/mp4"),
+    extractAndUploadThumbnail({
+      localMp4Path: params.outMp4Path,
+      seekSec: thumbTimeSec,
+      storageFileName: params.thumbFileName,
+      quality: 3,
+    }),
+    extractCoverCandidatesFromLocalMp4({
+      localMp4Path: params.outMp4Path,
+      durationSec: params.durationSec,
+      dropImpactRelSec: firstFlash?.timeSec,
+      cleanSlug: params.candidateSlug,
+    }),
+  ]);
+
+  return {
+    videoStorageKey: storedVideo.key,
+    videoUrl: storedVideo.publicUrl,
+    videoFileName: params.videoFileName,
+    videoSizeBytes: storedVideo.sizeBytes,
+    thumbnailStorageKey: storedThumb?.storageKey ?? "",
+    thumbnailUrl: storedThumb?.publicUrl ?? "",
+    coverOffsetSec: Number(thumbTimeSec.toFixed(2)),
+    coverCandidates,
+    durationSec: params.durationSec,
+  };
 }
 
 export interface RenderedVideoResult {
@@ -1904,51 +1866,22 @@ export async function extractCoverCandidatesFromLocalMp4(params: {
   }
 
   const uniqueOffsets = Array.from(new Set(rawOffsets)).sort((a, b) => a - b);
-  const scratch = getScratchDir();
-  const candidates: CoverFrameCandidate[] = [];
 
-  for (let i = 0; i < uniqueOffsets.length; i++) {
-    const offsetSec = uniqueOffsets[i]!;
-    const localThumb = join(
-      scratch,
-      `cov-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}.jpg`,
-    );
-    try {
-      await runFfmpeg([
-        "-y",
-        "-v",
-        "error",
-        "-ss",
-        offsetSec.toFixed(3),
-        "-i",
-        params.localMp4Path,
-        "-vframes",
-        "1",
-        "-vf",
-        "scale=540:-2:flags=lanczos",
-        "-q:v",
-        "4",
-        localThumb,
-      ]);
-      if (existsSync(localThumb)) {
-        const key = buildStorageKey("thumbs", `${params.cleanSlug}-cand-${i}.jpg`);
-        const stored = await putMediaObject(key, localThumb, "image/jpeg");
-        candidates.push({ offsetSec, url: stored.publicUrl });
-      }
-    } catch {
-      // Skip candidate if seek fails near EOF
-    } finally {
-      if (existsSync(localThumb)) {
-        try {
-          unlinkSync(localThumb);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
+  // Extract and upload all 5 cover candidates concurrently while preserving timestamp order
+  const settled = await Promise.all(
+    uniqueOffsets.map(async (offsetSec, i): Promise<CoverFrameCandidate | null> => {
+      const stored = await extractAndUploadThumbnail({
+        localMp4Path: params.localMp4Path,
+        seekSec: offsetSec,
+        storageFileName: `${params.cleanSlug}-cand-${i}.jpg`,
+        scaleFilter: "scale=540:-2:flags=lanczos",
+        quality: 4,
+      });
+      return stored ? { offsetSec, url: stored.publicUrl } : null;
+    }),
+  );
 
-  return candidates;
+  return settled.filter((c): c is CoverFrameCandidate => c !== null);
 }
 
 /**
@@ -1976,10 +1909,9 @@ export async function renderCustomCoverFrame(params: {
     const vfParts: string[] = ["scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"];
     const cleanTitle = params.titleText?.trim();
     if (cleanTitle) {
-      const lines = wrapHookOverlayLines(cleanTitle, 22);
+      const lines = wrapBalancedTwoLines(cleanTitle, 22, 68);
       if (lines.length > 0) {
-        const fontFile = findDrawtextFontFile();
-        const fontArg = fontFile ? `fontfile='${escapeFfmpegFilterPath(fontFile)}':` : "";
+        const fontArg = buildDrawtextFontArg(true);
         const fontSize = lines.length > 1 ? 52 : 60;
         const lineStepPx = Math.round(fontSize * 1.42);
         const startY = lines.length > 1 ? "h*0.44" : "h*0.47";
@@ -2012,12 +1944,7 @@ export async function renderCustomCoverFrame(params: {
       outThumbPath,
     ]);
 
-    const cleanSlug =
-      params.outputSlug
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/(^-|-$)/g, "")
-        .slice(0, 40) || "cover";
+    const cleanSlug = sanitizeMediaSlug(params.outputSlug, "cover", 40);
     const key = buildStorageKey("thumbs", `${cleanSlug}-cover.jpg`);
     const stored = await putMediaObject(key, outThumbPath, "image/jpeg");
     return {
@@ -2026,21 +1953,11 @@ export async function renderCustomCoverFrame(params: {
       offsetSec: safeOffset,
     };
   } finally {
-    cleanupTempFiles(drawtextTempFiles);
-    if (existsSync(outThumbPath)) {
-      try {
-        unlinkSync(outThumbPath);
-      } catch {
-        // ignore
-      }
-    }
-    if (localVideo.isTemporary && existsSync(localVideo.localPath)) {
-      try {
-        unlinkSync(localVideo.localPath);
-      } catch {
-        // ignore
-      }
-    }
+    cleanupTempFiles([
+      ...drawtextTempFiles,
+      outThumbPath,
+      ...(localVideo.isTemporary ? [localVideo.localPath] : []),
+    ]);
   }
 }
 
@@ -2071,7 +1988,6 @@ export async function renderSingleTakeVideo(params: {
   const scratch = getScratchDir();
   const stamp = randomUUID();
   const outMp4Path = join(scratch, `render-${stamp}.mp4`);
-  const outThumbPath = join(scratch, `thumb-${stamp}.jpg`);
   const drawtextTempFiles: string[] = [];
 
   try {
@@ -2085,11 +2001,12 @@ export async function renderSingleTakeVideo(params: {
     );
     drawtextTempFiles.push(...tempFiles);
 
-    // 1. Render vertical H.264 + direct master AAC
+    // 1. Render vertical H.264 + direct master AAC (-an skips redundant raw phone audio decode)
     await runFfmpeg([
       "-y",
       "-v",
       "error",
+      "-an",
       "-ss",
       seg.sourceStartSec.toFixed(3),
       "-t",
@@ -2130,78 +2047,20 @@ export async function renderSingleTakeVideo(params: {
       outMp4Path,
     ]);
 
-    // 2. Extract crisp poster thumbnail near the drop impact (or 35% into clip)
-    const firstFlash = params.recipe.fxEvents.find((e) => e.type === "drop_flash");
-    const thumbTimeSec = Math.min(
-      Math.max(0.1, durationSec - 0.2),
-      firstFlash ? firstFlash.timeSec + 0.25 : durationSec * 0.35,
-    );
-
-    await runFfmpeg([
-      "-y",
-      "-v",
-      "error",
-      "-ss",
-      thumbTimeSec.toFixed(3),
-      "-i",
+    const cleanSlug = sanitizeMediaSlug(params.outputTitleSlug, "auto-edit", 40);
+    return await finalizeRenderedVideo({
       outMp4Path,
-      "-vframes",
-      "1",
-      "-q:v",
-      "3",
-      outThumbPath,
-    ]);
-
-    const cleanSlug =
-      params.outputTitleSlug
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-")
-        .replace(/(^-|-$)/g, "")
-        .slice(0, 40) || "auto-edit";
-
-    const videoFileName = `${cleanSlug}-${params.recipe.preset}.mp4`;
-    const videoKey = buildStorageKey("rendered", videoFileName);
-    const thumbKey = buildStorageKey("thumbs", `${cleanSlug}.jpg`);
-
-    const [storedVideo, storedThumb, coverCandidates] = await Promise.all([
-      putMediaObject(videoKey, outMp4Path, "video/mp4"),
-      putMediaObject(thumbKey, outThumbPath, "image/jpeg"),
-      extractCoverCandidatesFromLocalMp4({
-        localMp4Path: outMp4Path,
-        durationSec,
-        dropImpactRelSec: firstFlash?.timeSec,
-        cleanSlug,
-      }),
-    ]);
-
-    return {
-      videoStorageKey: storedVideo.key,
-      videoUrl: storedVideo.publicUrl,
-      videoFileName,
-      videoSizeBytes: storedVideo.sizeBytes,
-      thumbnailStorageKey: storedThumb.key,
-      thumbnailUrl: storedThumb.publicUrl,
-      coverOffsetSec: Number(thumbTimeSec.toFixed(2)),
-      coverCandidates,
+      recipe: params.recipe,
       durationSec,
-    };
+      videoFileName: `${cleanSlug}-${params.recipe.preset}.mp4`,
+      thumbFileName: `${cleanSlug}.jpg`,
+      candidateSlug: cleanSlug,
+    });
   } finally {
-    cleanupTempFiles(drawtextTempFiles);
-    for (const p of [outMp4Path, outThumbPath]) {
-      if (existsSync(p)) {
-        try {
-          unlinkSync(p);
-        } catch {
-          // Ignore scratch cleanup errors
-        }
-      }
-    }
-    if (clipLocal.isTemporary && existsSync(clipLocal.localPath)) {
-      try {
-        unlinkSync(clipLocal.localPath);
-      } catch {
-        // Ignore scratch cleanup errors
-      }
-    }
+    cleanupTempFiles([
+      ...drawtextTempFiles,
+      outMp4Path,
+      ...(clipLocal.isTemporary ? [clipLocal.localPath] : []),
+    ]);
   }
 }

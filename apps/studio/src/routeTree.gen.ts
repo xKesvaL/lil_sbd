@@ -15,6 +15,7 @@ import { Route as SocialsRouteImport } from './routes/socials'
 import { Route as ApiHealthzRouteImport } from './routes/api/healthz'
 import { Route as ApiMetricsRouteImport } from './routes/api/metrics'
 import { Route as ApiReadyzRouteImport } from './routes/api/readyz'
+import { Route as PromoTokenRouteImport } from './routes/promo.$token'
 import { Route as ReviewTokenRouteImport } from './routes/review.$token'
 import { Route as SocialsIndexRouteImport } from './routes/socials.index'
 import { Route as SocialsAnalyticsRouteImport } from './routes/socials.analytics'
@@ -72,6 +73,11 @@ const ApiMetricsRoute = ApiMetricsRouteImport.update({
 const ApiReadyzRoute = ApiReadyzRouteImport.update({
   id: '/api/readyz',
   path: '/api/readyz',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const PromoTokenRoute = PromoTokenRouteImport.update({
+  id: '/promo/$token',
+  path: '/promo/$token',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ReviewTokenRoute = ReviewTokenRouteImport.update({
@@ -228,6 +234,7 @@ export interface FileRoutesByFullPath {
   '/api/healthz': typeof ApiHealthzRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/readyz': typeof ApiReadyzRoute
+  '/promo/$token': typeof PromoTokenRoute
   '/review/$token': typeof ReviewTokenRoute
   '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
@@ -263,6 +270,7 @@ export interface FileRoutesByTo {
   '/api/healthz': typeof ApiHealthzRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/readyz': typeof ApiReadyzRoute
+  '/promo/$token': typeof PromoTokenRoute
   '/review/$token': typeof ReviewTokenRoute
   '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
@@ -300,6 +308,7 @@ export interface FileRoutesById {
   '/api/healthz': typeof ApiHealthzRoute
   '/api/metrics': typeof ApiMetricsRoute
   '/api/readyz': typeof ApiReadyzRoute
+  '/promo/$token': typeof PromoTokenRoute
   '/review/$token': typeof ReviewTokenRoute
   '/socials/analytics': typeof SocialsAnalyticsRoute
   '/socials/queue': typeof SocialsQueueRoute
@@ -338,6 +347,7 @@ export interface FileRouteTypes {
     | '/api/healthz'
     | '/api/metrics'
     | '/api/readyz'
+    | '/promo/$token'
     | '/review/$token'
     | '/socials/analytics'
     | '/socials/queue'
@@ -373,6 +383,7 @@ export interface FileRouteTypes {
     | '/api/healthz'
     | '/api/metrics'
     | '/api/readyz'
+    | '/promo/$token'
     | '/review/$token'
     | '/socials/analytics'
     | '/socials/queue'
@@ -409,6 +420,7 @@ export interface FileRouteTypes {
     | '/api/healthz'
     | '/api/metrics'
     | '/api/readyz'
+    | '/promo/$token'
     | '/review/$token'
     | '/socials/analytics'
     | '/socials/queue'
@@ -446,6 +458,7 @@ export interface RootRouteChildren {
   ApiHealthzRoute: typeof ApiHealthzRoute
   ApiMetricsRoute: typeof ApiMetricsRoute
   ApiReadyzRoute: typeof ApiReadyzRoute
+  PromoTokenRoute: typeof PromoTokenRoute
   ReviewTokenRoute: typeof ReviewTokenRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
   ApiBillingStripeWebhookRoute: typeof ApiBillingStripeWebhookRoute
@@ -512,6 +525,13 @@ declare module '@tanstack/react-router' {
       path: '/api/readyz'
       fullPath: '/api/readyz'
       preLoaderRoute: typeof ApiReadyzRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/promo/$token': {
+      id: '/promo/$token'
+      path: '/promo/$token'
+      fullPath: '/promo/$token'
+      preLoaderRoute: typeof PromoTokenRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/review/$token': {
@@ -741,6 +761,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHealthzRoute: ApiHealthzRoute,
   ApiMetricsRoute: ApiMetricsRoute,
   ApiReadyzRoute: ApiReadyzRoute,
+  PromoTokenRoute: PromoTokenRoute,
   ReviewTokenRoute: ReviewTokenRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
   ApiBillingStripeWebhookRoute: ApiBillingStripeWebhookRoute,

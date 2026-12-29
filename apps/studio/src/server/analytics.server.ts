@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lte, ne, or } from "drizzle-orm";
 import { db, ensureSchemaInitialized } from "@lilsbd/db";
 import {
+  artistProfiles,
   type ContentMode,
   type CtaTypeTag,
   type DirectorAppliedBias,
@@ -21,6 +22,7 @@ import {
   type PlatformDeliveries,
   type PostMetricsSnapshotRecord,
   postMetricsSnapshots,
+  type PublishablePlatform,
   type RetiredVariantEntry,
   type SaasFeatureIdeaRecord,
   saasFeatureIdeas,
@@ -32,6 +34,7 @@ import {
   weeklyAiDigests,
   workspaces,
 } from "@lilsbd/db/schema";
+import { getZonedDateParts, type SmartPostingWindow } from "./autopilot-scheduler.server";
 import {
   classifyCtaType,
   classifyHookStyle,
@@ -56,6 +59,40 @@ export const DIRECTOR_DEFAULT_EXPLORE_RATIO_PCT = 20;
 export const GUARDRAIL_MIN_POSTS = 3;
 export const GUARDRAIL_BASELINE_DROP_RATIO = 0.55; // Flag/retire if avg views < 55% of rolling baseline (-45%+)
 export const GUARDRAIL_COMPLETION_DROP_PTS = 15; // Or completion drops >= 15 pts below rolling baseline
+export const BEST_TIME_MIN_SAMPLE_POSTS = 8;
+
+export interface PostingTimeSlotStat {
+  weekday: number; // 0 = Sun .. 6 = Sat
+  hourBlock: number; // 0, 2, 4, ..., 22 in studio timezone
+  timeLabel: string; // "HH:00"
+  postsTracked: number;
+  avgViews: number;
+  engagementRatePct: number;
+  score: number; // 0..100 normalized
+  topPlatform: SocialPlatform | null;
+}
+
+export interface PlatformBestTime {
+  platform: PublishablePlatform;
+  postsTracked: number;
+  bestWeekday: number | null;
+  bestHourBlock: number | null;
+  bestTimeLabel: string | null;
+  avgViews: number;
+}
+
+export interface PostingTimeIntelligence {
+  timezone: string;
+  minSamplePosts: number;
+  currentSamplePosts: number;
+  isBaselineMet: boolean;
+  lastAutoSyncAt: string | null;
+  recommendedSlots: PostingTimeSlotStat[];
+  recommendedDays: number[];
+  recommendedCadenceTime: string | null;
+  heatmapCells: PostingTimeSlotStat[];
+  platformBestTimes: PlatformBestTime[];
+}
 
 export interface PlatformAnalyticsBreakdown {
   platform: SocialPlatform;
@@ -265,6 +302,7 @@ export interface WorkspaceAnalyticsSummary {
   weeklyDigestsCount: number;
   featureIdeas: SaasFeatureIdeaView[];
   weeklyTelemetry7d: WeeklyTelemetryExport;
+  postingTimes: PostingTimeIntelligence;
 }
 
 export interface DirectorSlotAssignment {
@@ -377,8 +415,10 @@ function isValidEditPreset(value: string | null | undefined): value is EditPrese
 export async function getWorkspaceAnalyticsSummary(
   userId: string,
   workspaceId: string,
+  options?: { directorOnly?: boolean },
 ): Promise<WorkspaceAnalyticsSummary> {
   await ensureSchemaInitialized();
+  const directorOnly = Boolean(options?.directorOnly);
   const [
     posts,
     snapshots,
@@ -387,6 +427,7 @@ export async function getWorkspaceAnalyticsSummary(
     digestsRows,
     featureIdeaRows,
     workspaceRows,
+    profileMetaRows,
   ] = await Promise.all([
     db
       .select()
@@ -415,32 +456,56 @@ export async function getWorkspaceAnalyticsSummary(
       )
       .orderBy(desc(growthExperiments.createdAt))
       .limit(40),
-    db
-      .select()
-      .from(weeklyAiDigests)
-      .where(
-        and(
-          eq(weeklyAiDigests.userId, userId),
-          eq(weeklyAiDigests.workspaceId, workspaceId),
-        ),
-      )
-      .orderBy(desc(weeklyAiDigests.createdAt))
-      .limit(12),
-    db
-      .select()
-      .from(saasFeatureIdeas)
-      .where(
-        and(
-          eq(saasFeatureIdeas.userId, userId),
-          eq(saasFeatureIdeas.workspaceId, workspaceId),
-        ),
-      )
-      .orderBy(desc(saasFeatureIdeas.priorityScore), desc(saasFeatureIdeas.createdAt))
-      .limit(40),
-    db.select({ name: workspaces.name }).from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1),
+    directorOnly
+      ? Promise.resolve([])
+      : db
+          .select()
+          .from(weeklyAiDigests)
+          .where(
+            and(
+              eq(weeklyAiDigests.userId, userId),
+              eq(weeklyAiDigests.workspaceId, workspaceId),
+            ),
+          )
+          .orderBy(desc(weeklyAiDigests.createdAt))
+          .limit(12),
+    directorOnly
+      ? Promise.resolve([])
+      : db
+          .select()
+          .from(saasFeatureIdeas)
+          .where(
+            and(
+              eq(saasFeatureIdeas.userId, userId),
+              eq(saasFeatureIdeas.workspaceId, workspaceId),
+            ),
+          )
+          .orderBy(desc(saasFeatureIdeas.priorityScore), desc(saasFeatureIdeas.createdAt))
+          .limit(40),
+    directorOnly
+      ? Promise.resolve([])
+      : db
+          .select({ name: workspaces.name })
+          .from(workspaces)
+          .where(eq(workspaces.id, workspaceId))
+          .limit(1),
+    directorOnly
+      ? Promise.resolve([])
+      : db
+          .select({
+            timezone: artistProfiles.timezone,
+            lastAnalyticsSyncAt: artistProfiles.lastAnalyticsSyncAt,
+          })
+          .from(artistProfiles)
+          .where(eq(artistProfiles.workspaceId, workspaceId))
+          .limit(1),
   ]);
 
   const workspaceName = workspaceRows[0]?.name || "Studio Workspace";
+  const profileTz = profileMetaRows[0]?.timezone || "UTC";
+  const lastAutoSyncAtIso = profileMetaRows[0]?.lastAnalyticsSyncAt
+    ? new Date(profileMetaRows[0].lastAnalyticsSyncAt).toISOString()
+    : null;
   const postById = new Map(posts.map((p) => [p.id, p]));
   const publishedPostsCount = posts.filter(
     (p) => p.status === "posted" || p.reviewStatus === "published",
@@ -1421,6 +1486,26 @@ export async function getWorkspaceAnalyticsSummary(
     createdAt: new Date(idea.createdAt).toISOString(),
   }));
 
+  const postingTimes = directorOnly
+    ? {
+        timezone: profileTz,
+        minSamplePosts: BEST_TIME_MIN_SAMPLE_POSTS,
+        currentSamplePosts: 0,
+        isBaselineMet: false,
+        lastAutoSyncAt: lastAutoSyncAtIso,
+        recommendedSlots: [],
+        recommendedDays: [],
+        recommendedCadenceTime: null,
+        heatmapCells: [],
+        platformBestTimes: [],
+      }
+    : computeOptimalPostingWindows({
+        posts,
+        latestSnapshots,
+        timezone: profileTz,
+        lastAutoSyncAt: lastAutoSyncAtIso,
+      });
+
   return {
     totalViews,
     totalLikes,
@@ -1450,6 +1535,204 @@ export async function getWorkspaceAnalyticsSummary(
     weeklyDigestsCount: digestsRows.length,
     featureIdeas,
     weeklyTelemetry7d,
+    postingTimes,
+  };
+}
+
+/**
+ * Pure, sample-gated best-time-to-post analyzer.
+ * Groups tracked posts into (weekday, 2-hour studio-timezone window) cells and computes
+ * normalized performance scores plus per-platform peak posting windows.
+ */
+export function computeOptimalPostingWindows(params: {
+  posts: Array<Pick<SocialPostRecord, "id" | "postedAt" | "scheduledFor" | "createdAt">>;
+  latestSnapshots: Array<
+    Pick<
+      PostMetricsSnapshotRecord,
+      "postId" | "platform" | "views" | "likes" | "comments" | "shares" | "saves"
+    >
+  >;
+  timezone?: string | null;
+  lastAutoSyncAt?: string | null;
+  minSamplePosts?: number;
+}): PostingTimeIntelligence {
+  const timezone = params.timezone?.trim() || "UTC";
+  const minSamplePosts = params.minSamplePosts ?? BEST_TIME_MIN_SAMPLE_POSTS;
+  const postById = new Map(params.posts.map((p) => [p.id, p]));
+
+  // Aggregate metrics per post so multi-platform posts count once per time cell
+  const perPost = new Map<
+    string,
+    {
+      timestamp: Date;
+      views: number;
+      engagements: number;
+      byPlatform: Map<SocialPlatform, { views: number; engagements: number }>;
+    }
+  >();
+
+  for (const snap of params.latestSnapshots) {
+    const post = postById.get(snap.postId);
+    if (!post) continue;
+    const rawTs = post.postedAt ?? post.scheduledFor ?? post.createdAt;
+    if (!rawTs) continue;
+    const ts = new Date(rawTs);
+    if (Number.isNaN(ts.getTime())) continue;
+
+    const eng = snap.likes + snap.comments + snap.shares + snap.saves;
+    const entry = perPost.get(snap.postId) ?? {
+      timestamp: ts,
+      views: 0,
+      engagements: 0,
+      byPlatform: new Map(),
+    };
+    entry.views += snap.views;
+    entry.engagements += eng;
+    const prevPlat = entry.byPlatform.get(snap.platform) ?? { views: 0, engagements: 0 };
+    prevPlat.views += snap.views;
+    prevPlat.engagements += eng;
+    entry.byPlatform.set(snap.platform, prevPlat);
+    perPost.set(snap.postId, entry);
+  }
+
+  const currentSamplePosts = perPost.size;
+  const isBaselineMet = currentSamplePosts >= minSamplePosts;
+
+  interface CellAcc {
+    weekday: number;
+    hourBlock: number;
+    posts: number;
+    views: number;
+    engagements: number;
+    platformViews: Map<SocialPlatform, number>;
+  }
+
+  const cells = new Map<string, CellAcc>();
+  const platformCells = new Map<
+    PublishablePlatform,
+    Map<string, { weekday: number; hourBlock: number; posts: number; views: number }>
+  >();
+  const publishablePlatforms: PublishablePlatform[] = [
+    "instagram_reels",
+    "tiktok",
+    "youtube_shorts",
+  ];
+  for (const plat of publishablePlatforms) {
+    platformCells.set(plat, new Map());
+  }
+
+  for (const entry of perPost.values()) {
+    const parts = getZonedDateParts(entry.timestamp, timezone);
+    const hourBlock = Math.floor(parts.hour / 2) * 2;
+    const key = `${parts.weekday}:${hourBlock}`;
+
+    const acc = cells.get(key) ?? {
+      weekday: parts.weekday,
+      hourBlock,
+      posts: 0,
+      views: 0,
+      engagements: 0,
+      platformViews: new Map(),
+    };
+    acc.posts += 1;
+    acc.views += entry.views;
+    acc.engagements += entry.engagements;
+    for (const [plat, pMetrics] of entry.byPlatform.entries()) {
+      acc.platformViews.set(plat, (acc.platformViews.get(plat) ?? 0) + pMetrics.views);
+      if (plat === "instagram_reels" || plat === "tiktok" || plat === "youtube_shorts") {
+        const pMap = platformCells.get(plat)!;
+        const pAcc = pMap.get(key) ?? { weekday: parts.weekday, hourBlock, posts: 0, views: 0 };
+        pAcc.posts += 1;
+        pAcc.views += pMetrics.views;
+        pMap.set(key, pAcc);
+      }
+    }
+    cells.set(key, acc);
+  }
+
+  const rawList = Array.from(cells.values()).map((c) => {
+    const avgViews = c.posts > 0 ? Math.round(c.views / c.posts) : 0;
+    const engagementRatePct =
+      c.views > 0 ? Number(((c.engagements / c.views) * 100).toFixed(2)) : 0;
+    let topPlatform: SocialPlatform | null = null;
+    let topPlatformViews = -1;
+    for (const [plat, v] of c.platformViews.entries()) {
+      if (v > topPlatformViews) {
+        topPlatformViews = v;
+        topPlatform = plat;
+      }
+    }
+    return {
+      weekday: c.weekday,
+      hourBlock: c.hourBlock,
+      timeLabel: `${String(c.hourBlock).padStart(2, "0")}:00`,
+      postsTracked: c.posts,
+      avgViews,
+      engagementRatePct,
+      topPlatform,
+    };
+  });
+
+  const maxAvgViews = Math.max(1, ...rawList.map((r) => r.avgViews));
+  const maxEngRate = Math.max(0.1, ...rawList.map((r) => r.engagementRatePct));
+
+  const heatmapCells: PostingTimeSlotStat[] = rawList
+    .map((r) => {
+      const viewNorm = r.avgViews / maxAvgViews;
+      const engNorm = r.engagementRatePct / maxEngRate;
+      // Light sample-confidence factor so 2+ posts outrank a lucky 1-post outlier
+      const confidence = r.postsTracked >= 2 ? 1 : 0.85;
+      const score = Math.round((viewNorm * 0.75 + engNorm * 0.25) * 100 * confidence);
+      return { ...r, score };
+    })
+    .sort((a, b) => b.score - a.score || b.avgViews - a.avgViews);
+
+  const recommendedSlots = isBaselineMet ? heatmapCells.slice(0, 3) : [];
+  const recommendedDays = Array.from(new Set(recommendedSlots.map((s) => s.weekday))).sort(
+    (a, b) => a - b,
+  );
+  const recommendedCadenceTime = recommendedSlots[0]?.timeLabel ?? null;
+
+  const platformBestTimes: PlatformBestTime[] = publishablePlatforms.map((platform) => {
+    const pMap = platformCells.get(platform)!;
+    const pEntries = Array.from(pMap.values());
+    const totalPosts = pEntries.reduce((acc, e) => acc + e.posts, 0);
+    if (totalPosts === 0) {
+      return {
+        platform,
+        postsTracked: 0,
+        bestWeekday: null,
+        bestHourBlock: null,
+        bestTimeLabel: null,
+        avgViews: 0,
+      };
+    }
+    const best = pEntries.sort((a, b) => {
+      const avgA = a.views / Math.max(1, a.posts);
+      const avgB = b.views / Math.max(1, b.posts);
+      return avgB - avgA || b.posts - a.posts;
+    })[0]!;
+    return {
+      platform,
+      postsTracked: totalPosts,
+      bestWeekday: best.weekday,
+      bestHourBlock: best.hourBlock,
+      bestTimeLabel: `${String(best.hourBlock).padStart(2, "0")}:00`,
+      avgViews: Math.round(best.views / Math.max(1, best.posts)),
+    };
+  });
+
+  return {
+    timezone,
+    minSamplePosts,
+    currentSamplePosts,
+    isBaselineMet,
+    lastAutoSyncAt: params.lastAutoSyncAt ?? null,
+    recommendedSlots,
+    recommendedDays,
+    recommendedCadenceTime,
+    heatmapCells,
+    platformBestTimes,
   };
 }
 
@@ -1461,7 +1744,7 @@ export async function resolveDirectorSlotAssignment(
   userId: string,
   workspaceId: string,
 ): Promise<DirectorSlotAssignment> {
-  const summary = await getWorkspaceAnalyticsSummary(userId, workspaceId);
+  const summary = await getWorkspaceAnalyticsSummary(userId, workspaceId, { directorOnly: true });
   const { directorState, experiments, closedLoopPromptHint } = summary;
   const activeExperiment = experiments.find((e) => e.status === "active") ?? null;
   const retiredPresets = new Set(
@@ -2047,50 +2330,93 @@ export async function syncWorkspaceAnalyticsSnapshots(
   let syncedCount = 0;
   let checkedCount = 0;
   const errors: string[] = [];
+  const pendingSnapshots: Array<typeof postMetricsSnapshots.$inferInsert> = [];
+  const capturedAt = new Date();
 
-  for (const post of syncablePosts) {
-    const deliveries = post.platformDeliveries ?? {};
+  const queueSnapshot = (entry: {
+    postId: string;
+    platform: SocialPlatform;
+    views: number;
+    likes?: number;
+    comments?: number;
+    shares?: number;
+    saves?: number;
+  }) => {
+    pendingSnapshots.push({
+      id: randomUUID(),
+      postId: entry.postId,
+      workspaceId,
+      userId,
+      platform: entry.platform,
+      views: Math.max(0, Math.round(entry.views)),
+      likes: Math.max(0, Math.round(entry.likes ?? 0)),
+      comments: Math.max(0, Math.round(entry.comments ?? 0)),
+      shares: Math.max(0, Math.round(entry.shares ?? 0)),
+      saves: Math.max(0, Math.round(entry.saves ?? 0)),
+      downstreamClicks: 0,
+      watchTimeSec: null,
+      completionRatePct: null,
+      capturedAt,
+    });
+    syncedCount++;
+  };
 
-    // YouTube Shorts stats (YouTube Data API v3 — requires youtube.readonly + fresh token)
-    const ytDelivery = deliveries.youtube_shorts;
-    const ytConn = connByPlatform.get("youtube_shorts");
-    if (ytDelivery?.status === "published" && ytDelivery.externalPostId && ytConn) {
-      checkedCount++;
-      try {
-        let token = await ensureFreshYouTubeToken(ytConn);
-        const ytUrl = `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${encodeURIComponent(ytDelivery.externalPostId)}`;
-        let res = await fetch(ytUrl, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
+  // 1. Batched YouTube Shorts stats (up to 50 video IDs per HTTP request instead of 50 sequential calls)
+  const ytConn = connByPlatform.get("youtube_shorts");
+  const ytTargets = ytConn
+    ? syncablePosts
+        .filter(
+          (p) =>
+            p.platformDeliveries?.youtube_shorts?.status === "published" &&
+            Boolean(p.platformDeliveries.youtube_shorts.externalPostId),
+        )
+        .map((post) => ({
+          post,
+          videoId: post.platformDeliveries!.youtube_shorts!.externalPostId!,
+        }))
+    : [];
+
+  if (ytConn && ytTargets.length > 0) {
+    checkedCount += ytTargets.length;
+    try {
+      let token = await ensureFreshYouTubeToken(ytConn);
+      for (let i = 0; i < ytTargets.length; i += 50) {
+        const chunk = ytTargets.slice(i, i + 50);
+        const idsParam = chunk.map((t) => encodeURIComponent(t.videoId)).join(",");
+        const ytUrl = `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${idsParam}`;
+        let res = await fetch(ytUrl, { headers: { Authorization: `Bearer ${token}` } });
         if (res.status === 401 && ytConn.refreshToken?.trim()) {
           token = await ensureFreshYouTubeToken(ytConn, { forceRefresh: true });
-          res = await fetch(ytUrl, {
-            headers: { Authorization: `Bearer ${token}` },
-          });
+          res = await fetch(ytUrl, { headers: { Authorization: `Bearer ${token}` } });
         }
         if (res.ok) {
           const json = (await res.json()) as {
             items?: Array<{
+              id?: string;
               statistics?: { viewCount?: string; likeCount?: string; commentCount?: string };
             }>;
           };
-          const stats = json.items?.[0]?.statistics;
-          if (stats) {
-            await recordPostMetricsSnapshot({
-              userId,
-              workspaceId,
-              postId: post.id,
-              platform: "youtube_shorts",
-              views: Number(stats.viewCount ?? 0) || 0,
-              likes: Number(stats.likeCount ?? 0) || 0,
-              comments: Number(stats.commentCount ?? 0) || 0,
-            });
-            syncedCount++;
-          } else {
-            pushUniqueError(
-              errors,
-              `YouTube video "${post.title}" (${ytDelivery.externalPostId}) returned no statistics — it may have been removed or is not accessible by the connected channel.`,
-            );
+          const statsById = new Map(
+            (json.items ?? []).filter((item) => item.id).map((item) => [item.id!, item.statistics]),
+          );
+          for (const target of chunk) {
+            const stats =
+              statsById.get(target.videoId) ??
+              (chunk.length === 1 ? json.items?.[0]?.statistics : undefined);
+            if (stats) {
+              queueSnapshot({
+                postId: target.post.id,
+                platform: "youtube_shorts",
+                views: Number(stats.viewCount ?? 0) || 0,
+                likes: Number(stats.likeCount ?? 0) || 0,
+                comments: Number(stats.commentCount ?? 0) || 0,
+              });
+            } else {
+              pushUniqueError(
+                errors,
+                `YouTube video "${target.post.title}" (${target.videoId}) returned no statistics — it may have been removed or is not accessible by the connected channel.`,
+              );
+            }
           }
         } else {
           const detail = await readApiErrorDetail(res);
@@ -2099,118 +2425,159 @@ export async function syncWorkspaceAnalyticsSnapshots(
               errors,
               `YouTube authentication expired (401). Reconnect YouTube Shorts in Settings → Channels.`,
             );
-          } else if (res.status === 403) {
+            break;
+          }
+          if (res.status === 403) {
             pushUniqueError(
               errors,
               `YouTube API access denied (403): ${detail.message}. Reconnect YouTube Shorts in Settings → Channels and confirm youtube.readonly is granted.`,
             );
-          } else {
-            pushUniqueError(errors, `YouTube sync failed (${res.status}): ${detail.message}`);
+            break;
           }
+          pushUniqueError(errors, `YouTube sync failed (${res.status}): ${detail.message}`);
         }
-      } catch (err) {
-        pushUniqueError(
-          errors,
-          `YouTube sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      }
+    } catch (err) {
+      pushUniqueError(
+        errors,
+        `YouTube sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 2. Instagram Reels stats with single token refresh, bounded concurrency (5), and fatal-error short-circuit
+  const igConn = connByPlatform.get("instagram_reels");
+  const igTargets = igConn
+    ? syncablePosts
+        .filter(
+          (p) =>
+            p.platformDeliveries?.instagram_reels?.status === "published" &&
+            Boolean(p.platformDeliveries.instagram_reels.externalPostId),
+        )
+        .map((post) => ({
+          post,
+          mediaId: post.platformDeliveries!.instagram_reels!.externalPostId!,
+        }))
+    : [];
+
+  if (igConn && igTargets.length > 0) {
+    checkedCount += igTargets.length;
+    try {
+      const token = await ensureFreshMetaToken(igConn);
+      let igFatalAuthError = false;
+      const IG_CONCURRENCY = 5;
+      for (let i = 0; i < igTargets.length && !igFatalAuthError; i += IG_CONCURRENCY) {
+        const batch = igTargets.slice(i, i + IG_CONCURRENCY);
+        await Promise.all(
+          batch.map(async (target) => {
+            if (igFatalAuthError) return;
+            try {
+              const res = await fetch(
+                `https://graph.facebook.com/v22.0/${encodeURIComponent(target.mediaId)}/insights?metric=views,likes,comments,shares,saved`,
+                { headers: { Authorization: `Bearer ${token}` } },
+              );
+              if (res.ok) {
+                const json = (await res.json()) as {
+                  data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
+                };
+                const metricVal = (name: string) =>
+                  json.data?.find((d) => d.name === name)?.values?.[0]?.value ?? 0;
+                queueSnapshot({
+                  postId: target.post.id,
+                  platform: "instagram_reels",
+                  views: metricVal("views") || metricVal("plays"),
+                  likes: metricVal("likes"),
+                  comments: metricVal("comments"),
+                  shares: metricVal("shares"),
+                  saves: metricVal("saved"),
+                });
+              } else {
+                const detail = await readApiErrorDetail(res);
+                const lowerMsg = detail.message.toLowerCase();
+                if (
+                  detail.code === 10 ||
+                  lowerMsg.includes("instagram_manage_insights") ||
+                  lowerMsg.includes("does not have permission") ||
+                  lowerMsg.includes("requires instagram_manage_insights")
+                ) {
+                  igFatalAuthError = true;
+                  pushUniqueError(
+                    errors,
+                    "Instagram insights permission missing (instagram_manage_insights). Enable it in your Meta App Dashboard and reconnect Instagram in Settings → Channels.",
+                  );
+                } else if (detail.code === 190 || res.status === 401) {
+                  igFatalAuthError = true;
+                  pushUniqueError(
+                    errors,
+                    "Instagram access token expired. Reconnect Instagram in Settings → Channels.",
+                  );
+                } else {
+                  pushUniqueError(errors, `Instagram sync failed (${res.status}): ${detail.message}`);
+                }
+              }
+            } catch (err) {
+              pushUniqueError(
+                errors,
+                `Instagram sync failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }),
         );
       }
+    } catch (err) {
+      pushUniqueError(
+        errors,
+        `Instagram sync failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+  }
 
-    // Instagram Reels stats (Meta Graph API v22.0 — uses unified `views` metric + requires `instagram_manage_insights`)
-    const igDelivery = deliveries.instagram_reels;
-    const igConn = connByPlatform.get("instagram_reels");
-    if (igDelivery?.status === "published" && igDelivery.externalPostId && igConn) {
-      checkedCount++;
-      try {
-        const token = await ensureFreshMetaToken(igConn);
-        const res = await fetch(
-          `https://graph.facebook.com/v22.0/${encodeURIComponent(igDelivery.externalPostId)}/insights?metric=views,likes,comments,shares,saved`,
-          { headers: { Authorization: `Bearer ${token}` } },
-        );
-        if (res.ok) {
-          const json = (await res.json()) as {
-            data?: Array<{ name?: string; values?: Array<{ value?: number }> }>;
-          };
-          const metricVal = (name: string) =>
-            json.data?.find((d) => d.name === name)?.values?.[0]?.value ?? 0;
-          await recordPostMetricsSnapshot({
-            userId,
-            workspaceId,
-            postId: post.id,
-            platform: "instagram_reels",
-            views: metricVal("views") || metricVal("plays"),
-            likes: metricVal("likes"),
-            comments: metricVal("comments"),
-            shares: metricVal("shares"),
-            saves: metricVal("saved"),
-          });
-          syncedCount++;
-        } else {
-          const detail = await readApiErrorDetail(res);
-          const lowerMsg = detail.message.toLowerCase();
-          if (
-            detail.code === 10 ||
-            lowerMsg.includes("instagram_manage_insights") ||
-            lowerMsg.includes("does not have permission") ||
-            lowerMsg.includes("requires instagram_manage_insights")
-          ) {
-            pushUniqueError(
-              errors,
-              "Instagram insights permission missing (instagram_manage_insights). Enable it in your Meta App Dashboard and reconnect Instagram in Settings → Channels.",
-            );
-          } else if (detail.code === 190 || res.status === 401) {
-            pushUniqueError(
-              errors,
-              "Instagram access token expired. Reconnect Instagram in Settings → Channels.",
-            );
-          } else {
-            pushUniqueError(errors, `Instagram sync failed (${res.status}): ${detail.message}`);
-          }
+  // 3. TikTok stats: batch published videos in chunks of 20 via /v2/video/query/, plus inbox auto-match via /v2/video/list/
+  const ttPublishedTargets = ttConnGlobal
+    ? syncablePosts
+        .filter(
+          (p) =>
+            p.platformDeliveries?.tiktok?.status === "published" &&
+            Boolean(p.platformDeliveries.tiktok.externalPostId),
+        )
+        .map((post) => ({
+          post,
+          videoId: post.platformDeliveries!.tiktok!.externalPostId!,
+        }))
+    : [];
+  const ttInboxTargets = ttConnGlobal
+    ? syncablePosts.filter((p) => p.platformDeliveries?.tiktok?.status === "inbox_ready")
+    : [];
+
+  if (ttConnGlobal && (ttPublishedTargets.length > 0 || ttInboxTargets.length > 0)) {
+    checkedCount += ttPublishedTargets.length + ttInboxTargets.length;
+    if (ttExplicitlyMissingVideoList) {
+      pushUniqueError(
+        errors,
+        "TikTok analytics scope missing (video.list). Enable Display API in TikTok for Developers and reconnect TikTok in Settings → Channels.",
+      );
+    } else {
+      let ttToken: string | null = null;
+      let ttScopeFatal = false;
+      const getTikTokToken = async (forceRefresh = false) => {
+        if (!ttToken || forceRefresh) {
+          ttToken = await ensureFreshTikTokToken(ttConnGlobal, { forceRefresh });
         }
-      } catch (err) {
-        pushUniqueError(
-          errors,
-          `Instagram sync failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
+        return ttToken;
+      };
 
-    // TikTok stats (Display API `video.list` scope — Direct Post via /v2/video/query/ & Inbox Draft auto-match via /v2/video/list/)
-    const ttDelivery = deliveries.tiktok;
-    const ttConn = ttConnGlobal;
-    const isTikTokPublished =
-      ttDelivery?.status === "published" && Boolean(ttDelivery.externalPostId);
-    const isTikTokInbox = ttDelivery?.status === "inbox_ready";
-
-    if ((isTikTokPublished || isTikTokInbox) && ttConn) {
-      checkedCount++;
-      if (ttExplicitlyMissingVideoList) {
-        pushUniqueError(
-          errors,
-          "TikTok analytics scope missing (video.list). Enable Display API in TikTok for Developers and reconnect TikTok in Settings → Channels.",
-        );
-        continue;
-      }
-
-      if (isTikTokPublished && ttDelivery?.externalPostId) {
+      // 3a. Published TikTok videos in batches of 20
+      if (ttPublishedTargets.length > 0) {
         try {
-          let token = await ensureFreshTikTokToken(ttConn);
+          let token = await getTikTokToken();
           const ttUrl =
             "https://open.tiktokapis.com/v2/video/query/?fields=id,view_count,like_count,comment_count,share_count";
-          const body = JSON.stringify({
-            filters: { video_ids: [ttDelivery.externalPostId] },
-          });
-          let res = await fetch(ttUrl, {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${token}`,
-              "Content-Type": "application/json; charset=UTF-8",
-            },
-            body,
-          });
-          if (res.status === 401 && ttConn.refreshToken?.trim()) {
-            token = await ensureFreshTikTokToken(ttConn, { forceRefresh: true });
-            res = await fetch(ttUrl, {
+          for (let i = 0; i < ttPublishedTargets.length && !ttScopeFatal; i += 20) {
+            const chunk = ttPublishedTargets.slice(i, i + 20);
+            const body = JSON.stringify({
+              filters: { video_ids: chunk.map((t) => t.videoId) },
+            });
+            let res = await fetch(ttUrl, {
               method: "POST",
               headers: {
                 Authorization: `Bearer ${token}`,
@@ -2218,52 +2585,66 @@ export async function syncWorkspaceAnalyticsSnapshots(
               },
               body,
             });
-          }
-          if (res.ok) {
-            const json = (await res.json()) as {
-              data?: {
-                videos?: TikTokListedVideo[];
-              };
-              error?: { code?: string; message?: string };
-            };
-            const video = json.data?.videos?.[0];
-            if (video) {
-              await recordPostMetricsSnapshot({
-                userId,
-                workspaceId,
-                postId: post.id,
-                platform: "tiktok",
-                views: Number(video.view_count ?? 0) || 0,
-                likes: Number(video.like_count ?? 0) || 0,
-                comments: Number(video.comment_count ?? 0) || 0,
-                shares: Number(video.share_count ?? 0) || 0,
+            if (res.status === 401 && ttConnGlobal.refreshToken?.trim()) {
+              token = await getTikTokToken(true);
+              res = await fetch(ttUrl, {
+                method: "POST",
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  "Content-Type": "application/json; charset=UTF-8",
+                },
+                body,
               });
-              syncedCount++;
-            } else if (json.error?.code && json.error.code !== "ok") {
-              if (json.error.code === "scope_not_authorized") {
+            }
+            if (res.ok) {
+              const json = (await res.json()) as {
+                data?: { videos?: TikTokListedVideo[] };
+                error?: { code?: string; message?: string };
+              };
+              const videos = json.data?.videos ?? [];
+              const videoById = new Map(videos.filter((v) => v.id).map((v) => [v.id, v]));
+              for (const target of chunk) {
+                const video =
+                  videoById.get(target.videoId) ?? (chunk.length === 1 ? videos[0] : undefined);
+                if (video) {
+                  queueSnapshot({
+                    postId: target.post.id,
+                    platform: "tiktok",
+                    views: Number(video.view_count ?? 0) || 0,
+                    likes: Number(video.like_count ?? 0) || 0,
+                    comments: Number(video.comment_count ?? 0) || 0,
+                    shares: Number(video.share_count ?? 0) || 0,
+                  });
+                }
+              }
+              if (videos.length === 0 && json.error?.code && json.error.code !== "ok") {
+                if (json.error.code === "scope_not_authorized") {
+                  ttScopeFatal = true;
+                  pushUniqueError(
+                    errors,
+                    "TikTok analytics scope missing (video.list). Enable Display API in TikTok for Developers and reconnect TikTok in Settings → Channels.",
+                  );
+                } else {
+                  pushUniqueError(
+                    errors,
+                    `TikTok sync failed: ${json.error.message || json.error.code}`,
+                  );
+                }
+              }
+            } else {
+              const detail = await readApiErrorDetail(res);
+              if (
+                detail.code === "scope_not_authorized" ||
+                detail.message.toLowerCase().includes("scope_not_authorized")
+              ) {
+                ttScopeFatal = true;
                 pushUniqueError(
                   errors,
                   "TikTok analytics scope missing (video.list). Enable Display API in TikTok for Developers and reconnect TikTok in Settings → Channels.",
                 );
               } else {
-                pushUniqueError(
-                  errors,
-                  `TikTok sync failed: ${json.error.message || json.error.code}`,
-                );
+                pushUniqueError(errors, `TikTok sync failed (${res.status}): ${detail.message}`);
               }
-            }
-          } else {
-            const detail = await readApiErrorDetail(res);
-            if (
-              detail.code === "scope_not_authorized" ||
-              detail.message.toLowerCase().includes("scope_not_authorized")
-            ) {
-              pushUniqueError(
-                errors,
-                "TikTok analytics scope missing (video.list). Enable Display API in TikTok for Developers and reconnect TikTok in Settings → Channels.",
-              );
-            } else {
-              pushUniqueError(errors, `TikTok sync failed (${res.status}): ${detail.message}`);
             }
           }
         } catch (err) {
@@ -2272,11 +2653,14 @@ export async function syncWorkspaceAnalyticsSnapshots(
             `TikTok sync failed: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
-      } else if (isTikTokInbox) {
+      }
+
+      // 3b. Inbox-ready TikTok posts (single /v2/video/list/ fetch)
+      if (ttInboxTargets.length > 0 && !ttScopeFatal) {
         try {
           if (!tikTokListAttempted) {
             tikTokListAttempted = true;
-            let token = await ensureFreshTikTokToken(ttConn);
+            let token = await getTikTokToken();
             const listUrl =
               "https://open.tiktokapis.com/v2/video/list/?fields=id,title,video_description,create_time,share_url,view_count,like_count,comment_count,share_count";
             const listBody = JSON.stringify({ max_count: 20 });
@@ -2288,8 +2672,8 @@ export async function syncWorkspaceAnalyticsSnapshots(
               },
               body: listBody,
             });
-            if (res.status === 401 && ttConn.refreshToken?.trim()) {
-              token = await ensureFreshTikTokToken(ttConn, { forceRefresh: true });
+            if (res.status === 401 && ttConnGlobal.refreshToken?.trim()) {
+              token = await getTikTokToken(true);
               res = await fetch(listUrl, {
                 method: "POST",
                 headers: {
@@ -2339,46 +2723,45 @@ export async function syncWorkspaceAnalyticsSnapshots(
           }
 
           if (cachedTikTokList && cachedTikTokList.length > 0) {
-            const unclaimed = cachedTikTokList.filter((v) => !claimedTikTokVideoIds.has(v.id));
-            const matched = matchInboxPostToTikTokVideo({
-              post,
-              candidates: unclaimed,
-              unmatchedInboxCount: unmatchedInboxPostsCount,
-            });
-            if (matched) {
-              claimedTikTokVideoIds.add(matched.id);
-              const nextDeliveries: PlatformDeliveries = {
-                ...(post.platformDeliveries ?? {}),
-                tiktok: {
-                  ...(post.platformDeliveries?.tiktok ?? {}),
-                  status: "published",
-                  externalPostId: matched.id,
-                  externalUrl:
-                    matched.share_url ||
-                    post.platformDeliveries?.tiktok?.externalUrl ||
-                    "https://www.tiktok.com/tiktokstudio/content",
-                  updatedAt: new Date().toISOString(),
-                },
-              };
-              await db
-                .update(socialPosts)
-                .set({
-                  platformDeliveries: nextDeliveries,
-                  updatedAt: new Date(),
-                })
-                .where(eq(socialPosts.id, post.id));
-
-              await recordPostMetricsSnapshot({
-                userId,
-                workspaceId,
-                postId: post.id,
-                platform: "tiktok",
-                views: Number(matched.view_count ?? 0) || 0,
-                likes: Number(matched.like_count ?? 0) || 0,
-                comments: Number(matched.comment_count ?? 0) || 0,
-                shares: Number(matched.share_count ?? 0) || 0,
+            for (const post of ttInboxTargets) {
+              const unclaimed = cachedTikTokList.filter((v) => !claimedTikTokVideoIds.has(v.id));
+              const matched = matchInboxPostToTikTokVideo({
+                post,
+                candidates: unclaimed,
+                unmatchedInboxCount: unmatchedInboxPostsCount,
               });
-              syncedCount++;
+              if (matched) {
+                claimedTikTokVideoIds.add(matched.id);
+                const nextDeliveries: PlatformDeliveries = {
+                  ...post.platformDeliveries,
+                  tiktok: {
+                    ...post.platformDeliveries?.tiktok,
+                    status: "published",
+                    externalPostId: matched.id,
+                    externalUrl:
+                      matched.share_url ||
+                      post.platformDeliveries?.tiktok?.externalUrl ||
+                      "https://www.tiktok.com/tiktokstudio/content",
+                    updatedAt: new Date().toISOString(),
+                  },
+                };
+                await db
+                  .update(socialPosts)
+                  .set({
+                    platformDeliveries: nextDeliveries,
+                    updatedAt: new Date(),
+                  })
+                  .where(eq(socialPosts.id, post.id));
+
+                queueSnapshot({
+                  postId: post.id,
+                  platform: "tiktok",
+                  views: Number(matched.view_count ?? 0) || 0,
+                  likes: Number(matched.like_count ?? 0) || 0,
+                  comments: Number(matched.comment_count ?? 0) || 0,
+                  shares: Number(matched.share_count ?? 0) || 0,
+                });
+              }
             }
           }
         } catch (err) {
@@ -2391,5 +2774,236 @@ export async function syncWorkspaceAnalyticsSnapshots(
     }
   }
 
+  // Single batched INSERT for all collected metrics snapshots + profile sync timestamp update
+  await Promise.all([
+    pendingSnapshots.length > 0
+      ? db.insert(postMetricsSnapshots).values(pendingSnapshots)
+      : Promise.resolve(),
+    db
+      .update(artistProfiles)
+      .set({ lastAnalyticsSyncAt: new Date(), updatedAt: new Date() })
+      .where(eq(artistProfiles.workspaceId, workspaceId))
+      .catch(() => {}),
+  ]);
+
   return { syncedCount, checkedCount, errors };
+}
+
+export interface ScheduledAnalyticsSyncSummary {
+  workspacesChecked: number;
+  workspacesSynced: number;
+  snapshotsCreated: number;
+  errors: string[];
+}
+
+/**
+ * Background cron scanner: automatically syncs channel analytics (YT/IG/TikTok)
+ * for active workspaces whose `lastAnalyticsSyncAt` is missing or older than `intervalHours`
+ * (default 6h), staggered up to `maxWorkspaces` (default 5) per tick to respect API rate limits.
+ */
+export async function scanAndSyncDueWorkspaceAnalytics(
+  now = new Date(),
+  options?: { intervalHours?: number; maxWorkspaces?: number; force?: boolean },
+): Promise<ScheduledAnalyticsSyncSummary> {
+  await ensureSchemaInitialized();
+  const intervalMs = Math.max(1, options?.intervalHours ?? 6) * 3600_000;
+  const maxWorkspaces = Math.max(1, Math.min(25, options?.maxWorkspaces ?? 5));
+  const cutoffDate = new Date(now.getTime() - intervalMs);
+
+  // SQL-filter due profiles first instead of scanning every post & connection across all tenants
+  const candidateProfiles = await db
+    .select({
+      userId: artistProfiles.userId,
+      workspaceId: artistProfiles.workspaceId,
+      lastAnalyticsSyncAt: artistProfiles.lastAnalyticsSyncAt,
+    })
+    .from(artistProfiles)
+    .where(
+      options?.force
+        ? isNotNull(artistProfiles.workspaceId)
+        : and(
+            isNotNull(artistProfiles.workspaceId),
+            or(
+              isNull(artistProfiles.lastAnalyticsSyncAt),
+              lte(artistProfiles.lastAnalyticsSyncAt, cutoffDate),
+            ),
+          ),
+    )
+    .orderBy(asc(artistProfiles.lastAnalyticsSyncAt))
+    .limit(maxWorkspaces * 6);
+
+  const validCandidates = candidateProfiles.filter(
+    (p): p is { userId: string; workspaceId: string; lastAnalyticsSyncAt: Date | null } =>
+      Boolean(p.workspaceId),
+  );
+  if (validCandidates.length === 0) {
+    return { workspacesChecked: 0, workspacesSynced: 0, snapshotsCreated: 0, errors: [] };
+  }
+
+  const candidateWorkspaceIds = validCandidates.map((p) => p.workspaceId);
+  const candidateUserIds = Array.from(new Set(validCandidates.map((p) => p.userId)));
+
+  const [connections, posts] = await Promise.all([
+    db
+      .select({
+        userId: socialConnections.userId,
+        workspaceId: socialConnections.workspaceId,
+      })
+      .from(socialConnections)
+      .where(inArray(socialConnections.userId, candidateUserIds)),
+    db
+      .select({
+        userId: socialPosts.userId,
+        workspaceId: socialPosts.workspaceId,
+        platformDeliveries: socialPosts.platformDeliveries,
+      })
+      .from(socialPosts)
+      .where(
+        and(
+          inArray(socialPosts.workspaceId, candidateWorkspaceIds),
+          ne(socialPosts.status, "idea"),
+        ),
+      ),
+  ]);
+
+  const connectedWorkspaceKeys = new Set<string>();
+  const connectedUserIds = new Set<string>();
+  for (const c of connections) {
+    connectedUserIds.add(c.userId);
+    if (c.workspaceId) connectedWorkspaceKeys.add(`${c.userId}:${c.workspaceId}`);
+  }
+
+  const syncableWorkspaceKeys = new Set<string>();
+  for (const p of posts) {
+    if (!p.workspaceId) continue;
+    const d = p.platformDeliveries ?? {};
+    const hasSyncableDelivery =
+      (d.youtube_shorts?.status === "published" && Boolean(d.youtube_shorts.externalPostId)) ||
+      (d.instagram_reels?.status === "published" && Boolean(d.instagram_reels.externalPostId)) ||
+      (d.tiktok?.status === "published" && Boolean(d.tiktok.externalPostId)) ||
+      d.tiktok?.status === "inbox_ready";
+    if (hasSyncableDelivery) {
+      syncableWorkspaceKeys.add(`${p.userId}:${p.workspaceId}`);
+    }
+  }
+
+  const dueProfiles = validCandidates
+    .filter((p) => {
+      const wsKey = `${p.userId}:${p.workspaceId}`;
+      return (
+        syncableWorkspaceKeys.has(wsKey) &&
+        (connectedWorkspaceKeys.has(wsKey) || connectedUserIds.has(p.userId))
+      );
+    })
+    .sort((a, b) => {
+      const ta = a.lastAnalyticsSyncAt ? new Date(a.lastAnalyticsSyncAt).getTime() : 0;
+      const tb = b.lastAnalyticsSyncAt ? new Date(b.lastAnalyticsSyncAt).getTime() : 0;
+      return ta - tb;
+    })
+    .slice(0, maxWorkspaces);
+
+  let workspacesSynced = 0;
+  let snapshotsCreated = 0;
+  const errors: string[] = [];
+
+  for (const target of dueProfiles) {
+    try {
+      const res = await syncWorkspaceAnalyticsSnapshots(target.userId, target.workspaceId);
+      workspacesSynced++;
+      snapshotsCreated += res.syncedCount;
+      for (const err of res.errors) {
+        if (errors.length < 10) errors.push(err);
+      }
+    } catch (err) {
+      if (errors.length < 10) {
+        errors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  return {
+    workspacesChecked: dueProfiles.length,
+    workspacesSynced,
+    snapshotsCreated,
+    errors,
+  };
+}
+
+/**
+ * Resolves data-proven peak posting windows for `findNextAvailableSlot` when
+ * `profile.smartSlotsEnabled` is turned on and the sample-size baseline is met.
+ * Returns `undefined` immediately (zero queries) when smart slots are disabled.
+ */
+export async function resolveSmartPostingWindowsForWorkspace(params: {
+  userId: string;
+  workspaceId?: string | null;
+  profile?: { smartSlotsEnabled?: boolean | null; timezone?: string | null } | null;
+  preloadedPosts?: Array<Pick<SocialPostRecord, "id" | "postedAt" | "scheduledFor" | "createdAt">>;
+}): Promise<SmartPostingWindow[] | undefined> {
+  if (!params.profile?.smartSlotsEnabled || !params.workspaceId) {
+    return undefined;
+  }
+  await ensureSchemaInitialized();
+  const [posts, snapshots] = await Promise.all([
+    params.preloadedPosts
+      ? Promise.resolve(params.preloadedPosts)
+      : db
+          .select({
+            id: socialPosts.id,
+            postedAt: socialPosts.postedAt,
+            scheduledFor: socialPosts.scheduledFor,
+            createdAt: socialPosts.createdAt,
+          })
+          .from(socialPosts)
+          .where(
+            and(
+              eq(socialPosts.userId, params.userId),
+              eq(socialPosts.workspaceId, params.workspaceId),
+            ),
+          ),
+    db
+      .select({
+        postId: postMetricsSnapshots.postId,
+        platform: postMetricsSnapshots.platform,
+        views: postMetricsSnapshots.views,
+        likes: postMetricsSnapshots.likes,
+        comments: postMetricsSnapshots.comments,
+        shares: postMetricsSnapshots.shares,
+        saves: postMetricsSnapshots.saves,
+      })
+      .from(postMetricsSnapshots)
+      .where(
+        and(
+          eq(postMetricsSnapshots.userId, params.userId),
+          eq(postMetricsSnapshots.workspaceId, params.workspaceId),
+        ),
+      )
+      .orderBy(desc(postMetricsSnapshots.capturedAt))
+      .limit(400),
+  ]);
+
+  const latestByPair = new Map<string, (typeof snapshots)[number]>();
+  for (const snap of snapshots) {
+    const pairKey = `${snap.postId}:${snap.platform}`;
+    if (!latestByPair.has(pairKey)) {
+      latestByPair.set(pairKey, snap);
+    }
+  }
+
+  const intelligence = computeOptimalPostingWindows({
+    posts,
+    latestSnapshots: Array.from(latestByPair.values()),
+    timezone: params.profile.timezone,
+  });
+
+  if (!intelligence.isBaselineMet || intelligence.recommendedSlots.length === 0) {
+    return undefined;
+  }
+
+  return intelligence.recommendedSlots.map((slot) => ({
+    weekday: slot.weekday,
+    hour: slot.hourBlock,
+    minute: 0,
+    score: slot.score,
+  }));
 }

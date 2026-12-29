@@ -1,19 +1,23 @@
 import { existsSync, unlinkSync } from "node:fs";
-import { and, asc, desc, eq, isNull, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { db, ensureSchemaInitialized, getDatabaseMode } from "@lilsbd/db";
 import {
   artistCatalogItems,
   artistProfiles,
+  type AutoReplenishMode,
   type BrollEnergyLevel,
   type BrollVibeTag,
   type CampaignType,
+  type CaptionStylePreset,
   type CatalogItemType,
   type ColorGradePreset,
   type ContentMode,
   type ContentPillar,
   type CopyTemplatesConfig,
   type EditPreset,
+  growthExperiments,
   hashtagPresets,
+  type HookOverlayStyle,
   type IdeaCategory,
   type IdeaDifficulty,
   ideaTemplates,
@@ -25,14 +29,17 @@ import {
   type PostStatus,
   type PublishablePlatform,
   releaseCampaigns,
+  type SilenceCutMode,
   type SocialConnectionMetadata,
   type SocialPlatform,
   socialBrollClips,
   socialConnections,
   socialPosts,
   socialRawClips,
+  type TimedCaptionWord,
   type TrackDropSection,
   type TrackSectionKind,
+  type VisualizerTemplate,
   type WorkspaceKind,
   workspaceMemberships,
   workspaces,
@@ -82,6 +89,7 @@ import {
   createGrowthExperiment,
   getWorkspaceAnalyticsSummary,
   recordPostMetricsSnapshot,
+  resolveSmartPostingWindowsForWorkspace,
   syncWorkspaceAnalyticsSnapshots,
   updateDirectorConfig,
   updateFeatureIdeaStatus,
@@ -111,6 +119,14 @@ import {
   markAllNotificationsRead,
   markNotificationRead,
 } from "./notifications.server";
+import {
+  createPromoKit,
+  getPublicPromoKitByToken,
+  listWorkspacePromoKits,
+  revokePromoKit,
+  submitPromoKitFeedback,
+} from "./promo-kits.server";
+import { resolveTrackMetadataFromUrl } from "./track-import.server";
 import { emitWorkspaceEvent } from "./realtime.server";
 import { getOrCreateReferralCode } from "./referrals.server";
 import {
@@ -171,6 +187,13 @@ import {
   normalizeCollaboratorHandles,
   resolvePrimaryTrackLink,
 } from "./release-campaigns.server";
+import { buildDailyShootBriefs } from "./shoot-brief.server";
+import { generateHookAbVariants } from "./hook-ab-pack.server";
+import {
+  buildDirectorTrackContext,
+  markPendingDeliveriesScheduled,
+  resolveTargetPlatforms,
+} from "./studio-helpers.server";
 import {
   extractCoverCandidatesFromLocalMp4,
   planContentPackWindows,
@@ -202,9 +225,13 @@ export async function requireSessionImpl() {
 }
 
 export async function requireWorkspaceSessionImpl() {
-  const session = await requireSessionImpl();
+  await ensureSchemaInitialized();
   const { getRequestHeaders } = await import("@tanstack/react-start/server");
   const headers = new Headers(getRequestHeaders() as unknown as HeadersInit);
+  const session = await auth.api.getSession({ headers });
+  if (!session?.user) {
+    throw new Error("UNAUTHORIZED");
+  }
   const requestedWorkspaceId = readActiveWorkspaceCookie(headers);
   const ctx = await ensureWorkspaceContext(session.user.id, session.user, requestedWorkspaceId);
   return { session, ...ctx };
@@ -425,7 +452,7 @@ export async function getStudioDashboardImpl() {
   const workspaceId = workspace.id;
 
   ensureBackgroundWorkerRunning();
-  await enqueueDueAutopilotPosts();
+  void enqueueDueAutopilotPosts().catch(() => {});
 
   const [
     profileRows,
@@ -438,6 +465,10 @@ export async function getStudioDashboardImpl() {
     recentJobs,
     rawClips,
     brollClips,
+    activeExperiments,
+    promoKits,
+    storageStats,
+    notificationFeed,
   ] = await Promise.all([
     db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     db
@@ -489,6 +520,21 @@ export async function getStudioDashboardImpl() {
         and(eq(socialBrollClips.userId, userId), eq(socialBrollClips.workspaceId, workspaceId)),
       )
       .orderBy(desc(socialBrollClips.createdAt)),
+    db
+      .select()
+      .from(growthExperiments)
+      .where(
+        and(
+          eq(growthExperiments.userId, userId),
+          eq(growthExperiments.workspaceId, workspaceId),
+          eq(growthExperiments.status, "active"),
+        ),
+      )
+      .orderBy(desc(growthExperiments.createdAt))
+      .limit(1),
+    listWorkspacePromoKits(userId, workspaceId),
+    getMediaStorageStats(),
+    listWorkspaceNotifications(userId, workspaceId, 20),
   ]);
 
   const connections = rawConnections.map((c) => {
@@ -507,9 +553,17 @@ export async function getStudioDashboardImpl() {
     };
   });
 
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile: profileRows[0],
+    preloadedPosts: posts,
+  });
+
   const nextAvailableSlot = findNextAvailableSlot({
     profile: profileRows[0],
     existingPosts: posts,
+    preferredWindows,
   });
 
   const openSlotsNext14Days = findOpenCadenceSlots({
@@ -524,6 +578,15 @@ export async function getStudioDashboardImpl() {
     catalog,
     rawClips,
     minAgeDays: 30,
+  });
+
+  const dailyShootBriefs = buildDailyShootBriefs({
+    profile: profileRows[0],
+    catalog,
+    campaigns,
+    posts,
+    templates,
+    activeExperiment: activeExperiments[0] ?? null,
   });
 
   const oauthEnvConfigured = {
@@ -591,12 +654,14 @@ export async function getStudioDashboardImpl() {
     connections,
     oauthEnvConfigured,
     databaseMode: isPlatformAdmin ? getDatabaseMode() : undefined,
-    storageStats: await getMediaStorageStats(),
+    storageStats,
     recentJobs,
     rawClips,
     brollClips,
+    promoKits,
     openSlotsNext14Days,
     recycleCandidates,
+    dailyShootBriefs,
     nextAvailableSlot: nextAvailableSlot.toISOString(),
     geminiStatus: {
       configured: Boolean(geminiCfg.apiKey),
@@ -610,10 +675,8 @@ export async function getStudioDashboardImpl() {
         )
       : undefined,
     setupReminders,
-    ...(await listWorkspaceNotifications(userId, workspace.id, 20).then((n) => ({
-      notifications: n.items,
-      unreadNotificationsCount: n.unreadCount,
-    }))),
+    notifications: notificationFeed.items,
+    unreadNotificationsCount: notificationFeed.unreadCount,
   };
 }
 
@@ -631,6 +694,10 @@ export async function updateArtistProfileImpl(data: {
   cadenceDays?: number[];
   cadenceTime?: string;
   avoidConsecutiveTrack?: boolean;
+  smartSlotsEnabled?: boolean;
+  autoReplenishEnabled?: boolean;
+  autoReplenishMinRunwayDays?: number;
+  autoReplenishMode?: AutoReplenishMode;
   fullAutopilot?: boolean;
   alwaysPreviewSync?: boolean;
   defaultEditPreset?: "subtle" | "punchy" | "hard";
@@ -659,6 +726,11 @@ export async function updateArtistProfileImpl(data: {
   if (data.fullAutopilot === true && !entitlements.allowFullAutopilot) {
     throw new Error(
       `QUOTA_EXCEEDED: Full Autopilot requires Creator Pro or higher (current plan: ${entitlements.label}).`,
+    );
+  }
+  if (data.autoReplenishMode === "autopilot_queue" && !entitlements.allowFullAutopilot) {
+    throw new Error(
+      `QUOTA_EXCEEDED: Auto-Replenish directly into Autopilot Queue requires Creator Pro or higher (current plan: ${entitlements.label}).`,
     );
   }
 
@@ -695,6 +767,23 @@ export async function updateArtistProfileImpl(data: {
         ...(data.cadenceTime !== undefined ? { cadenceTime: data.cadenceTime } : {}),
         ...(data.avoidConsecutiveTrack !== undefined
           ? { avoidConsecutiveTrack: data.avoidConsecutiveTrack }
+          : {}),
+        ...(data.smartSlotsEnabled !== undefined
+          ? { smartSlotsEnabled: data.smartSlotsEnabled }
+          : {}),
+        ...(data.autoReplenishEnabled !== undefined
+          ? { autoReplenishEnabled: data.autoReplenishEnabled }
+          : {}),
+        ...(data.autoReplenishMinRunwayDays !== undefined
+          ? {
+              autoReplenishMinRunwayDays: Math.max(
+                1,
+                Math.min(30, Math.round(data.autoReplenishMinRunwayDays)),
+              ),
+            }
+          : {}),
+        ...(data.autoReplenishMode !== undefined
+          ? { autoReplenishMode: data.autoReplenishMode }
           : {}),
         ...(data.fullAutopilot !== undefined ? { fullAutopilot: data.fullAutopilot } : {}),
         ...(data.alwaysPreviewSync !== undefined
@@ -755,14 +844,60 @@ export async function updateArtistProfileImpl(data: {
   return { ok: true, enforcedStorageCapGb };
 }
 
+export async function applyOptimalCadenceImpl(data: {
+  cadenceDays: number[];
+  cadenceTime: string;
+  enableSmartSlots?: boolean;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const cleanDays = Array.from(
+    new Set(data.cadenceDays.filter((d) => Number.isInteger(d) && d >= 0 && d <= 6)),
+  ).sort((a, b) => a - b);
+  if (cleanDays.length === 0) {
+    throw new Error("Select at least one posting day.");
+  }
+
+  const [hRaw = "18", mRaw = "00"] = data.cadenceTime.split(":");
+  const hh = String(Math.max(0, Math.min(23, Number(hRaw) || 18))).padStart(2, "0");
+  const mm = String(Math.max(0, Math.min(59, Number(mRaw) || 0))).padStart(2, "0");
+  const normalizedTime = `${hh}:${mm}`;
+
+  await db
+    .update(artistProfiles)
+    .set({
+      cadenceDays: cleanDays,
+      cadenceTime: normalizedTime,
+      ...(data.enableSmartSlots !== undefined
+        ? { smartSlotsEnabled: data.enableSmartSlots }
+        : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(artistProfiles.workspaceId, workspace.id));
+
+  await recordAuditLog({
+    organizationId: organization.id,
+    workspaceId: workspace.id,
+    actorUserId: session.user.id,
+    action: "profile.optimal_cadence_applied",
+    resourceType: "artist_profile",
+    resourceId: workspace.id,
+    metadata: {
+      cadenceDays: cleanDays,
+      cadenceTime: normalizedTime,
+      smartSlotsEnabled: data.enableSmartSlots ?? null,
+    },
+  });
+
+  return { ok: true, cadenceDays: cleanDays, cadenceTime: normalizedTime };
+}
+
 export async function testDiscordWebhookImpl(data: { webhookUrl?: string }) {
-  const session = await requireSessionImpl();
-  const userId = session.user.id;
+  const { workspace } = await requireWorkspaceSessionImpl();
 
   const profileRows = await db
     .select()
     .from(artistProfiles)
-    .where(eq(artistProfiles.userId, userId))
+    .where(eq(artistProfiles.workspaceId, workspace.id))
     .limit(1);
   const profile = profileRows[0];
 
@@ -771,7 +906,7 @@ export async function testDiscordWebhookImpl(data: { webhookUrl?: string }) {
     return { ok: false, error: "Paste a Discord webhook URL first." };
   }
 
-  return sendTestDiscordAlert(targetUrl, profile?.stageName || "LIL SBD");
+  return sendTestDiscordAlert(targetUrl, profile?.stageName || workspace.name || "Studio");
 }
 
 export async function sendWeeklyDigestNowImpl(data: { webhookUrl?: string }) {
@@ -826,10 +961,17 @@ export async function createAutopilotDraftImpl(data: {
   const contentMode: ContentMode =
     data.contentMode ?? (track ? "music" : "creator_brand");
 
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+  });
+
   const nextSlot = findNextAvailableSlot({
     profile,
     existingPosts,
     catalogItemId: track?.id ?? null,
+    preferredWindows,
   });
 
   const defaultPlatforms = (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
@@ -977,12 +1119,16 @@ export async function approveReviewPostImpl(data: {
   postId: string;
   scheduledFor?: string | null;
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, allPosts] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
   ]);
 
   const post = allPosts.find((p) => p.id === data.postId);
@@ -996,21 +1142,22 @@ export async function approveReviewPostImpl(data: {
       : null;
 
   if (!targetSlot || Number.isNaN(targetSlot.getTime()) || targetSlot.getTime() < Date.now() + 60_000) {
+    const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+      userId,
+      workspaceId,
+      profile: profileRows[0],
+      preloadedPosts: allPosts,
+    });
     targetSlot = findNextAvailableSlot({
       profile: profileRows[0],
       existingPosts: allPosts,
       catalogItemId: post.catalogItemId,
       excludePostId: post.id,
+      preferredWindows,
     });
   }
 
-  const nextDeliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
-  for (const p of (post.platforms ?? []).filter(isPublishablePlatform)) {
-    const cur = nextDeliveries[p]?.status;
-    if (!cur || cur === "idle" || cur === "failed") {
-      nextDeliveries[p] = { status: "scheduled", updatedAt: new Date().toISOString() };
-    }
-  }
+  const nextDeliveries = markPendingDeliveriesScheduled(post.platformDeliveries, post.platforms);
 
   await db
     .update(socialPosts)
@@ -1081,12 +1228,16 @@ export async function updateReviewPostImpl(data: {
 }
 
 export async function rebalanceAutopilotQueueImpl() {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, allPosts] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
   ]);
 
   const approvedUpcoming = allPosts.filter(
@@ -1102,12 +1253,15 @@ export async function rebalanceAutopilotQueueImpl() {
     lastPublishedTrackId: lastPublished?.catalogItemId ?? null,
   });
 
-  for (const entry of rebalanced) {
-    await db
-      .update(socialPosts)
-      .set({ scheduledFor: entry.scheduledFor, updatedAt: new Date() })
-      .where(and(eq(socialPosts.id, entry.postId), eq(socialPosts.userId, userId)));
-  }
+  const now = new Date();
+  await Promise.all(
+    rebalanced.map((entry) =>
+      db
+        .update(socialPosts)
+        .set({ scheduledFor: entry.scheduledFor, updatedAt: now })
+        .where(and(eq(socialPosts.id, entry.postId), eq(socialPosts.userId, userId))),
+    ),
+  );
 
   return { rebalancedCount: rebalanced.length };
 }
@@ -1196,6 +1350,7 @@ export async function createAutoEditPostImpl(data: {
   platforms?: PublishablePlatform[];
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
+  hookOverlayStyle?: HookOverlayStyle;
   fullAutopilot?: boolean;
   overrideMasterStartSec?: number;
   overrideDurationSec?: number;
@@ -1253,10 +1408,17 @@ export async function createAutoEditPostImpl(data: {
     throw new Error("Select a valid track with master audio for auto-editing.");
   }
 
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+  });
+
   const nextSlot = findNextAvailableSlot({
     profile,
     existingPosts,
     catalogItemId: track.id,
+    preferredWindows,
   });
 
   const chosenPlatforms: PublishablePlatform[] =
@@ -1407,6 +1569,754 @@ export async function createAutoEditPostImpl(data: {
 }
 
 /**
+ * Zero-footage Reel/TikTok/Short creator: generates a beat-reactive 9:16 Audio Visualizer
+ * directly from a catalog track's master audio + artwork and enqueues `render_visualizer`.
+ */
+export async function createVisualizerPostImpl(data: {
+  catalogItemId: string;
+  existingPostId?: string;
+  template?: VisualizerTemplate;
+  preset?: EditPreset;
+  hookOverlayText?: string;
+  badgeText?: string;
+  overrideMasterStartSec?: number;
+  overrideDurationSec?: number;
+  platforms?: PublishablePlatform[];
+  fullAutopilot?: boolean;
+}) {
+  const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
+  const userId = session.user.id;
+  const workspaceId = workspace.id;
+
+  const [profileRows, existingPosts, trackRows] = await Promise.all([
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(eq(artistCatalogItems.id, data.catalogItemId), eq(artistCatalogItems.userId, userId)),
+      )
+      .limit(1),
+  ]);
+
+  const profile = profileRows[0];
+  const track = trackRows[0];
+  if (!track || !(track.masterAudioPath || track.audioPreviewUrl)) {
+    throw new Error("Select a catalog track with master audio to generate an Audio Visualizer.");
+  }
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: 1,
+  });
+
+  const template: VisualizerTemplate = data.template ?? "pulse_cover";
+  const preset: EditPreset = data.preset ?? profile?.defaultEditPreset ?? "punchy";
+  const isFree = isFreeDownloadBootleg(track);
+  const existingPost = data.existingPostId
+    ? (existingPosts.find((p) => p.id === data.existingPostId) ?? null)
+    : null;
+
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+  });
+
+  const scheduledFor =
+    existingPost?.scheduledFor ??
+    findNextAvailableSlot({
+      profile,
+      existingPosts,
+      catalogItemId: track.id,
+      preferredWindows,
+    });
+
+  const phase = computeReleasePhase(track.releaseDate, scheduledFor, isFree);
+  const badgeText = data.badgeText?.trim() || phase.badgeSuggestion;
+  const chosenPlatforms: PublishablePlatform[] =
+    data.platforms && data.platforms.length > 0
+      ? data.platforms
+      : (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
+          isPublishablePlatform,
+        );
+  const finalPlatforms: PublishablePlatform[] =
+    chosenPlatforms.length > 0
+      ? chosenPlatforms
+      : ["youtube_shorts", "instagram_reels", "tiktok"];
+
+  const allowAutoApprove = Boolean(data.fullAutopilot && entitlements.allowFullAutopilot);
+  let postId: string;
+
+  if (existingPost) {
+    postId = existingPost.id;
+    await db
+      .update(socialPosts)
+      .set({
+        catalogItemId: track.id,
+        status: "editing",
+        reviewStatus: "processing",
+        ...(data.hookOverlayText?.trim()
+          ? {
+              onScreenHookEn: data.hookOverlayText.trim(),
+              onScreenHookFr: data.hookOverlayText.trim(),
+            }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(socialPosts.id, existingPost.id));
+  } else {
+    postId = `post-${userId}-${Date.now()}-vis-${Math.random().toString(36).slice(2, 5)}`;
+    const copy = buildTemplatePostCopy({
+      title: track.title,
+      slug: track.slug,
+      bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 128),
+      albumOrChapter: track.albumOrChapter,
+      releaseDate: track.releaseDate,
+      scheduledFor,
+      stageName: profile?.stageName || workspace.name,
+      genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+      tagline: profile?.tagline,
+      brandVoice: profile?.brandVoice || workspace.brandVoice,
+      defaultBioLink: profile?.defaultBioLink || "",
+      streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
+      smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
+      downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
+      artists: track.artists ?? [],
+      collaboratorHandles: track.collaboratorHandles ?? [],
+      isFreeDownload: isFree,
+      copyTemplates: profile?.copyTemplates,
+    });
+
+    const hookText = data.hookOverlayText?.trim() || copy.hookOverlayText;
+    await db.insert(socialPosts).values({
+      id: postId,
+      userId,
+      workspaceId,
+      contentMode: "music",
+      catalogItemId: track.id,
+      title: copy.title,
+      status: "editing",
+      reviewStatus: "processing",
+      editMode: "single_take",
+      platforms: finalPlatforms,
+      pillar: "drop_showcase",
+      scheduledFor,
+      autoPublish: false,
+      platformDeliveries: {},
+      onScreenHookEn: hookText,
+      onScreenHookFr: hookText,
+      captionEn: copy.caption,
+      captionFr: copy.caption,
+      platformCopy: copy.platformCopy ?? {},
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: copy.hashtags,
+      shotList: [],
+    });
+  }
+
+  const job = await enqueueJob({
+    userId,
+    workspaceId,
+    postId,
+    catalogItemId: track.id,
+    jobType: "render_visualizer",
+    stageLabel: `Audio Visualizer: ${track.title}`,
+    payload: {
+      postId,
+      visualizerTemplate: template,
+      preset,
+      badgeText,
+      hookOverlayText: data.hookOverlayText?.trim() || existingPost?.onScreenHookEn || "",
+      overrideMasterStartSec: data.overrideMasterStartSec ?? null,
+      overrideDurationSec: data.overrideDurationSec ?? null,
+      fullAutopilot: allowAutoApprove,
+    },
+    maxAttempts: 2,
+  });
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    postId,
+    jobId: job.id,
+    scheduledFor: new Date(scheduledFor).toISOString(),
+  };
+}
+
+/**
+ * 1-click Auto-Fill for Release Rollout campaigns:
+ * Fills every video-less unposted draft in a campaign using either B-Roll Vault
+ * clips (anti-repeat) or Audio-Reactive 9:16 Visualizers across distinct drops.
+ */
+export async function autoFillCampaignPostsImpl(data: {
+  campaignId: string;
+  source: "vault" | "visualizer";
+  visualizerTemplate?: VisualizerTemplate;
+  preset?: EditPreset;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const userId = session.user.id;
+  const workspaceId = workspace.id;
+
+  const [campRows, profileRows, campaignPosts, brollClips] = await Promise.all([
+    db
+      .select()
+      .from(releaseCampaigns)
+      .where(
+        and(eq(releaseCampaigns.id, data.campaignId), eq(releaseCampaigns.userId, userId)),
+      )
+      .limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.campaignId, data.campaignId), eq(socialPosts.userId, userId)))
+      .orderBy(asc(socialPosts.scheduledFor), asc(socialPosts.createdAt)),
+    data.source === "vault"
+      ? db
+          .select()
+          .from(socialBrollClips)
+          .where(
+            and(
+              eq(socialBrollClips.userId, userId),
+              eq(socialBrollClips.workspaceId, workspaceId),
+            ),
+          )
+          .orderBy(desc(socialBrollClips.createdAt))
+      : Promise.resolve([]),
+  ]);
+
+  const campaign = campRows[0];
+  if (!campaign) {
+    throw new Error("Release campaign not found.");
+  }
+
+  const emptyPosts = campaignPosts.filter(
+    (p) => !p.videoUrl && p.status !== "posted" && p.reviewStatus !== "processing",
+  );
+  if (emptyPosts.length === 0) {
+    return { filledCount: 0, postIds: [] as string[], jobIds: [] as string[] };
+  }
+
+  const targetTrackId = campaign.catalogItemId ?? emptyPosts.find((p) => p.catalogItemId)?.catalogItemId;
+  if (!targetTrackId) {
+    throw new Error("Link a catalog track with master audio to this rollout before auto-filling.");
+  }
+
+  const [track] = await db
+    .select()
+    .from(artistCatalogItems)
+    .where(and(eq(artistCatalogItems.id, targetTrackId), eq(artistCatalogItems.userId, userId)))
+    .limit(1);
+
+  if (!track || !(track.masterAudioPath || track.audioPreviewUrl)) {
+    throw new Error("Upload master audio for the campaign track before auto-filling.");
+  }
+
+  if (data.source === "vault" && brollClips.length === 0) {
+    throw new Error(
+      "Your B-Roll Vault is empty. Upload Vault clips first or switch Auto-Fill source to Audio Visualizer.",
+    );
+  }
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: emptyPosts.length,
+  });
+
+  const profile = profileRows[0];
+  const preset: EditPreset = data.preset ?? profile?.defaultEditPreset ?? "punchy";
+  const template: VisualizerTemplate = data.visualizerTemplate ?? "pulse_cover";
+  const drops = buildTrackDropCandidates(track);
+  const isFree = isFreeDownloadBootleg(track);
+
+  const postIds: string[] = [];
+  const jobIds: string[] = [];
+  const now = new Date();
+  const baseStamp = now.getTime();
+  const clipUsageIncrements = new Map<string, number>();
+
+  for (let i = 0; i < emptyPosts.length; i++) {
+    const post = emptyPosts[i]!;
+    const drop = drops[i % Math.max(1, drops.length)]!;
+    const phase = computeReleasePhase(track.releaseDate, post.scheduledFor ?? now, isFree);
+
+    await db
+      .update(socialPosts)
+      .set({
+        catalogItemId: track.id,
+        status: "editing",
+        reviewStatus: "processing",
+        updatedAt: now,
+      })
+      .where(eq(socialPosts.id, post.id));
+
+    if (data.source === "visualizer") {
+      const job = await enqueueJob({
+        userId,
+        workspaceId,
+        postId: post.id,
+        catalogItemId: track.id,
+        jobType: "render_visualizer",
+        stageLabel: `Rollout Visualizer ${i + 1}/${emptyPosts.length}: ${track.title} (${drop.label})`,
+        payload: {
+          postId: post.id,
+          visualizerTemplate: template,
+          preset,
+          badgeText: phase.badgeSuggestion,
+          hookOverlayText: post.onScreenHookEn || "",
+          overrideMasterStartSec: drop.masterStartSec,
+          overrideDurationSec: Math.min(24, Math.max(10, drop.durationSec)),
+          fullAutopilot: false,
+        },
+        maxAttempts: 2,
+      });
+      jobIds.push(job.id);
+    } else {
+      const clip = brollClips[i % brollClips.length]!;
+      const clipDur = Math.max(4, Number(clip.durationSec || 15));
+      const effDur = Math.min(clipDur, Math.max(8, drop.durationSec));
+      const maxIn = Math.max(0, clipDur - effDur);
+      const inPt = maxIn > 1 ? (i * 3.1) % maxIn : 0;
+      const offsetSec = Number(Math.max(0, drop.masterStartSec - Math.min(inPt, drop.masterStartSec)).toFixed(2));
+
+      await db.insert(socialRawClips).values({
+        id: `raw-${userId}-${baseStamp}-camp-${i}-${Math.random().toString(36).slice(2, 5)}`,
+        userId,
+        workspaceId,
+        postId: post.id,
+        storageKey: clip.storageKey,
+        fileName: clip.fileName,
+        sizeBytes: clip.sizeBytes,
+        durationSec: clipDur,
+        width: clip.width ?? null,
+        height: clip.height ?? null,
+        fps: clip.fps ?? null,
+        detectedOffsetSec: offsetSec,
+        syncConfidence: 1,
+        orderIndex: 0,
+      });
+      clipUsageIncrements.set(clip.id, (clipUsageIncrements.get(clip.id) ?? 0) + 1);
+
+      const job = await enqueueJob({
+        userId,
+        workspaceId,
+        postId: post.id,
+        catalogItemId: track.id,
+        jobType: "render_video",
+        stageLabel: `Rollout Vault Fill ${i + 1}/${emptyPosts.length}: ${track.title} (${drop.label})`,
+        payload: {
+          postId: post.id,
+          preset,
+          burnHookOverlay: profile?.burnHookOverlay ?? false,
+          fullAutopilot: false,
+          overrideMasterStartSec: drop.masterStartSec,
+          overrideDurationSec: effDur,
+          packSectionLabel: drop.label,
+          variationSeed: i + 1,
+          vaultSource: {
+            kind: "broll_vault",
+            brollClipIds: [clip.id],
+            dropKey: drop.dropKey,
+          },
+        },
+        maxAttempts: 2,
+      });
+      jobIds.push(job.id);
+    }
+
+    postIds.push(post.id);
+  }
+
+  for (const [clipId, delta] of clipUsageIncrements.entries()) {
+    const original = brollClips.find((c) => c.id === clipId);
+    if (!original) continue;
+    await db
+      .update(socialBrollClips)
+      .set({
+        usageCount: (original.usageCount ?? 0) + delta,
+        lastUsedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(socialBrollClips.id, clipId));
+  }
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    filledCount: postIds.length,
+    postIds,
+    jobIds,
+  };
+}
+
+/**
+ * Creator Brand Retention Edit: enqueues `render_creator_video` for automatic
+ * silence jump-cutting, Gemini word-level kinetic ASS captions, and sidechain-ducked
+ * background track mixing.
+ */
+export async function renderCreatorVideoImpl(data: {
+  postId: string;
+  silenceCutMode: SilenceCutMode;
+  captionsEnabled: boolean;
+  captionStyle: CaptionStylePreset;
+  transcript?: TimedCaptionWord[];
+  backgroundTrackId?: string | null;
+  backgroundTrackStartSec?: number;
+  musicVolumeDb?: number;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const userId = session.user.id;
+  const workspaceId = workspace.id;
+
+  const [post] = await db
+    .select()
+    .from(socialPosts)
+    .where(and(eq(socialPosts.id, data.postId), eq(socialPosts.userId, userId)))
+    .limit(1);
+  if (!post) throw new Error("Post not found.");
+  if (!post.videoUrl) {
+    throw new Error("Attach or record a video before running Creator Retention Edit.");
+  }
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: 1,
+  });
+
+  await db
+    .update(socialPosts)
+    .set({
+      reviewStatus: "processing",
+      status: "editing",
+      autoPublish: false,
+      updatedAt: new Date(),
+    })
+    .where(eq(socialPosts.id, post.id));
+
+  const job = await enqueueJob({
+    userId,
+    workspaceId,
+    postId: post.id,
+    catalogItemId: data.backgroundTrackId ?? post.catalogItemId,
+    jobType: "render_creator_video",
+    stageLabel: "Queued Creator Retention Edit (silence cut + captions)...",
+    payload: {
+      postId: post.id,
+      silenceCutMode: data.silenceCutMode,
+      captionsEnabled: data.captionsEnabled,
+      captionStyle: data.captionStyle,
+      ...(data.transcript && data.transcript.length > 0
+        ? {
+            transcript: data.transcript.map((w) => ({
+              word: w.word,
+              startSec: w.startSec,
+              endSec: w.endSec,
+            })),
+          }
+        : {}),
+      backgroundTrackId: data.backgroundTrackId ?? null,
+      backgroundTrackStartSec: data.backgroundTrackStartSec ?? 0,
+      musicVolumeDb: data.musicVolumeDb ?? -18,
+    },
+    maxAttempts: 2,
+  });
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return { ok: true, postId: post.id, jobId: job.id };
+}
+
+/**
+ * 1-Click 3-Hook A/B Pack:
+ * Clones a finished post into 3 distinct opening-hook variants (Direct Drop control +
+ * Curiosity & Contrarian challengers), spaces them across open cadence slots, creates
+ * a linked `growth_experiments` test, and enqueues lightweight kinetic-hook renders.
+ */
+export async function createHookVariantPackImpl(data: {
+  sourcePostId: string;
+  hookOverlayStyle?: HookOverlayStyle;
+}) {
+  const { session, organization, workspace } = await requireWorkspaceSessionImpl();
+  const userId = session.user.id;
+  const workspaceId = workspace.id;
+
+  const [sourcePostRows, profileRows, existingPosts, sourceRawClips] = await Promise.all([
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.id, data.sourcePostId), eq(socialPosts.userId, userId)))
+      .limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
+    db
+      .select()
+      .from(socialRawClips)
+      .where(eq(socialRawClips.postId, data.sourcePostId))
+      .orderBy(asc(socialRawClips.orderIndex)),
+  ]);
+
+  const sourcePost = sourcePostRows[0];
+  if (!sourcePost) throw new Error("Source post not found.");
+
+  const isVisualizerSource = Boolean(sourcePost.editRecipe?.visualizerTemplate);
+  const hasRawClips = sourceRawClips.length > 0 && !sourcePost.rawCleanedAt;
+  if (!hasRawClips && !isVisualizerSource) {
+    throw new Error(
+      "3-Hook A/B Pack requires surviving raw clips or an Audio Visualizer source post.",
+    );
+  }
+  if (!sourcePost.catalogItemId) {
+    throw new Error("Link a catalog track to run a 3-Hook A/B Pack.");
+  }
+
+  const [track] = await db
+    .select()
+    .from(artistCatalogItems)
+    .where(
+      and(eq(artistCatalogItems.id, sourcePost.catalogItemId), eq(artistCatalogItems.userId, userId)),
+    )
+    .limit(1);
+  if (!track) throw new Error("Linked catalog track not found.");
+
+  await assertMonthlyQuota({
+    organizationId: organization.id,
+    planTier: organization.planTier,
+    eventType: "render_video",
+    requestedQty: 3,
+  });
+
+  const profile = profileRows[0];
+  const hookStyle: HookOverlayStyle = data.hookOverlayStyle ?? "kinetic_pop";
+  const generated = await generateHookAbVariants({
+    stageName: profile?.stageName || workspace.name || "Artist",
+    genre: track.genreTag || profile?.genre || workspace.primaryGenre,
+    trackTitle: track.title,
+    bpm: track.audioAnalysis?.bpm || track.bpm,
+    baseHook: sourcePost.onScreenHookEn,
+    caption: sourcePost.captionEn,
+    profileModelOverride: profile?.geminiModel,
+    telemetryContext: { userId, workspaceId, postId: sourcePost.id },
+  });
+
+  const experiment = await createGrowthExperiment({
+    userId,
+    workspaceId,
+    title: `3-Hook A/B Test: ${track.title}`,
+    hypothesis: `Testing curiosity and contrarian kinetic openers against direct showcase hook on "${track.title}".`,
+    variable: "hook_style",
+    controlValue: "direct_drop",
+    challengerValue: "curiosity",
+    targetPlatform: null,
+    targetSamplePosts: 3,
+    targetMinViews: 1500,
+    activateImmediately: true,
+    source: "auto_director",
+  });
+
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+  });
+
+  const workingPosts = [...existingPosts];
+  const createdPostIds: string[] = [];
+  const jobIds: string[] = [];
+  const baseStamp = Date.now();
+  const preset: EditPreset =
+    sourcePost.editRecipe?.preset ?? profile?.defaultEditPreset ?? "punchy";
+
+  for (let i = 0; i < generated.variants.length; i++) {
+    const variant = generated.variants[i]!;
+    const slot = findNextAvailableSlot({
+      profile,
+      existingPosts: workingPosts,
+      catalogItemId: track.id,
+      preferredWindows,
+    });
+
+    const postId = `post-${userId}-${baseStamp}-ab${i + 1}-${Math.random().toString(36).slice(2, 5)}`;
+    const tagSuffix =
+      variant.hookStyle === "direct_drop"
+        ? "Hook A (Direct)"
+        : variant.hookStyle === "curiosity"
+          ? "Hook B (Curiosity)"
+          : "Hook C (Contrarian)";
+
+    const baseRecipe = sourcePost.editRecipe ?? {
+      mode: "single_take" as const,
+      preset,
+      masterStartSec: 0,
+      masterEndSec: 18,
+      audioHeadroomDb: profile?.audioHeadroomDb ?? -1.5,
+      burnHookOverlay: true,
+      segments: [],
+      fxEvents: [],
+    };
+
+    const nextRecipe = {
+      ...baseRecipe,
+      burnHookOverlay: true,
+      hookOverlayText: variant.hookText,
+      hookOverlayStyle: hookStyle,
+      experimentMeta: {
+        experimentId: experiment.id,
+        arm: variant.arm,
+        variable: "hook_style" as const,
+        variantValue: variant.hookStyle,
+        hookStyle: variant.hookStyle,
+      },
+    };
+
+    const [inserted] = await db
+      .insert(socialPosts)
+      .values({
+        id: postId,
+        userId,
+        workspaceId,
+        contentMode: sourcePost.contentMode,
+        campaignId: sourcePost.campaignId,
+        catalogItemId: track.id,
+        title: `${sourcePost.title.slice(0, 72)} · ${tagSuffix}`,
+        status: "editing",
+        reviewStatus: "processing",
+        editMode: sourcePost.editMode,
+        editRecipe: nextRecipe,
+        platforms: sourcePost.platforms,
+        pillar: sourcePost.pillar,
+        scheduledFor: slot,
+        autoPublish: false,
+        platformDeliveries: {},
+        onScreenHookEn: variant.hookText,
+        onScreenHookFr: variant.hookText,
+        captionEn: sourcePost.captionEn,
+        captionFr: sourcePost.captionFr,
+        platformCopy: sourcePost.platformCopy ?? {},
+        ctaEn: sourcePost.ctaEn,
+        ctaFr: sourcePost.ctaFr,
+        hashtags: sourcePost.hashtags ?? [],
+        shotList: [],
+      })
+      .returning();
+
+    if (inserted) {
+      workingPosts.push(inserted);
+    }
+
+    if (isVisualizerSource && !hasRawClips) {
+      const job = await enqueueJob({
+        userId,
+        workspaceId,
+        postId,
+        catalogItemId: track.id,
+        jobType: "render_visualizer",
+        stageLabel: `Hook A/B ${i + 1}/3 (${variant.hookStyle}): ${track.title}`,
+        payload: {
+          postId,
+          visualizerTemplate: sourcePost.editRecipe?.visualizerTemplate ?? "pulse_cover",
+          preset,
+          hookOverlayText: variant.hookText,
+          overrideMasterStartSec: sourcePost.editRecipe?.masterStartSec ?? null,
+          overrideDurationSec: sourcePost.editRecipe
+            ? Math.max(4, sourcePost.editRecipe.masterEndSec - sourcePost.editRecipe.masterStartSec)
+            : 18,
+          fullAutopilot: false,
+        },
+        maxAttempts: 2,
+      });
+      jobIds.push(job.id);
+    } else {
+      for (let cIdx = 0; cIdx < sourceRawClips.length; cIdx++) {
+        const clip = sourceRawClips[cIdx]!;
+        await db.insert(socialRawClips).values({
+          id: `raw-${userId}-${baseStamp}-ab${i}-${cIdx}-${Math.random().toString(36).slice(2, 5)}`,
+          userId,
+          workspaceId,
+          postId,
+          storageKey: clip.storageKey,
+          fileName: clip.fileName,
+          sizeBytes: clip.sizeBytes,
+          durationSec: clip.durationSec,
+          width: clip.width,
+          height: clip.height,
+          fps: clip.fps,
+          detectedOffsetSec: clip.detectedOffsetSec,
+          syncConfidence: clip.syncConfidence,
+          orderIndex: clip.orderIndex,
+        });
+      }
+
+      const job = await enqueueJob({
+        userId,
+        workspaceId,
+        postId,
+        catalogItemId: track.id,
+        jobType: "render_video",
+        stageLabel: `Hook A/B ${i + 1}/3 (${variant.hookStyle}): ${track.title}`,
+        payload: {
+          postId,
+          preset,
+          ...(sourcePost.editRecipe?.colorGrade
+            ? { colorGrade: sourcePost.editRecipe.colorGrade }
+            : {}),
+          burnHookOverlay: true,
+          hookOverlayText: variant.hookText,
+          hookOverlayStyle: hookStyle,
+          skipAiDirector: true,
+          fullAutopilot: false,
+          ...(sourcePost.editRecipe
+            ? {
+                overrideMasterStartSec: sourcePost.editRecipe.masterStartSec,
+                overrideDurationSec: Math.max(
+                  4,
+                  Math.min(
+                    45,
+                    sourcePost.editRecipe.masterEndSec - sourcePost.editRecipe.masterStartSec,
+                  ),
+                ),
+              }
+            : {}),
+        },
+        maxAttempts: 2,
+      });
+      jobIds.push(job.id);
+    }
+
+    createdPostIds.push(postId);
+  }
+
+  ensureBackgroundWorkerRunning();
+  triggerWorkerTickSoon();
+
+  return {
+    experimentId: experiment.id,
+    postIds: createdPostIds,
+    jobIds,
+    variants: generated.variants,
+    aiSource: generated.source,
+  };
+}
+
+/**
  * Mines 1–6 full-song or multi-angle takes into a batch of 2–8 distinct videos
  * across different Drops, Kick Switches, and Highlights without duplicating raw files.
  */
@@ -1418,6 +2328,7 @@ export async function createContentPackImpl(data: {
   platforms?: PublishablePlatform[];
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
+  hookOverlayStyle?: HookOverlayStyle;
   fullAutopilot?: boolean;
 }) {
   const { session, organization, workspace, entitlements } = await requireWorkspaceSessionImpl();
@@ -1500,6 +2411,12 @@ export async function createContentPackImpl(data: {
     requestedQty: packCount,
   });
 
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+  });
+
   const accumulatedPosts = [...existingPosts];
   const createdPostIds: string[] = [];
   const baseStamp = Date.now();
@@ -1510,6 +2427,7 @@ export async function createContentPackImpl(data: {
       profile,
       existingPosts: accumulatedPosts,
       catalogItemId: track.id,
+      preferredWindows,
     });
 
     const postId = `post-${userId}-${baseStamp}-p${i + 1}-${Math.random().toString(36).slice(2, 5)}`;
@@ -1643,15 +2561,16 @@ export async function createContentPackImpl(data: {
 }
 
 export async function approveAllReviewPostsImpl() {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, allPosts] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     db
       .select()
       .from(socialPosts)
-      .where(eq(socialPosts.userId, userId))
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId)))
       .orderBy(asc(socialPosts.createdAt)),
   ]);
 
@@ -1664,8 +2583,21 @@ export async function approveAllReviewPostsImpl() {
     return { approvedCount: 0 };
   }
 
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+    preloadedPosts: allPosts,
+  });
+
   const workingPosts = [...allPosts];
-  let approvedCount = 0;
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const updates: Array<{
+    postId: string;
+    scheduledFor: Date;
+    deliveries: PlatformDeliveries;
+  }> = [];
 
   for (const post of readyToApprove) {
     const chosenSlot =
@@ -1676,32 +2608,15 @@ export async function approveAllReviewPostsImpl() {
             existingPosts: workingPosts,
             catalogItemId: post.catalogItemId,
             excludePostId: post.id,
+            preferredWindows,
           });
 
-    const nextDeliveries: PlatformDeliveries = { ...(post.platformDeliveries ?? {}) };
-    for (const p of post.platforms ?? []) {
-      if (isPublishablePlatform(p)) {
-        const cur = nextDeliveries[p]?.status;
-        if (!cur || cur === "idle" || cur === "failed") {
-          nextDeliveries[p] = {
-            status: "scheduled",
-            updatedAt: new Date().toISOString(),
-          };
-        }
-      }
-    }
-
-    await db
-      .update(socialPosts)
-      .set({
-        reviewStatus: "approved",
-        status: "ready",
-        autoPublish: true,
-        scheduledFor: chosenSlot,
-        platformDeliveries: nextDeliveries,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(socialPosts.id, post.id), eq(socialPosts.userId, userId)));
+    const nextDeliveries = markPendingDeliveriesScheduled(
+      post.platformDeliveries,
+      post.platforms,
+      nowIso,
+    );
+    updates.push({ postId: post.id, scheduledFor: chosenSlot, deliveries: nextDeliveries });
 
     const idx = workingPosts.findIndex((wp) => wp.id === post.id);
     if (idx >= 0) {
@@ -1712,10 +2627,25 @@ export async function approveAllReviewPostsImpl() {
         scheduledFor: chosenSlot,
       };
     }
-    approvedCount++;
   }
 
-  return { approvedCount };
+  await Promise.all(
+    updates.map((u) =>
+      db
+        .update(socialPosts)
+        .set({
+          reviewStatus: "approved",
+          status: "ready",
+          autoPublish: true,
+          scheduledFor: u.scheduledFor,
+          platformDeliveries: u.deliveries,
+          updatedAt: now,
+        })
+        .where(and(eq(socialPosts.id, u.postId), eq(socialPosts.userId, userId))),
+    ),
+  );
+
+  return { approvedCount: updates.length };
 }
 
 export async function previewSyncRawClipsImpl(data: {
@@ -1813,6 +2743,7 @@ export async function rerenderPostImpl(data: {
   audioHeadroomDb?: number;
   burnHookOverlay?: boolean;
   hookOverlayText?: string;
+  hookOverlayStyle?: HookOverlayStyle;
   forceResync?: boolean;
   variationSeed?: number;
 }) {
@@ -1855,6 +2786,7 @@ export async function rerenderPostImpl(data: {
   if (data.audioHeadroomDb !== undefined) payload.audioHeadroomDb = data.audioHeadroomDb;
   if (data.burnHookOverlay !== undefined) payload.burnHookOverlay = data.burnHookOverlay;
   if (data.hookOverlayText !== undefined) payload.hookOverlayText = data.hookOverlayText;
+  if (data.hookOverlayStyle !== undefined) payload.hookOverlayStyle = data.hookOverlayStyle;
   if (data.forceResync !== undefined) payload.forceResync = data.forceResync;
   if (data.variationSeed !== undefined) payload.variationSeed = data.variationSeed;
 
@@ -2588,11 +3520,17 @@ export async function analyzeCatalogTrackImpl(data: { catalogItemId: string; run
 }
 
 export async function analyzeAllCatalogTracksImpl(data?: { forceReanalyze?: boolean }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
   const [items, activeJobs] = await Promise.all([
-    db.select().from(artistCatalogItems).where(eq(artistCatalogItems.userId, userId)),
-    listActiveJobsForUser(userId),
+    db
+      .select()
+      .from(artistCatalogItems)
+      .where(
+        and(eq(artistCatalogItems.userId, userId), eq(artistCatalogItems.workspaceId, workspaceId)),
+      ),
+    listActiveJobsForUser(userId, workspaceId),
   ]);
 
   const activeTrackIds = new Set(
@@ -2601,22 +3539,26 @@ export async function analyzeAllCatalogTracksImpl(data?: { forceReanalyze?: bool
       .map((j) => j.catalogItemId!),
   );
 
-  let queuedCount = 0;
-  for (const item of items) {
+  const itemsToQueue = items.filter((item) => {
     const hasAudio = Boolean(item.masterAudioPath || item.audioPreviewUrl);
     const needsAnalysis =
       data?.forceReanalyze || !item.audioAnalysis || (item.audioAnalysis.version ?? 1) < 3;
-    if (hasAudio && needsAnalysis && !activeTrackIds.has(item.id)) {
-      await enqueueJob({
+    return hasAudio && needsAnalysis && !activeTrackIds.has(item.id);
+  });
+
+  await Promise.all(
+    itemsToQueue.map((item) =>
+      enqueueJob({
         userId,
+        workspaceId,
         catalogItemId: item.id,
         jobType: "analyze_track",
         stageLabel: `Queued Audio Brain v3 analysis for ${item.title}`,
         payload: { catalogItemId: item.id },
-      });
-      queuedCount++;
-    }
-  }
+      }),
+    ),
+  );
+  const queuedCount = itemsToQueue.length;
 
   ensureBackgroundWorkerRunning();
   if (queuedCount > 0) {
@@ -3304,6 +4246,7 @@ export async function generateReleaseCampaignImpl(data: {
     campaignType: data.campaignType === "course_promo" ? "single_release" : data.campaignType,
     releaseDate: anchorDate,
     stageName: profile?.stageName ?? workspace.name,
+    genre: catalogItem?.genreTag || profile?.genre || workspace.primaryGenre,
     defaultBioLink: profile?.defaultBioLink ?? "",
     cadenceTime: profile?.cadenceTime ?? "18:00",
     timezone: profile?.timezone ?? "UTC",
@@ -3916,11 +4859,12 @@ export async function recycleEvergreenPostImpl(data: {
   platforms?: PublishablePlatform[];
   useOriginalClips?: boolean;
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [profileRows, trackRows, existingPosts, brollClips] = await Promise.all([
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db.select().from(artistProfiles).where(eq(artistProfiles.workspaceId, workspaceId)).limit(1),
     db
       .select()
       .from(artistCatalogItems)
@@ -3928,14 +4872,20 @@ export async function recycleEvergreenPostImpl(data: {
         and(
           eq(artistCatalogItems.id, data.catalogItemId),
           eq(artistCatalogItems.userId, userId),
+          eq(artistCatalogItems.workspaceId, workspaceId),
         ),
       )
       .limit(1),
-    db.select().from(socialPosts).where(eq(socialPosts.userId, userId)),
+    db
+      .select()
+      .from(socialPosts)
+      .where(and(eq(socialPosts.userId, userId), eq(socialPosts.workspaceId, workspaceId))),
     db
       .select()
       .from(socialBrollClips)
-      .where(eq(socialBrollClips.userId, userId))
+      .where(
+        and(eq(socialBrollClips.userId, userId), eq(socialBrollClips.workspaceId, workspaceId)),
+      )
       .orderBy(desc(socialBrollClips.createdAt)),
   ]);
 
@@ -3964,21 +4914,20 @@ export async function recycleEvergreenPostImpl(data: {
         ? "punchy"
         : (profile?.defaultEditPreset ?? "punchy"));
 
-  const chosenPlatforms: PublishablePlatform[] =
-    data.platforms && data.platforms.length > 0
-      ? data.platforms
-      : (profile?.targetPlatforms ?? ["youtube_shorts", "instagram_reels", "tiktok"]).filter(
-          isPublishablePlatform,
-        );
-  const finalPlatforms: PublishablePlatform[] =
-    chosenPlatforms.length > 0
-      ? chosenPlatforms
-      : ["youtube_shorts", "instagram_reels", "tiktok"];
+  const finalPlatforms = resolveTargetPlatforms(data.platforms, profile);
+
+  const preferredWindows = await resolveSmartPostingWindowsForWorkspace({
+    userId,
+    workspaceId,
+    profile,
+    preloadedPosts: existingPosts,
+  });
 
   const nextSlot = findNextAvailableSlot({
     profile,
     existingPosts,
     catalogItemId: track.id,
+    preferredWindows,
   });
 
   // Resolve footage: either surviving raw clips from source post or B-Roll Vault clips
@@ -4069,30 +5018,19 @@ export async function recycleEvergreenPostImpl(data: {
   const now = new Date();
   const postId = `post-${userId}-${baseStamp}-recycle`;
   const isMultiTake = clipPlacements.length > 1;
-  const recycleTemplateCopy = buildTemplatePostCopy({
-    title: track.title,
-    slug: track.slug,
-    bpm: Math.round(track.audioAnalysis?.bpm || track.bpm || 200),
-    albumOrChapter: track.albumOrChapter,
-    releaseDate: track.releaseDate,
-    scheduledFor: nextSlot,
-    stageName: profile?.stageName || "Artist",
-    genre: track.genreTag || profile?.genre || "Electronic / Pop",
-    tagline: profile?.tagline,
-    brandVoice: profile?.brandVoice,
-    defaultBioLink: profile?.defaultBioLink || "",
-    streamingUrl: track.streamingLinks?.spotify || track.streamingLinks?.soundcloud || null,
-    smartLinkUrl: track.slug ? buildTrackSmartLink(track.slug, profile?.defaultBioLink) : null,
-    downloadUrl: track.slug ? buildTrackDownloadLink(track.slug, profile?.defaultBioLink) : null,
-    artists: track.artists ?? [],
-    collaboratorHandles: track.collaboratorHandles ?? [],
-    isFreeDownload: isFreeDownloadBootleg(track),
-    copyTemplates: profile?.copyTemplates,
-  });
+  const recycleTemplateCopy = buildTemplatePostCopy(
+    buildDirectorTrackContext({
+      track,
+      profile,
+      workspace,
+      scheduledFor: nextSlot,
+    }),
+  );
 
   await db.insert(socialPosts).values({
     id: postId,
     userId,
+    workspaceId,
     catalogItemId: track.id,
     title: recycleTemplateCopy.title,
     status: "editing",
@@ -4115,11 +5053,12 @@ export async function recycleEvergreenPostImpl(data: {
   });
 
   const usedBrollIds: string[] = [];
-  for (let i = 0; i < clipPlacements.length; i++) {
-    const c = clipPlacements[i]!;
-    await db.insert(socialRawClips).values({
+  const rawClipRows = clipPlacements.map((c, i) => {
+    if (c.brollClipId) usedBrollIds.push(c.brollClipId);
+    return {
       id: `raw-${userId}-${baseStamp}-rec-${i}-${Math.random().toString(36).slice(2, 5)}`,
       userId,
+      workspaceId,
       postId,
       storageKey: c.storageKey,
       fileName: c.fileName,
@@ -4131,25 +5070,26 @@ export async function recycleEvergreenPostImpl(data: {
       detectedOffsetSec: c.detectedOffsetSec,
       syncConfidence: c.syncConfidence,
       orderIndex: i,
-    });
-    if (c.brollClipId) usedBrollIds.push(c.brollClipId);
-  }
+    };
+  });
 
-  for (const clipId of usedBrollIds) {
-    const original = brollClips.find((c) => c.id === clipId);
-    if (!original) continue;
-    await db
-      .update(socialBrollClips)
-      .set({
-        usageCount: (original.usageCount ?? 0) + 1,
-        lastUsedAt: now,
-        updatedAt: now,
-      })
-      .where(eq(socialBrollClips.id, clipId));
-  }
+  await Promise.all([
+    rawClipRows.length > 0 ? db.insert(socialRawClips).values(rawClipRows) : Promise.resolve(),
+    ...usedBrollIds.map((clipId) =>
+      db
+        .update(socialBrollClips)
+        .set({
+          usageCount: sql`COALESCE(${socialBrollClips.usageCount}, 0) + 1`,
+          lastUsedAt: now,
+          updatedAt: now,
+        })
+        .where(eq(socialBrollClips.id, clipId)),
+    ),
+  ]);
 
   const job = await enqueueJob({
     userId,
+    workspaceId,
     postId,
     catalogItemId: track.id,
     jobType: "render_video",
@@ -4450,8 +5390,9 @@ export async function generatePromoStoryCardImpl(data: {
   footerText?: string;
   themeVariant?: PromoStoryTheme;
 }) {
-  const session = await requireSessionImpl();
+  const { session, workspace } = await requireWorkspaceSessionImpl();
   const userId = session.user.id;
+  const workspaceId = workspace.id;
 
   const [trackRows, profileRows] = await Promise.all([
     db
@@ -4461,7 +5402,11 @@ export async function generatePromoStoryCardImpl(data: {
         and(eq(artistCatalogItems.id, data.catalogItemId), eq(artistCatalogItems.userId, userId)),
       )
       .limit(1),
-    db.select().from(artistProfiles).where(eq(artistProfiles.userId, userId)).limit(1),
+    db
+      .select()
+      .from(artistProfiles)
+      .where(eq(artistProfiles.workspaceId, workspaceId))
+      .limit(1),
   ]);
 
   const track = trackRows[0];
@@ -4473,14 +5418,25 @@ export async function generatePromoStoryCardImpl(data: {
   const isFree = isFreeDownloadBootleg(track);
   const phase = computeReleasePhase(track.releaseDate, new Date(), isFree);
   const resolvedBadge = data.badgeText?.trim() || phase.badgeSuggestion;
-  const rawLink = resolvePrimaryTrackLink(track, profile?.defaultBioLink);
+  const bioLink = profile?.defaultBioLink?.trim() || "";
+  const rawLink = bioLink
+    ? resolvePrimaryTrackLink(track, bioLink)
+    : track.streamingLinks?.spotify ||
+      track.streamingLinks?.soundcloud ||
+      track.streamingLinks?.appleMusic ||
+      track.streamingLinks?.youtube ||
+      "";
   const cleanDisplayLink = rawLink.replace(/^https?:\/\//i, "");
   const resolvedFooter = data.footerText?.trim() || cleanDisplayLink;
+  const stageName = profile?.stageName?.trim() || workspace.name || "Artist";
+  const genreLabel = track.genreTag?.trim() || profile?.genre?.trim() || workspace.primaryGenre || "";
 
   const rendered = await renderPromoStoryCard({
     title: track.title,
-    artists: track.artists && track.artists.length > 0 ? track.artists : [profile?.stageName || "LIL SBD"],
+    artists: track.artists && track.artists.length > 0 ? track.artists : [stageName],
     bpm: track.audioAnalysis?.bpm ? Math.round(track.audioAnalysis.bpm) : track.bpm,
+    genreLabel,
+    brandWordmark: stageName,
     badgeText: resolvedBadge,
     footerText: resolvedFooter,
     artworkUrl: track.artworkUrl,
@@ -4641,7 +5597,12 @@ export async function bulkShiftAutopilotQueueImpl(data: { shiftDays: number }) {
   if (shiftDays === 0) return { shiftedCount: 0 };
 
   const queued = await db
-    .select()
+    .select({
+      id: socialPosts.id,
+      scheduledFor: socialPosts.scheduledFor,
+      reviewStatus: socialPosts.reviewStatus,
+      autoPublish: socialPosts.autoPublish,
+    })
     .from(socialPosts)
     .where(
       and(
@@ -4652,17 +5613,22 @@ export async function bulkShiftAutopilotQueueImpl(data: { shiftDays: number }) {
     );
 
   const shiftMs = shiftDays * 86_400_000;
-  let shiftedCount = 0;
-  for (const post of queued) {
-    if (!post.scheduledFor) continue;
-    if (post.reviewStatus !== "approved" && !post.autoPublish) continue;
-    const nextDate = new Date(new Date(post.scheduledFor).getTime() + shiftMs);
-    await db
-      .update(socialPosts)
-      .set({ scheduledFor: nextDate, updatedAt: new Date() })
-      .where(eq(socialPosts.id, post.id));
-    shiftedCount++;
-  }
+  const now = new Date();
+  const targets = queued.filter(
+    (post) => post.scheduledFor && (post.reviewStatus === "approved" || post.autoPublish),
+  );
+  await Promise.all(
+    targets.map((post) =>
+      db
+        .update(socialPosts)
+        .set({
+          scheduledFor: new Date(new Date(post.scheduledFor!).getTime() + shiftMs),
+          updatedAt: now,
+        })
+        .where(eq(socialPosts.id, post.id)),
+    ),
+  );
+  const shiftedCount = targets.length;
 
   emitWorkspaceEvent({
     type: "post.updated",
@@ -4684,42 +5650,50 @@ export async function bulkUpdateBrollClipsImpl(data: {
   const uniqueIds = Array.from(new Set(data.clipIds.filter(Boolean))).slice(0, 100);
   if (uniqueIds.length === 0) return { affectedCount: 0 };
 
-  const existing = await db
+  const targets = await db
     .select()
     .from(socialBrollClips)
     .where(
       and(
         eq(socialBrollClips.userId, session.user.id),
         eq(socialBrollClips.workspaceId, workspace.id),
+        inArray(socialBrollClips.id, uniqueIds),
       ),
     );
-  const ownedMap = new Map(existing.map((c) => [c.id, c]));
-  const targets = uniqueIds
-    .map((id) => ownedMap.get(id))
-    .filter((c): c is NonNullable<typeof c> => Boolean(c));
+
+  if (targets.length === 0) return { affectedCount: 0 };
 
   if (data.deleteAll) {
-    for (const clip of targets) {
-      await db
-        .delete(socialBrollClips)
-        .where(and(eq(socialBrollClips.id, clip.id), eq(socialBrollClips.userId, session.user.id)));
-    }
+    await db
+      .delete(socialBrollClips)
+      .where(
+        and(
+          inArray(
+            socialBrollClips.id,
+            targets.map((c) => c.id),
+          ),
+          eq(socialBrollClips.userId, session.user.id),
+        ),
+      );
     return { affectedCount: targets.length };
   }
 
-  for (const clip of targets) {
-    const nextTags = data.addTag
-      ? Array.from(new Set([...(clip.tags ?? []), data.addTag]))
-      : clip.tags;
-    await db
-      .update(socialBrollClips)
-      .set({
-        ...(data.addTag ? { tags: nextTags } : {}),
-        ...(data.energyLevel ? { energyLevel: data.energyLevel } : {}),
-        updatedAt: new Date(),
-      })
-      .where(and(eq(socialBrollClips.id, clip.id), eq(socialBrollClips.userId, session.user.id)));
-  }
+  const now = new Date();
+  await Promise.all(
+    targets.map((clip) => {
+      const nextTags = data.addTag
+        ? Array.from(new Set([...(clip.tags ?? []), data.addTag]))
+        : clip.tags;
+      return db
+        .update(socialBrollClips)
+        .set({
+          ...(data.addTag ? { tags: nextTags } : {}),
+          ...(data.energyLevel ? { energyLevel: data.energyLevel } : {}),
+          updatedAt: now,
+        })
+        .where(and(eq(socialBrollClips.id, clip.id), eq(socialBrollClips.userId, session.user.id)));
+    }),
+  );
 
   return { affectedCount: targets.length };
 }
@@ -5023,4 +5997,54 @@ export async function exportComplianceBundleImpl() {
     workspaceId: workspace.id,
     actorUserId: session.user.id,
   });
+}
+
+// ============================================================================
+// 13. Industry & Release Leverage — Track URL Auto-Import & DJ / Press Promo Kits
+// ============================================================================
+
+export async function importTrackLinksImpl(data: { url: string }) {
+  await requireWorkspaceSessionImpl();
+  return resolveTrackMetadataFromUrl(data.url);
+}
+
+export async function createPromoKitImpl(data: {
+  catalogItemId: string;
+  campaignId?: string | null;
+  title?: string;
+  pressNote?: string;
+  requireFeedbackForDownload?: boolean;
+  allowMasterDownload?: boolean;
+  includeTeaserClips?: boolean;
+  expiresInDays?: number;
+}) {
+  const { session, workspace } = await requireWorkspaceSessionImpl();
+  const kit = await createPromoKit({
+    userId: session.user.id,
+    workspaceId: workspace.id,
+    ...data,
+  });
+  return { ok: true, kit };
+}
+
+export async function revokePromoKitImpl(data: { kitId: string }) {
+  const { session } = await requireWorkspaceSessionImpl();
+  return revokePromoKit(session.user.id, data.kitId);
+}
+
+export async function getPublicPromoKitImpl(data: { token: string }) {
+  return getPublicPromoKitByToken(data.token);
+}
+
+export async function submitPublicPromoKitFeedbackImpl(data: {
+  token: string;
+  recipientName: string;
+  recipientEmail: string;
+  affiliation?: string;
+  rating: number;
+  willSupport: boolean;
+  favoriteDropLabel?: string | null;
+  comment?: string;
+}) {
+  return submitPromoKitFeedback(data);
 }

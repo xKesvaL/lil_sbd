@@ -275,12 +275,16 @@ describe("Phase 2 — Cloud-Native Media, Worker Scaling & Publishing Compliance
     expect(resolveWorkerMode()).toBe("worker_media");
     expect(resolveAllowedJobTypesForMode("worker_media")).toEqual([
       "render_video",
+      "render_visualizer",
+      "render_creator_video",
       "analyze_track",
     ]);
     expect(resolveAllowedJobTypesForMode("worker_io")).toEqual([
       "publish_post",
       "sync_and_direct",
       "cleanup_media",
+      "sync_analytics",
+      "auto_replenish",
     ]);
 
     // Priority: publish_post beats older render_video from another tenant

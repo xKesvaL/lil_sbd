@@ -30,6 +30,7 @@ import { Textarea } from "@lilsbd/ui/components/textarea";
 import { resolvePublicAssetUrl } from "@lilsbd/catalog/urls";
 import type { ArtistCatalogItemRecord, EditPreset } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { formatDurationSec } from "./social-constants";
 import { SafeZoneOverlay, type SafeZoneMode } from "./review-visual-tools";
 import { ConfirmActionDialog } from "./studio-ui";
 
@@ -42,6 +43,15 @@ export interface RecordedTakePayload {
   width?: number | null;
   height?: number | null;
   exactWindow: boolean;
+  targetPostId?: string | null;
+}
+
+export interface BatchRolloutItem {
+  postId: string;
+  title: string;
+  startSec: number;
+  hookText: string;
+  teleprompterScript: string;
 }
 
 interface InternalTake {
@@ -55,6 +65,7 @@ interface InternalTake {
   height?: number | null;
   fixedDurationSec: number | null;
   mirrored: boolean;
+  targetPostId?: string | null;
 }
 
 export type StudioOutputBehavior = "mashup" | "pack" | "separate";
@@ -67,6 +78,12 @@ interface InAppCameraStudioProps {
   multiFileBehavior: StudioOutputBehavior;
   packCount?: PackCountOption;
   uploadStatusText?: string | null;
+  initialStartSec?: number | null;
+  initialTeleprompterText?: string | null;
+  batchRolloutItems?: BatchRolloutItem[];
+  onSubmitBatchRollout?: (
+    items: Array<{ postId: string; take: RecordedTakePayload }>,
+  ) => Promise<void>;
   onSubmitTakes: (
     takes: RecordedTakePayload[],
     options: {
@@ -99,13 +116,7 @@ export function resolveTrackAudioUrl(track: ArtistCatalogItemRecord): string | n
   return `/api/socials/media/${master}`;
 }
 
-function formatSec(sec?: number | null): string {
-  if (sec === null || sec === undefined || Number.isNaN(sec)) return "0:00";
-  const s = Math.max(0, Math.floor(sec));
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  return `${m}:${String(rem).padStart(2, "0")}`;
-}
+const formatSec = (sec?: number | null) => formatDurationSec(sec, { floor: true });
 
 function pickSupportedMimeType(): { mimeType: string; extension: "mp4" | "webm" } {
   if (typeof MediaRecorder === "undefined") {
@@ -135,26 +146,30 @@ export function InAppCameraStudio({
   multiFileBehavior: initialBehavior,
   packCount: initialPackCount = "auto",
   uploadStatusText,
+  initialStartSec: initialStartSecProp = null,
+  initialTeleprompterText = null,
+  batchRolloutItems,
+  onSubmitBatchRollout,
   onSubmitTakes,
   onClose,
 }: InAppCameraStudioProps) {
+  const isBatchMode = Boolean(batchRolloutItems && batchRolloutItems.length > 0);
+  const [batchIndex, setBatchIndex] = useState(0);
+  const currentBatchItem = isBatchMode
+    ? (batchRolloutItems![Math.min(batchIndex, batchRolloutItems!.length - 1)] ?? null)
+    : null;
+
   const audioUrl = track ? resolveTrackAudioUrl(track) : null;
   const analysis = track?.audioAnalysis ?? null;
   const trackLabel = track?.title ?? "Creator Mic Studio";
-  const initialStartSec = (() => {
-    const firstDrop =
-      analysis?.drops.find((d) => (d.kind ?? "drop") === "drop") ?? analysis?.drops[0];
-    if (firstDrop) {
-      return Math.max(0, Number((firstDrop.dropImpactSec - 3.5).toFixed(1)));
-    }
-    return 0;
-  })();
 
   // Camera & Recording settings
   const [facingMode, setFacingMode] = useState<"user" | "environment">("user");
   const [mirrorPreview, setMirrorPreview] = useState(true);
   const [recordMicAudio, setRecordMicAudio] = useState(defaultCreatorMic || !track);
-  const [teleprompterText, setTeleprompterText] = useState("");
+  const [teleprompterText, setTeleprompterText] = useState(
+    () => currentBatchItem?.teleprompterScript ?? initialTeleprompterText ?? "",
+  );
   const [showTeleprompterInput, setShowTeleprompterInput] = useState(false);
   const [teleprompterSpeed, setTeleprompterSpeed] = useState<0 | 1 | 2 | 3>(1);
   const [teleprompterSize, setTeleprompterSize] = useState<"sm" | "md" | "lg">("md");
@@ -164,7 +179,28 @@ export function InAppCameraStudio({
 
   // Track section & recording parameters
   const [trackDurationSec, setTrackDurationSec] = useState<number>(analysis?.durationSec ?? 180);
-  const [startSec, setStartSec] = useState<number>(initialStartSec);
+  const [startSec, setStartSec] = useState<number>(() => {
+    if (
+      currentBatchItem &&
+      Number.isFinite(currentBatchItem.startSec) &&
+      currentBatchItem.startSec >= 0
+    ) {
+      return currentBatchItem.startSec;
+    }
+    if (
+      typeof initialStartSecProp === "number" &&
+      Number.isFinite(initialStartSecProp) &&
+      initialStartSecProp >= 0
+    ) {
+      return initialStartSecProp;
+    }
+    const firstDrop =
+      analysis?.drops.find((d) => (d.kind ?? "drop") === "drop") ?? analysis?.drops[0];
+    if (firstDrop) {
+      return Math.max(0, Number((firstDrop.dropImpactSec - 3.5).toFixed(1)));
+    }
+    return 0;
+  });
   const [clipLengthSec, setClipLengthSec] = useState<number | null>(15);
   const [countdownSetting, setCountdownSetting] = useState<0 | 3 | 5 | 10>(3);
   const [leadInEnabled, setLeadInEnabled] = useState(true);
@@ -523,6 +559,7 @@ export function InAppCameraStudio({
       setElapsedSec(0);
 
       const beats = analysis?.beatsSec ?? [];
+      let beatCursor = 0;
       let lastTickMs = nowMs;
       const tick = () => {
         if (!recorderRef.current || recorderRef.current.state !== "recording") return;
@@ -544,14 +581,20 @@ export function InAppCameraStudio({
           teleprompterScrollRef.current.scrollTop += pxPerSec * dtSec;
         }
 
-        // Throttle React HUD clock state updates to 4Hz (250ms)
+        // Throttle React HUD clock state updates to 4Hz (250ms) with O(1) amortized beat pointer
         if (curMs - lastElapsedUiMsRef.current >= 250) {
           lastElapsedUiMsRef.current = curMs;
           setElapsedSec(elapsed);
           if (beats.length > 0 && audioRef.current) {
             const curT = audioRef.current.currentTime;
-            const nearBeat = beats.some((b) => curT >= b && curT - b < 0.14);
-            setBeatPulse(nearBeat);
+            if (beatCursor > 0 && beats[beatCursor - 1]! > curT) {
+              beatCursor = 0;
+            }
+            while (beatCursor < beats.length && beats[beatCursor]! <= curT - 0.14) {
+              beatCursor++;
+            }
+            const candidate = beats[beatCursor];
+            setBeatPulse(candidate !== undefined && curT >= candidate && curT - candidate < 0.14);
           }
         }
 
@@ -837,10 +880,38 @@ export function InAppCameraStudio({
       setPhase("camera");
       return;
     }
+    const taggedTake: InternalTake = currentBatchItem
+      ? { ...activeTake, targetPostId: currentBatchItem.postId }
+      : activeTake;
+
+    if (isBatchMode && batchRolloutItems) {
+      const nextList = [
+        ...savedTakes.filter((t) => t.targetPostId !== currentBatchItem?.postId),
+        taggedTake,
+      ];
+      setSavedTakes(nextList);
+      setActiveTake(null);
+      const nextIdx = batchIndex + 1;
+      if (nextIdx < batchRolloutItems.length) {
+        const nextItem = batchRolloutItems[nextIdx]!;
+        setBatchIndex(nextIdx);
+        setStartSec(Math.max(0, nextItem.startSec));
+        setTeleprompterText(nextItem.teleprompterScript);
+        setPhase("camera");
+        toast.success(`Saved Shot ${batchIndex + 1}. Up next: ${nextItem.title}`);
+      } else {
+        setPhase("camera");
+        toast.success(
+          `Captured all ${nextList.length} rollout shots! Tap Finish & Upload Batch to render.`,
+        );
+      }
+      return;
+    }
+
     if (savedTakes.length >= 5) {
       toast.info("Maximum 6 takes per session reached.");
     }
-    setSavedTakes((prev) => [...prev, activeTake]);
+    setSavedTakes((prev) => [...prev, taggedTake]);
     setActiveTake(null);
     setPhase("camera");
     toast.success(`Saved Take ${savedTakes.length + 1}. Ready for your next angle!`);
@@ -865,11 +936,20 @@ export function InAppCameraStudio({
 
   const handleFinalizeAndSend = async (includeActiveTake: boolean) => {
     pausePreview();
+    const activeTagged =
+      activeTake && currentBatchItem
+        ? { ...activeTake, targetPostId: activeTake.targetPostId ?? currentBatchItem.postId }
+        : activeTake;
     const list =
-      includeActiveTake && activeTake
+      includeActiveTake && activeTagged
         ? editingSavedTakeId
           ? [...savedTakes]
-          : [...savedTakes, activeTake]
+          : [
+              ...(currentBatchItem
+                ? savedTakes.filter((t) => t.targetPostId !== currentBatchItem.postId)
+                : savedTakes),
+              activeTagged,
+            ]
         : [...savedTakes];
     if (list.length === 0) return;
 
@@ -884,7 +964,18 @@ export function InAppCameraStudio({
         width: t.width,
         height: t.height,
         exactWindow: trimMode === "exact" && t.fixedDurationSec !== null && t.durationSec <= 24,
+        targetPostId: t.targetPostId ?? null,
       }));
+      if (isBatchMode && onSubmitBatchRollout) {
+        const mapped = payloads
+          .filter((p): p is RecordedTakePayload & { targetPostId: string } => Boolean(p.targetPostId))
+          .map((p) => ({ postId: p.targetPostId, take: p }));
+        if (mapped.length > 0) {
+          await onSubmitBatchRollout(mapped);
+          onClose();
+          return;
+        }
+      }
       await onSubmitTakes(payloads, {
         behavior:
           submitBehavior === "pack"
@@ -1079,6 +1170,44 @@ export function InAppCameraStudio({
           </Button>
         </div>
       </header>
+
+      {/* Batch-Film Rollout Playlist Strip */}
+      {isBatchMode && currentBatchItem && batchRolloutItems ? (
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-primary/35 bg-primary/15 px-3 py-2 text-xs sm:px-5">
+          <div className="min-w-0 space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge className="border-violet-400/55 bg-primary/30 font-mono text-[10px] text-violet-100">
+                Batch-Film {batchIndex + 1}/{batchRolloutItems.length}
+              </Badge>
+              <span className="truncate font-semibold text-foreground">
+                {currentBatchItem.title}
+              </span>
+            </div>
+            <p className="truncate text-[11px] text-violet-200/85">
+              Hook: &ldquo;{currentBatchItem.hookText}&rdquo;
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {batchIndex + 1 < batchRolloutItems.length ? (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={phase === "recording" || phase === "countdown" || isSubmitting}
+                onClick={() => {
+                  const nextIdx = batchIndex + 1;
+                  const nextItem = batchRolloutItems[nextIdx]!;
+                  setBatchIndex(nextIdx);
+                  setStartSec(Math.max(0, nextItem.startSec));
+                  setTeleprompterText(nextItem.teleprompterScript);
+                }}
+              >
+                Skip Shot →
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
 
       {/* Audio Error Banner */}
       {audioErrorText ? (
@@ -1610,7 +1739,11 @@ export function InAppCameraStudio({
                       onClick={handleSaveAndAddAngle}
                     >
                       <IconPlus className="size-4" />
-                      <span>Add Another Angle ({totalTakeCount}/6)</span>
+                      <span>
+                        {isBatchMode && batchRolloutItems && batchIndex + 1 < batchRolloutItems.length
+                          ? `Save & Next Shot (${batchIndex + 2}/${batchRolloutItems.length})`
+                          : `Add Another Angle (${totalTakeCount}/6)`}
+                      </span>
                     </Button>
                   ) : null}
 
