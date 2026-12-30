@@ -75,6 +75,7 @@ function PublicClientReviewPage() {
   const [authorName, setAuthorName] = useState("");
   const [body, setBody] = useState("");
   const [pinnedSec, setPinnedSec] = useState<number | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{ authorName?: string; body?: string }>({});
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Frame.io transport state
@@ -201,6 +202,9 @@ function PublicClientReviewPage() {
 
   // Core Frame.io flow: typing a note while video plays auto-pauses and pins the frame
   const handleBodyChange = (nextVal: string) => {
+    if (fieldErrors.body) {
+      setFieldErrors((prev) => ({ ...prev, body: undefined }));
+    }
     if (body.length === 0 && nextVal.length > 0 && videoRef.current) {
       if (!videoRef.current.paused) {
         videoRef.current.pause();
@@ -213,6 +217,9 @@ function PublicClientReviewPage() {
   };
 
   const handleAuthorNameChange = (nextName: string) => {
+    if (fieldErrors.authorName) {
+      setFieldErrors((prev) => ({ ...prev, authorName: undefined }));
+    }
     setAuthorName(nextName);
     try {
       window.localStorage.setItem(REVIEWER_NAME_STORAGE_KEY, nextName);
@@ -222,18 +229,22 @@ function PublicClientReviewPage() {
   };
 
   const handleSubmit = async (decision: "comment" | "approved" | "changes_requested") => {
+    const nextErrors: { authorName?: string; body?: string } = {};
     if (!authorName.trim()) {
-      toast.error("Enter your name before submitting feedback.");
-      return;
+      nextErrors.authorName = "Enter your name before submitting feedback.";
     }
     if (decision === "comment" && !body.trim()) {
-      toast.error("Write a note first.");
-      return;
+      nextErrors.body = "Write a note before adding a comment.";
     }
     if (decision === "changes_requested" && !body.trim()) {
-      toast.error("Describe the requested changes before submitting.");
+      nextErrors.body = "Describe the requested changes before submitting.";
+    }
+    if (nextErrors.authorName || nextErrors.body) {
+      setFieldErrors(nextErrors);
+      toast.error(nextErrors.authorName || nextErrors.body || "Complete the required fields.");
       return;
     }
+    setFieldErrors({});
     setIsSubmitting(true);
     try {
       await submitPublicReviewCommentServerFn({
@@ -358,7 +369,13 @@ function PublicClientReviewPage() {
                     }}
                     className="size-full cursor-pointer object-contain"
                   />
-                  {safeZoneMode !== "off" ? <SafeZoneOverlay mode={safeZoneMode} /> : null}
+                  {safeZoneMode !== "off" ? (
+                    <SafeZoneOverlay
+                      mode={safeZoneMode}
+                      captionPreview={payload.post.caption}
+                      handlePreview={payload.workspaceName}
+                    />
+                  ) : null}
                 </>
               ) : payload.post.thumbnailUrl ? (
                 <img
@@ -385,6 +402,23 @@ function PublicClientReviewPage() {
                     aria-valuemin={0}
                     aria-valuemax={Math.round(durationSec)}
                     aria-valuenow={Math.round(currentSec)}
+                    aria-valuetext={`${formatSmpteTimecode(currentSec)} of ${formatSmpteTimecode(durationSec)}`}
+                    onKeyDown={(e) => {
+                      const step = e.shiftKey ? 5 : 1;
+                      if (e.key === "ArrowLeft") {
+                        e.preventDefault();
+                        seekTo(currentSec - step);
+                      } else if (e.key === "ArrowRight") {
+                        e.preventDefault();
+                        seekTo(currentSec + step);
+                      } else if (e.key === "Home") {
+                        e.preventDefault();
+                        seekTo(0);
+                      } else if (e.key === "End") {
+                        e.preventDefault();
+                        seekTo(durationSec);
+                      }
+                    }}
                     onClick={(e) => {
                       const rect = e.currentTarget.getBoundingClientRect();
                       const ratio = Math.max(
@@ -393,7 +427,7 @@ function PublicClientReviewPage() {
                       );
                       seekTo(ratio * durationSec);
                     }}
-                    className="relative flex h-6 cursor-pointer items-center"
+                    className="relative flex h-6 cursor-pointer items-center focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
                   >
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-well">
                       <div
@@ -591,8 +625,17 @@ function PublicClientReviewPage() {
                   value={authorName}
                   onChange={(e) => handleAuthorNameChange(e.target.value)}
                   placeholder="e.g. Alex — Label A&R"
+                  aria-invalid={fieldErrors.authorName ? true : undefined}
+                  aria-describedby={
+                    fieldErrors.authorName ? `${idPrefix}-author-error` : undefined
+                  }
                   className="rounded-[4px] bg-well"
                 />
+                {fieldErrors.authorName ? (
+                  <p id={`${idPrefix}-author-error`} role="alert" className="text-xs text-rose-300">
+                    {fieldErrors.authorName}
+                  </p>
+                ) : null}
               </div>
 
               <div className="space-y-1.5">
@@ -605,8 +648,15 @@ function PublicClientReviewPage() {
                   value={body}
                   onChange={(e) => handleBodyChange(e.target.value)}
                   placeholder="e.g. 'Hit the zoom harder right on the drop' or 'Caption looks clean!'"
+                  aria-invalid={fieldErrors.body ? true : undefined}
+                  aria-describedby={fieldErrors.body ? `${idPrefix}-body-error` : undefined}
                   className="rounded-[4px] bg-well"
                 />
+                {fieldErrors.body ? (
+                  <p id={`${idPrefix}-body-error`} role="alert" className="text-xs text-rose-300">
+                    {fieldErrors.body}
+                  </p>
+                ) : null}
               </div>
 
               <div className="flex flex-wrap gap-2 pt-1">

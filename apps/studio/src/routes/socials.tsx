@@ -107,7 +107,7 @@ import {
 import { primeUploadStrategyHint } from "#/lib/chunked-uploader";
 import { usePwaUpdate } from "#/lib/pwa-update";
 import { listForegroundBatches } from "#/lib/studio-upload-store";
-import { useStudioEvents } from "#/lib/use-studio-events";
+import { StudioEventsProvider, useStudioEvents } from "#/lib/use-studio-events";
 import {
   createWorkspaceServerFn,
   getStudioDashboardServerFn,
@@ -380,7 +380,11 @@ function SocialAutopilotStudioLayout() {
   const [walkthroughOpen, setWalkthroughOpen] = useState(false);
 
   // Realtime SSE push for background jobs, review approvals & notifications
-  const { connected: sseConnected, liveJobProgress } = useStudioEvents({
+  const {
+    connected: sseConnected,
+    reconnecting: sseReconnecting,
+    liveJobProgress,
+  } = useStudioEvents({
     workspaceId: data.activeWorkspace?.id,
     onRefresh: () => {
       void router.invalidate();
@@ -392,6 +396,29 @@ function SocialAutopilotStudioLayout() {
     },
   });
   const activeLiveJobs = Object.values(liveJobProgress);
+  const leadLiveJob = activeLiveJobs[0] ?? null;
+  const leadLiveJobTo: StudioRoutePath =
+    leadLiveJob?.jobType === "publish_post" ? "/socials/queue" : "/socials";
+  const navigateToStudioHref = useCallback(
+    (href: string) => {
+      if (!href.startsWith("/")) return;
+      try {
+        const parsed = new URL(href, "https://studio.local");
+        const pathnameTarget = resolveActivePath(parsed.pathname);
+        const searchObj: Record<string, string> = {};
+        parsed.searchParams.forEach((v, k) => {
+          searchObj[k] = v;
+        });
+        void navigate({
+          to: pathnameTarget,
+          search: Object.keys(searchObj).length > 0 ? searchObj : undefined,
+        });
+      } catch {
+        void navigate({ to: href as StudioRoutePath });
+      }
+    },
+    [navigate],
+  );
   const unreadNotificationsCount = data.unreadNotificationsCount ?? 0;
   const notificationItems = data.notifications ?? [];
   const visibleNotifications = useMemo(
@@ -1102,14 +1129,15 @@ function SocialAutopilotStudioLayout() {
             </button>
 
             {/* Live SSE Job Progress Stamp */}
-            {activeLiveJobs.length > 0 ? (
+            {leadLiveJob ? (
               <Link
-                to="/socials/queue"
+                to={leadLiveJobTo}
+                search={leadLiveJob.postId ? { postId: leadLiveJob.postId } : undefined}
                 className="hidden items-center gap-1.5 rounded-[3px] border border-primary/45 bg-primary/14 px-2 py-1 font-mono text-[11px] font-medium text-violet-200 transition-colors hover:bg-primary/20 sm:inline-flex"
               >
                 <IconLoader2 className="size-3 animate-spin" />
                 <span className="max-w-44 truncate tabular-nums">
-                  {activeLiveJobs[0]!.stageLabel} · {activeLiveJobs[0]!.progress}%
+                  {leadLiveJob.stageLabel} · {leadLiveJob.progress}%
                 </span>
               </Link>
             ) : null}
@@ -1245,6 +1273,11 @@ function SocialAutopilotStudioLayout() {
                   <span className="absolute top-1 right-1 flex size-4 items-center justify-center rounded-[3px] bg-primary font-mono text-[10px] font-bold text-primary-foreground tabular-nums">
                     {unreadNotificationsCount > 9 ? "9+" : unreadNotificationsCount}
                   </span>
+                ) : sseReconnecting ? (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-2 bottom-2 size-1.5 animate-pulse rounded-full bg-amber-400"
+                  />
                 ) : sseConnected ? (
                   <span
                     aria-hidden="true"
@@ -1256,7 +1289,11 @@ function SocialAutopilotStudioLayout() {
                 <div className="flex items-center justify-between border-b border-border px-3.5 py-2.5">
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-semibold text-foreground">Notifications</span>
-                    {sseConnected ? (
+                    {sseReconnecting ? (
+                      <StudioStamp tone="warning" dot pulse>
+                        Reconnecting
+                      </StudioStamp>
+                    ) : sseConnected ? (
                       <StudioStamp tone="success" dot>
                         Live
                       </StudioStamp>
@@ -1323,7 +1360,7 @@ function SocialAutopilotStudioLayout() {
                           if (!n.readAt) void handleMarkNotificationRead(n.id, false);
                           setNotificationsOpen(false);
                           if (n.href && n.href.startsWith("/")) {
-                            void navigate({ to: n.href as StudioRoutePath });
+                            navigateToStudioHref(n.href);
                           }
                         }}
                         className={cn(
@@ -1507,7 +1544,15 @@ function SocialAutopilotStudioLayout() {
             </section>
           ) : null}
 
-          <Outlet />
+          <StudioEventsProvider
+            value={{
+              connected: sseConnected,
+              reconnecting: sseReconnecting,
+              liveJobProgress,
+            }}
+          >
+            <Outlet />
+          </StudioEventsProvider>
         </div>
       </div>
 
@@ -1621,7 +1666,7 @@ function SocialAutopilotStudioLayout() {
         workspaces={data.workspaces ?? []}
         catalog={data.catalog}
         posts={data.posts}
-        onNavigate={(to) => void navigate({ to })}
+        onNavigate={(to, search) => void navigate({ to, search })}
         onSwitchWorkspace={requestSwitchWorkspace}
         onOpenCreateWorkspace={() => setCreateWorkspaceOpen(true)}
       />

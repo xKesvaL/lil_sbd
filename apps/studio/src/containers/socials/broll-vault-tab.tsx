@@ -73,7 +73,7 @@ import {
   type SafeSocialConnection,
   type SettingsSection,
 } from "./social-constants";
-import { ConfirmActionDialog, StudioSelect, StudioStamp } from "./studio-ui";
+import { ConfirmActionDialog, StudioSelect, StudioStamp, StudioSubNav } from "./studio-ui";
 
 interface BrollVaultTabProps {
   profile: ArtistProfileRecord;
@@ -83,6 +83,8 @@ interface BrollVaultTabProps {
   brollClips: SocialBrollClipRecord[];
   openSlotsNext14Days: string[];
   connections: SafeSocialConnection[];
+  initialOpenFill?: boolean;
+  onClearInitialOpenFill?: () => void;
   onRefresh: () => Promise<void>;
   onNavigateTab: (
     tab: "create" | "queue" | "releases" | "settings",
@@ -440,6 +442,8 @@ export function BrollVaultTab({
   brollClips,
   openSlotsNext14Days,
   connections,
+  initialOpenFill,
+  onClearInitialOpenFill,
   onRefresh,
   onNavigateTab,
 }: BrollVaultTabProps) {
@@ -534,6 +538,12 @@ export function BrollVaultTab({
   const [vaultViewTab, setVaultViewTab] = useState<"library" | "evergreen">("library");
   const [fillSheetOpen, setFillSheetOpen] = useState(false);
   const [confirmBulkDeleteOpen, setConfirmBulkDeleteOpen] = useState(false);
+
+  useEffect(() => {
+    if (!initialOpenFill) return;
+    setFillSheetOpen(true);
+    onClearInitialOpenFill?.();
+  }, [initialOpenFill, onClearInitialOpenFill]);
 
   // Escape clears multi-selection
   useEffect(() => {
@@ -820,6 +830,7 @@ export function BrollVaultTab({
       });
       const msg = `Queued ${res.createdCount} Vault draft${res.createdCount > 1 ? "s" : ""} into Review Inbox.`;
       setLastQueuedBanner(msg);
+      setFillSheetOpen(false);
       toast.success(msg, {
         action: {
           label: "Open Review Inbox →",
@@ -919,69 +930,59 @@ export function BrollVaultTab({
       {/* ====================================================================
           TOP DAM SUB-NAV BAR: LIBRARY / EVERGREEN TABS + ACTIONS
           ==================================================================== */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
-        <div className="-mb-px flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setVaultViewTab("library")}
-            className={cn(
-              "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
-              vaultViewTab === "library"
-                ? "border-primary text-foreground"
-                : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
-            )}
-          >
-            <IconFolder className={cn("size-4", vaultViewTab === "library" && "text-violet-300")} />
-            <span>Footage Library ({brollClips.length})</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setVaultViewTab("evergreen")}
-            className={cn(
-              "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
-              vaultViewTab === "evergreen"
-                ? "border-primary text-foreground"
-                : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
-            )}
-          >
-            <IconRecycle className={cn("size-4", vaultViewTab === "evergreen" && "text-violet-300")} />
-            <span>Evergreen Recycle ({recycleItems.length})</span>
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 pb-2">
-          <Button
-            type="button"
-            size="sm"
-            variant={brollClips.length === 0 ? "default" : "outline"}
-            onClick={() => {
-              setVaultViewTab("library");
-              fileInputRef.current?.click();
-            }}
-          >
-            <IconUpload className="size-3.5" />
-            <span>Upload Clips</span>
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant={brollClips.length === 0 ? "outline" : "default"}
-            disabled={!canGenerate}
-            title={
-              !canGenerate
-                ? "Upload B-roll clips and ensure at least one track has master audio first"
-                : undefined
-            }
-            onClick={() => setFillSheetOpen(true)}
-          >
-            <IconSparkles className="size-3.5" />
-            <span>
-              Fill Next 2 Weeks
-              {openSlotsNext14Days.length > 0 ? ` (${openSlotsNext14Days.length})` : ""}
-            </span>
-          </Button>
-        </div>
-      </div>
+      <StudioSubNav
+        ariaLabel="B-Roll Vault views"
+        value={vaultViewTab}
+        onChange={setVaultViewTab}
+        items={[
+          {
+            id: "library",
+            label: "Footage Library",
+            count: brollClips.length,
+            icon: <IconFolder className="size-4" />,
+          },
+          {
+            id: "evergreen",
+            label: "Evergreen Recycle",
+            count: recycleItems.length,
+            icon: <IconRecycle className="size-4" />,
+          },
+        ]}
+        rightSlot={
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant={brollClips.length === 0 ? "default" : "outline"}
+              onClick={() => {
+                setVaultViewTab("library");
+                fileInputRef.current?.click();
+              }}
+            >
+              <IconUpload className="size-3.5" />
+              <span>Upload Clips</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={brollClips.length === 0 ? "outline" : "default"}
+              disabled={!canGenerate}
+              title={
+                !canGenerate
+                  ? "Upload B-roll clips and ensure at least one track has master audio first"
+                  : undefined
+              }
+              onClick={() => setFillSheetOpen(true)}
+            >
+              <IconSparkles className="size-3.5" />
+              <span>
+                Fill Next 2 Weeks
+                {openSlotsNext14Days.length > 0 ? ` (${openSlotsNext14Days.length})` : ""}
+              </span>
+            </Button>
+          </>
+        }
+      />
 
       {/* ====================================================================
           1. ON-DEMAND "FILL NEXT 2 WEEKS" BATCH GENERATOR SHEET

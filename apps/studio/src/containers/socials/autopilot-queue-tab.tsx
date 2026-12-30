@@ -27,7 +27,7 @@ import {
   IconVideo,
   IconX,
 } from "@tabler/icons-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { toast } from "sonner";
 import { Badge } from "@lilsbd/ui/components/badge";
@@ -61,6 +61,7 @@ import type {
 } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
 import { captureStudioError, trackStudioEvent } from "#/lib/posthog";
+import { useStudioEventsContext } from "#/lib/use-studio-events";
 import {
   bulkShiftAutopilotQueueServerFn,
   createReviewLinkServerFn,
@@ -92,7 +93,7 @@ import {
   type SettingsSection,
   WEEKDAY_OPTIONS,
 } from "./social-constants";
-import { ConfirmActionDialog, StudioStamp } from "./studio-ui";
+import { ConfirmActionDialog, StudioStamp, StudioSubNav } from "./studio-ui";
 
 const EDGE_SWIPE_INITIAL_MS = 450;
 const EDGE_SWIPE_REPEAT_MS = 850;
@@ -149,6 +150,8 @@ interface AutopilotQueueTabProps {
   connections: SafeSocialConnection[];
   recentJobs: BackgroundJobRecord[];
   openSlotsNext14Days?: string[];
+  initialPostId?: string;
+  onClearInitialPostId?: () => void;
   onRefresh: () => Promise<void>;
   onNavigateTab: (
     tab: "create" | "vault" | "releases" | "settings",
@@ -163,9 +166,12 @@ export function AutopilotQueueTab({
   connections,
   recentJobs,
   openSlotsNext14Days = [],
+  initialPostId,
+  onClearInitialPostId,
   onRefresh,
   onNavigateTab,
 }: AutopilotQueueTabProps) {
+  const { connected: sseConnected, liveJobProgress } = useStudioEventsContext();
   const studioTz = getStudioTimeZone(profile.timezone);
   const todayStr = getStudioDateKey(new Date(), studioTz);
   const [todayY, todayM] = todayStr.split("-").map(Number);
@@ -217,6 +223,7 @@ export function AutopilotQueueTab({
   const [quickEditDateStr, setQuickEditDateStr] = useState("");
   const [quickEditTimeStr, setQuickEditTimeStr] = useState(profile.cadenceTime || "18:00");
   const [quickEditOriginalSlot, setQuickEditOriginalSlot] = useState("");
+  const [quickEditError, setQuickEditError] = useState<string | null>(null);
   const [isSavingQuickEdit, setIsSavingQuickEdit] = useState(false);
 
   const draggingCalendarPostIdRef = useRef<string | null>(null);
@@ -392,10 +399,24 @@ export function AutopilotQueueTab({
     setQuickEditDateStr(dateStr);
     setQuickEditTimeStr(timeStr);
     setQuickEditOriginalSlot(dateStr ? `${dateStr}T${timeStr}` : "");
+    setQuickEditError(null);
   };
+
+  // Deep-link support (?postId=...): open the Post Inspector directly for the targeted post
+  const handledInitialPostIdRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!initialPostId || handledInitialPostIdRef.current === initialPostId) return;
+    const match = posts.find((p) => p.id === initialPostId);
+    if (!match) return;
+    handledInitialPostIdRef.current = initialPostId;
+    openQuickEdit(match);
+    onClearInitialPostId?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialPostId, posts]);
 
   const handleSaveQuickEdit = async () => {
     if (!quickEditPost) return;
+    setQuickEditError(null);
     const canEditSchedule = quickEditPost.status !== "posted";
     const resolvedTime = quickEditTimeStr || profile.cadenceTime || "18:00";
     const nextSlot = quickEditDateStr ? `${quickEditDateStr}T${resolvedTime}` : "";
@@ -404,12 +425,16 @@ export function AutopilotQueueTab({
     let nextScheduledIso: string | undefined;
     if (scheduleChanged) {
       if (!quickEditDateStr || quickEditDateStr < todayStr) {
-        toast.error("Choose today or a future date to reschedule.");
+        const msg = "Choose today or a future date to reschedule.";
+        setQuickEditError(msg);
+        toast.error(msg);
         return;
       }
       const parsedIso = parseStudioDateTimeLocalToIso(nextSlot, studioTz);
       if (!parsedIso) {
-        toast.error("Choose a valid date and time.");
+        const msg = "Choose a valid date and time.";
+        setQuickEditError(msg);
+        toast.error(msg);
         return;
       }
       nextScheduledIso = parsedIso;
@@ -571,20 +596,38 @@ export function AutopilotQueueTab({
     })
     .slice(0, 12);
 
-  // Auto-poll worker activity while any background job or delivery is actively running
+  // Merge real-time SSE job progress over DB snapshots so worker percentages update live
+  const mergedRecentJobs = useMemo(
+    () =>
+      recentJobs.map((job) => {
+        const live = liveJobProgress[job.id];
+        if (!live || job.status === "succeeded" || job.status === "failed") return job;
+        return {
+          ...job,
+          status: "running" as const,
+          progress: live.progress,
+          stageLabel: live.stageLabel,
+        };
+      }),
+    [recentJobs, liveJobProgress],
+  );
+
+  // Auto-poll worker activity as a fallback when SSE is offline (or slow safety-net when live)
   const hasLiveWorkerActivity =
-    recentJobs.some((j) => j.status === "running" || j.status === "queued") ||
+    Object.keys(liveJobProgress).length > 0 ||
+    mergedRecentJobs.some((j) => j.status === "running" || j.status === "queued") ||
     queuedPosts.some((p) =>
       Object.values(p.platformDeliveries ?? {}).some((d) => d?.status === "publishing"),
     );
 
   useEffect(() => {
     if (!hasLiveWorkerActivity) return;
+    const intervalMs = sseConnected ? 15_000 : 4500;
     const timer = setInterval(() => {
       void onRefresh();
-    }, 4500);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [hasLiveWorkerActivity, onRefresh]);
+  }, [hasLiveWorkerActivity, sseConnected, onRefresh]);
 
   const cadenceDays = profile.cadenceDays?.length ? profile.cadenceDays : [1, 3, 5, 0];
   const cadenceLabel = WEEKDAY_OPTIONS.filter((w) => cadenceDays.includes(w.day))
@@ -883,8 +926,8 @@ export function AutopilotQueueTab({
   const selectedDayIsCadence = selectedDateStr
     ? cadenceDays.includes(new Date(`${selectedDateStr}T12:00:00Z`).getUTCDay())
     : false;
-  const visibleJobs = showAllJobs ? recentJobs : recentJobs.slice(0, 8);
-  const runningJobsCount = recentJobs.filter(
+  const visibleJobs = showAllJobs ? mergedRecentJobs : mergedRecentJobs.slice(0, 8);
+  const runningJobsCount = mergedRecentJobs.filter(
     (j) => j.status === "running" || j.status === "queued",
   ).length;
   const igConnection = connections.find((c) => c.platform === "instagram_reels");
@@ -936,45 +979,29 @@ export function AutopilotQueueTab({
           1. TELEMETRY LEDGER + UNIFIED TOP SUB-NAV
           ==================================================================== */}
       <section className="space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border">
-          <div className="-mb-px flex flex-wrap items-center gap-1">
-            <button
-              type="button"
-              onClick={() => setQueueViewMode("calendar")}
-              className={cn(
-                "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
-                queueViewMode === "calendar"
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
-              )}
-            >
-              <IconCalendar className={cn("size-4", queueViewMode === "calendar" && "text-violet-300")} />
-              <span>Queue &amp; Calendar</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setQueueViewMode("grid")}
-              className={cn(
-                "inline-flex cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
-                queueViewMode === "grid"
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
-              )}
-            >
-              <IconLayoutGrid className={cn("size-4", queueViewMode === "grid" && "text-violet-300")} />
-              <span>Visual Grid</span>
-            </button>
-
-            {showTzMismatchBadge ? (
-              <StudioStamp tone="neutral" className="ml-2">
-                Times in {studioTz}
-              </StudioStamp>
-            ) : null}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 pb-2">
-            {/* Compact Live Worker Activity Pill Popover */}
-            <Popover>
+        <StudioSubNav
+          ariaLabel="Autopilot Queue views"
+          value={queueViewMode}
+          onChange={setQueueViewMode}
+          items={[
+            {
+              id: "calendar",
+              label: "Queue & Calendar",
+              icon: <IconCalendar className="size-4" />,
+            },
+            {
+              id: "grid",
+              label: "Visual Grid",
+              icon: <IconLayoutGrid className="size-4" />,
+            },
+          ]}
+          rightSlot={
+            <>
+              {showTzMismatchBadge ? (
+                <StudioStamp tone="neutral">Times in {studioTz}</StudioStamp>
+              ) : null}
+              {/* Compact Live Worker Activity Pill Popover */}
+              <Popover>
               <PopoverTrigger
                 render={
                   <Button type="button" size="sm" variant="outline" className="gap-1.5" />
@@ -1164,8 +1191,9 @@ export function AutopilotQueueTab({
               <IconPlus className="size-3.5" />
               <span>Drop New Clip</span>
             </Button>
-          </div>
-        </div>
+            </>
+          }
+        />
 
         {/* 4-Stat Architectural Ledger Strip */}
         <div className="grid grid-cols-2 divide-y divide-border border-y border-border bg-card/45 lg:grid-cols-4 lg:divide-x lg:divide-y-0">
@@ -2573,10 +2601,25 @@ export function AutopilotQueueTab({
                     timeStr={quickEditTimeStr}
                     minDateStr={todayStr}
                     studioTz={studioTz}
-                    onChangeDate={setQuickEditDateStr}
-                    onChangeTime={setQuickEditTimeStr}
+                    onChangeDate={(next) => {
+                      setQuickEditDateStr(next);
+                      if (quickEditError) setQuickEditError(null);
+                    }}
+                    onChangeTime={(next) => {
+                      setQuickEditTimeStr(next);
+                      if (quickEditError) setQuickEditError(null);
+                    }}
                     disabled={isSavingQuickEdit}
                   />
+                  {quickEditError ? (
+                    <p
+                      id="inspector-schedule-error"
+                      role="alert"
+                      className="text-xs text-rose-300"
+                    >
+                      {quickEditError}
+                    </p>
+                  ) : null}
                 </div>
               )}
 
@@ -2611,8 +2654,17 @@ export function AutopilotQueueTab({
                   id="inspector-caption"
                   rows={5}
                   value={quickEditCaption}
+                  aria-invalid={quickEditCaption.length > 2200 ? true : undefined}
+                  aria-describedby={
+                    quickEditCaption.length > 2200 ? "inspector-caption-error" : undefined
+                  }
                   onChange={(e) => setQuickEditCaption(e.target.value)}
                 />
+                {quickEditCaption.length > 2200 ? (
+                  <p id="inspector-caption-error" className="text-xs text-rose-300">
+                    Instagram captions truncate above 2,200 characters.
+                  </p>
+                ) : null}
               </div>
 
               <div className="space-y-1.5">

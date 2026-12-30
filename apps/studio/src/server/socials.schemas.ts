@@ -489,3 +489,30 @@ export const submitPublicPromoKitFeedbackInputSchema = z.object({
   favoriteDropLabel: z.string().max(60).nullable().optional(),
   comment: z.string().max(1000).optional(),
 });
+
+// ============================================================================
+// Client / Label Review Links & Frame-Accurate Feedback
+// ============================================================================
+
+export const createReviewLinkInputSchema = z.object({
+  postId: z.string().min(1),
+  label: z.string().max(120).optional(),
+  allowApproval: z.boolean().optional(),
+  expiresInDays: z.number().int().min(1).max(90).optional(),
+});
+
+export const revokeReviewLinkInputSchema = z.object({
+  linkId: z.string().min(1),
+});
+
+export const getPublicReviewLinkInputSchema = z.object({
+  token: z.string().min(1),
+});
+
+export const submitPublicReviewCommentInputSchema = z.object({
+  token: z.string().min(1),
+  authorName: z.string().min(1).max(80),
+  body: z.string().max(1200).default(""),
+  timestampSec: z.number().min(0).nullable().optional(),
+  decision: z.enum(["comment", "approved", "changes_requested"]).optional(),
+});

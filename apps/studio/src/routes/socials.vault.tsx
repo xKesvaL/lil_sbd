@@ -1,4 +1,5 @@
 import { createFileRoute, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
+import { z } from "zod";
 import { BrollVaultTab } from "#/containers/socials/broll-vault-tab";
 import type {
   ReleasesSection,
@@ -8,8 +9,13 @@ import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 
+const vaultSearchSchema = z.object({
+  openFill: z.string().optional().catch(undefined),
+});
+
 export const Route = createFileRoute("/socials/vault")({
   pendingComponent: StudioPageSkeleton,
+  validateSearch: vaultSearchSchema,
   head: () => ({
     meta: [
       { title: "B-Roll Vault · Social Autopilot Studio" },
@@ -21,6 +27,7 @@ export const Route = createFileRoute("/socials/vault")({
 
 function AdminSocialsVaultPage() {
   const data = studioRouteApi.useLoaderData();
+  const { openFill } = Route.useSearch();
   const router = useRouter();
   const navigate = useNavigate();
 
@@ -37,6 +44,10 @@ function AdminSocialsVaultPage() {
       brollClips={data.brollClips}
       openSlotsNext14Days={data.openSlotsNext14Days}
       connections={data.connections}
+      initialOpenFill={openFill === "1"}
+      onClearInitialOpenFill={() => {
+        void navigate({ to: "/socials/vault", search: {}, replace: true });
+      }}
       onRefresh={refreshStudioData}
       onNavigateTab={(tab, section?: SettingsSection | ReleasesSection) => {
         if (tab === "create") {

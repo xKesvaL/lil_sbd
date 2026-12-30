@@ -29,6 +29,7 @@ import {
   type PostStatus,
   type PublishablePlatform,
   releaseCampaigns,
+  reviewComments,
   type SilenceCutMode,
   type SocialConnectionMetadata,
   type SocialPlatform,
@@ -537,6 +538,17 @@ export async function getStudioDashboardImpl() {
     listWorkspaceNotifications(userId, workspaceId, 20),
   ]);
 
+  const postIds = posts.map((p) => p.id);
+  const workspaceReviewComments =
+    postIds.length > 0
+      ? await db
+          .select()
+          .from(reviewComments)
+          .where(inArray(reviewComments.postId, postIds))
+          .orderBy(desc(reviewComments.createdAt))
+          .limit(200)
+      : [];
+
   const connections = rawConnections.map((c) => {
     const health = evaluateTokenHealth(c);
     return {
@@ -658,6 +670,7 @@ export async function getStudioDashboardImpl() {
     recentJobs,
     rawClips,
     brollClips,
+    reviewComments: workspaceReviewComments,
     promoKits,
     openSlotsNext14Days,
     recycleCandidates,

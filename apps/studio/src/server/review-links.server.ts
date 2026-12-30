@@ -303,7 +303,10 @@ export async function submitPublicReviewComment(params: {
           ? `${authorName} requested edits on "${post.title}"`
           : `${authorName} commented on "${post.title}"${tsTag}`,
     body: comment!.body.slice(0, 220),
-    href: decision === "approved" ? "/socials/queue" : "/socials",
+    href:
+      decision === "approved"
+        ? `/socials/queue?postId=${encodeURIComponent(post.id)}`
+        : `/socials?postId=${encodeURIComponent(post.id)}`,
     metadata: { postId: post.id, commentId: comment!.id, timestampSec: safeTimestamp },
   }).catch(() => {});
 

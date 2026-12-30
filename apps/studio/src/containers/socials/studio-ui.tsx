@@ -1,5 +1,5 @@
 import { IconAlertTriangle, IconLoader2, IconRefresh, IconSelector } from "@tabler/icons-react";
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type * as React from "react";
 import {
   AlertDialog,
@@ -133,6 +133,26 @@ export function StudioSubNav<T extends string>({
   rightSlot?: React.ReactNode;
   className?: string;
 }) {
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    const count = items.length;
+    if (count === 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % count;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + count) % count;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = count - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      const target = items[nextIdx];
+      if (target) {
+        onChange(target.id);
+        tabRefs.current[nextIdx]?.focus();
+      }
+    }
+  };
+
   return (
     <div
       className={cn(
@@ -145,15 +165,20 @@ export function StudioSubNav<T extends string>({
         aria-label={ariaLabel}
         className="-mb-px flex items-center gap-1 overflow-x-auto"
       >
-        {items.map((item) => {
+        {items.map((item, idx) => {
           const active = item.id === value;
           return (
             <button
               key={item.id}
+              ref={(el) => {
+                tabRefs.current[idx] = el;
+              }}
               type="button"
               role="tab"
               aria-selected={active}
+              tabIndex={active ? 0 : -1}
               onClick={() => onChange(item.id)}
+              onKeyDown={(e) => handleKeyDown(e, idx)}
               className={cn(
                 "relative inline-flex shrink-0 cursor-pointer items-center gap-2 border-b-2 px-3 py-2.5 text-[13px] font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none focus-visible:ring-inset",
                 active

@@ -20,6 +20,7 @@ import {
   createGrowthExperimentInputSchema,
   createHookVariantPackInputSchema,
   createPromoKitInputSchema,
+  createReviewLinkInputSchema,
   createVisualizerPostInputSchema,
   importTrackLinksInputSchema,
   previewSyncRawClipsInputSchema,
@@ -27,6 +28,7 @@ import {
   renderCreatorVideoInputSchema,
   rerenderPostInputSchema,
   revokePromoKitInputSchema,
+  revokeReviewLinkInputSchema,
   updateArtistProfileInputSchema,
   updateDirectorConfigInputSchema,
   updateFeatureIdeaStatusInputSchema,
@@ -138,6 +140,25 @@ const mockRevokePromoKit = vi.fn(async (input: { data: unknown }) => {
   revokePromoKitInputSchema.parse(input.data);
   return { ok: true };
 });
+const mockCreateReviewLink = vi.fn(async (input: { data: unknown }) => {
+  const parsed = createReviewLinkInputSchema.parse(input.data);
+  return {
+    id: "rev-link-1",
+    token: "review-tok-123",
+    postId: parsed.postId,
+    workspaceId: "ws-u-1",
+    createdByUserId: "u-1",
+    label: parsed.label ?? "Client / Label Review",
+    allowApproval: parsed.allowApproval ?? true,
+    expiresAt: new Date(Date.now() + 14 * 86_400_000),
+    revokedAt: null,
+    createdAt: NOW,
+  };
+});
+const mockRevokeReviewLink = vi.fn(async (input: { data: unknown }) => {
+  revokeReviewLinkInputSchema.parse(input.data);
+  return { ok: true };
+});
 const mockApplyWeeklyAiSync = vi.fn(async (input: { data: unknown }) => {
   applyWeeklyAiSyncInputSchema.parse(input.data);
   return { digestId: "digest-1", experimentsQueued: 1, ideasLogged: 2 };
@@ -198,7 +219,7 @@ vi.mock("#/server/socials", () => ({
   createContentPackServerFn: (input: { data: unknown }) => mockCreateContentPack(input),
   createGrowthExperimentServerFn: (input: { data: unknown }) => mockCreateGrowthExperiment(input),
   createHashtagPresetServerFn: vi.fn(),
-  createReviewLinkServerFn: vi.fn(),
+  createReviewLinkServerFn: (input: { data: unknown }) => mockCreateReviewLink(input),
   deleteCampaignServerFn: vi.fn(),
   deleteCatalogItemServerFn: vi.fn(),
   deleteHashtagPresetServerFn: vi.fn(),
@@ -217,7 +238,7 @@ vi.mock("#/server/socials", () => ({
   rerollPostCopyServerFn: vi.fn(),
   rerollPostEditServerFn: vi.fn(),
   retryFailedPublishServerFn: vi.fn(),
-  revokeReviewLinkServerFn: vi.fn(),
+  revokeReviewLinkServerFn: (input: { data: unknown }) => mockRevokeReviewLink(input),
   runMediaCleanupNowServerFn: vi.fn(),
   runReadinessProbesServerFn: (...args: unknown[]) => mockRunReadinessProbes(...args),
   saveRawClipToVaultServerFn: vi.fn(),
@@ -252,6 +273,7 @@ vi.mock("#/server/socials", () => ({
 
 import { AnalyticsGrowthTab } from "./analytics-growth-tab";
 import type { WorkspaceAnalyticsSummary } from "#/server/analytics.server";
+import { StudioEventsProvider } from "#/lib/use-studio-events";
 
 import { AutopilotQueueTab } from "./autopilot-queue-tab";
 import { CreateReviewTab } from "./create-review-tab";
@@ -2832,5 +2854,312 @@ describe("Admin Socials Studio React UI Tests (jsdom)", () => {
       const titleInput = screen.getByLabelText(/^Title \*/i) as HTMLInputElement;
       expect(titleInput.value).toBe("IMPORTED ANTHEM");
     });
+  });
+
+  it("closes the client review loop in Review Inbox: renders timestamped client feedback, shares review links validated by createReviewLinkInputSchema, and shows live SSE render progress", async () => {
+    mockCreateReviewLink.mockClear();
+    const postWithFeedback: SocialPostRecord = {
+      id: "post-feedback-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "PHONKYZAAG Drop Cut",
+      status: "editing",
+      reviewStatus: "needs_review",
+      editMode: "single_take",
+      platforms: ["instagram_reels", "tiktok"],
+      pillar: "drop_showcase",
+      scheduledFor: NOW,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/renders/post-feedback-1.mp4",
+      videoFileName: "drop-cut.mp4",
+      videoSizeBytes: 2_400_000,
+      thumbnailUrl: "/api/socials/media/thumbs/post-feedback-1.jpg",
+      autoPublish: false,
+      platformDeliveries: {},
+      editRecipe: null,
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Hard zaag switch at 0:42",
+      captionFr: "",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: ["#uptempo"],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: true,
+        audioSynced: true,
+        linkInBioUpdated: true,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    render(
+      <StudioEventsProvider
+        value={{
+          connected: true,
+          reconnecting: false,
+          liveJobProgress: {
+            "job-sse-1": {
+              jobId: "job-sse-1",
+              jobType: "render_video",
+              postId: "post-feedback-1",
+              progress: 72,
+              stageLabel: "Burning kinetic beat zooms...",
+            },
+          },
+        }}
+      >
+        <CreateReviewTab
+          profile={MOCK_PROFILE}
+          catalog={MOCK_CATALOG}
+          posts={[postWithFeedback]}
+          rawClips={[]}
+          reviewComments={[
+            {
+              id: "cm-1",
+              postId: "post-feedback-1",
+              reviewLinkId: "rl-1",
+              authorName: "Alex — Label A&R",
+              authorRole: "external_reviewer",
+              timestampSec: 4.2,
+              body: "Hit the zoom harder right on the drop",
+              decision: "changes_requested",
+              resolvedAt: null,
+              createdAt: NOW,
+            },
+          ]}
+          connections={[]}
+          hashtagPresets={[]}
+          recentJobs={[]}
+          nextAvailableSlot={NOW.toISOString()}
+          onRefresh={async () => {}}
+          onNavigateTab={() => {}}
+        />
+      </StudioEventsProvider>,
+    );
+
+    // Inline client feedback + CHANGES REQUESTED stamp + clickable @timecode pin
+    expect(screen.getByText(/Client \/ Label Feedback \(1\)/i)).toBeTruthy();
+    expect(screen.getByText("CHANGES REQUESTED")).toBeTruthy();
+    expect(screen.getByText("Hit the zoom harder right on the drop")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "@0:04.2" })).toBeTruthy();
+
+    // Live SSE progress propagated directly to the Review card
+    expect(screen.getAllByText("Burning kinetic beat zooms...").length).toBeGreaterThan(0);
+    expect(screen.getByText("72%")).toBeTruthy();
+
+    // 1-click Share Review Link validates against createReviewLinkInputSchema
+    fireEvent.click(screen.getByRole("button", { name: /Share Review/i }));
+    await waitFor(() => {
+      expect(mockCreateReviewLink).toHaveBeenCalledTimes(1);
+    });
+    expect(mockCreateReviewLink.mock.calls[0]?.[0]?.data).toMatchObject({
+      postId: "post-feedback-1",
+      allowApproval: true,
+    });
+  });
+
+  it("preserves confident acoustic sync offset when snapping to a drop in Review Inbox Quick Tweak and flags >100 char titles with aria-invalid", () => {
+    const analyzedTrack: ArtistCatalogItemRecord = {
+      ...MOCK_CATALOG[0]!,
+      audioAnalysis: {
+        version: 3,
+        durationSec: 120,
+        sampleRate: 11025,
+        bpm: 200,
+        beatConfidence: 0.95,
+        firstBeatSec: 0,
+        beatsSec: [],
+        barsSec: [],
+        drops: [
+          {
+            id: "d1",
+            kind: "drop",
+            label: "1st Drop",
+            startSec: 10,
+            endSec: 28,
+            dropImpactSec: 14,
+            peakEnergy: 0.95,
+          },
+          {
+            id: "d2",
+            kind: "drop",
+            label: "2nd Drop",
+            startSec: 56,
+            endSec: 74,
+            dropImpactSec: 60,
+            peakEnergy: 1,
+          },
+        ],
+        energyEnvelope: [0.3, 0.8, 0.5, 1.0],
+        envelopeStepSec: 30,
+        analyzedAt: NOW.toISOString(),
+      },
+    };
+
+    const syncedPost: SocialPostRecord = {
+      id: "post-sync-1",
+      userId: "u-1",
+      workspaceId: "ws-u-1",
+      contentMode: "music",
+      campaignId: null,
+      catalogItemId: "track-1",
+      templateId: null,
+      title: "Synced Drop Cut",
+      status: "editing",
+      reviewStatus: "needs_review",
+      editMode: "single_take",
+      platforms: ["instagram_reels"],
+      pillar: "drop_showcase",
+      scheduledFor: NOW,
+      postedAt: null,
+      sortOrder: 0,
+      videoUrl: "/api/socials/media/renders/post-sync-1.mp4",
+      videoFileName: "sync.mp4",
+      videoSizeBytes: 1_500_000,
+      thumbnailUrl: null,
+      autoPublish: false,
+      platformDeliveries: {},
+      editRecipe: {
+        mode: "single_take",
+        preset: "punchy",
+        colorGrade: "clean_natural",
+        masterStartSec: 10.5,
+        masterEndSec: 26.5,
+        audioHeadroomDb: -1.5,
+        burnHookOverlay: false,
+        hookOverlayText: "",
+        segments: [],
+        fxEvents: [],
+      },
+      onScreenHookEn: "",
+      onScreenHookFr: "",
+      hookVariantsEn: {},
+      hookVariantsFr: {},
+      shotList: [],
+      audioTimestamp: null,
+      captionEn: "Caption",
+      captionFr: "",
+      ctaEn: "",
+      ctaFr: "",
+      hashtags: [],
+      platformCopy: {},
+      autoFirstComment: true,
+      firstCommentText: "",
+      preFlightChecklist: {
+        highResExport: true,
+        coverFrameSelected: true,
+        audioSynced: true,
+        linkInBioUpdated: true,
+      },
+      publishedUrl: null,
+      views: 0,
+      likes: 0,
+      saves: 0,
+      shares: 0,
+      comments: 0,
+      performanceRating: null,
+      retrospectiveNotes: null,
+      rawCleanedAt: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    };
+
+    render(
+      <CreateReviewTab
+        profile={MOCK_PROFILE}
+        catalog={[analyzedTrack]}
+        posts={[syncedPost]}
+        rawClips={[
+          {
+            id: "raw-1",
+            userId: "u-1",
+            workspaceId: "ws-u-1",
+            postId: "post-sync-1",
+            storageKey: "raw/clip-1.mp4",
+            fileName: "clip-1.mp4",
+            sizeBytes: 1_200_000,
+            durationSec: 22,
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            detectedOffsetSec: 12.4,
+            syncConfidence: 0.92,
+            orderIndex: 0,
+            createdAt: NOW,
+          },
+        ]}
+        connections={[]}
+        hashtagPresets={[]}
+        recentJobs={[]}
+        nextAvailableSlot={NOW.toISOString()}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    // Over-limit title sets aria-invalid + aria-describedby error text
+    const titleInput = screen.getByLabelText(/^Title$/i) as HTMLInputElement;
+    fireEvent.change(titleInput, { target: { value: "A".repeat(105) } });
+    expect(titleInput.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByText(/YouTube Shorts titles truncate above 100 characters/i)).toBeTruthy();
+
+    // Open Edit & Sync and snap to 2nd Drop (dropImpactSec 60 -> leadIn 56.5s)
+    fireEvent.click(screen.getByRole("button", { name: /Edit & Sync/i }));
+    fireEvent.click(screen.getByRole("button", { name: /^2nd Drop \(1:00\)$/i }));
+
+    const startInput = screen.getByLabelText(/Clip Start \(sec\)/i) as HTMLInputElement;
+    const offsetInput = screen.getByLabelText(/Sync Offset \(sec\)/i) as HTMLInputElement;
+    expect(startInput.value).toBe("56.5");
+    // Confident acoustic sync offset (12.40s) MUST NOT be overwritten!
+    expect(offsetInput.value).toBe("12.40");
+    // Out-of-coverage warning explains why and offers opt-in override
+    expect(screen.getByText(/Acoustic sync was preserved/i)).toBeTruthy();
+  });
+
+  it("supports roving tabIndex and ArrowRight keyboard navigation on StudioSubNav in AutopilotQueueTab", () => {
+    render(
+      <AutopilotQueueTab
+        profile={MOCK_PROFILE}
+        posts={[]}
+        catalog={MOCK_CATALOG}
+        connections={[]}
+        recentJobs={[]}
+        onRefresh={async () => {}}
+        onNavigateTab={() => {}}
+      />,
+    );
+
+    const calTab = screen.getByRole("tab", { name: /Queue & Calendar/i });
+    const gridTab = screen.getByRole("tab", { name: /Visual Grid/i });
+    expect(calTab.getAttribute("aria-selected")).toBe("true");
+    expect(calTab.getAttribute("tabindex")).toBe("0");
+    expect(gridTab.getAttribute("tabindex")).toBe("-1");
+
+    fireEvent.keyDown(calTab, { key: "ArrowRight" });
+    expect(gridTab.getAttribute("aria-selected")).toBe("true");
+    expect(gridTab.getAttribute("tabindex")).toBe("0");
   });
 });

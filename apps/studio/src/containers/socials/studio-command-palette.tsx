@@ -1,5 +1,6 @@
 import {
   IconCalendarClock,
+  IconCamera,
   IconChartBar,
   IconCheck,
   IconDisc,
@@ -11,6 +12,7 @@ import {
   IconSparkles,
   IconUsers,
   IconVideo,
+  IconWaveSine,
 } from "@tabler/icons-react";
 import { useEffect, useRef } from "react";
 import {
@@ -57,7 +59,7 @@ interface StudioCommandPaletteProps {
   workspaces: WorkspaceSummary[];
   catalog: ArtistCatalogItemRecord[];
   posts: SocialPostRecord[];
-  onNavigate: (to: StudioCommandRoute) => void;
+  onNavigate: (to: StudioCommandRoute, search?: Record<string, string>) => void;
   onSwitchWorkspace: (workspaceId: string) => void;
   onOpenCreateWorkspace: () => void;
 }
@@ -173,6 +175,35 @@ export function StudioCommandPalette({
           <CommandList>
             <CommandEmpty>No matching studio commands found.</CommandEmpty>
 
+            <CommandGroup heading="Quick Actions">
+              <CommandItem
+                value="record synced clip camera studio"
+                onSelect={() => runAndClose(() => onNavigate("/socials", { quick: "record" }))}
+              >
+                <IconCamera className="size-4 text-rose-300" />
+                <span>Record Synced Clip</span>
+                <CommandShortcut>Camera</CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="generate audio reel visualizer zero footage"
+                onSelect={() => runAndClose(() => onNavigate("/socials", { quick: "visualizer" }))}
+              >
+                <IconWaveSine className="size-4 text-violet-300" />
+                <span>Generate Audio Reel</span>
+                <CommandShortcut>9:16</CommandShortcut>
+              </CommandItem>
+              <CommandItem
+                value="fill next 2 weeks broll vault batch"
+                onSelect={() => runAndClose(() => onNavigate("/socials/vault", { openFill: "1" }))}
+              >
+                <IconSparkles className="size-4 text-violet-300" />
+                <span>Fill Next 2 Weeks from Vault</span>
+                <CommandShortcut>Vault</CommandShortcut>
+              </CommandItem>
+            </CommandGroup>
+
+            <CommandSeparator />
+
             <CommandGroup heading="Navigation">
               {ROUTE_CHORDS.map((item) => (
                 <CommandItem
@@ -234,7 +265,9 @@ export function StudioCommandPalette({
                     <CommandItem
                       key={track.id}
                       value={`track ${track.title} ${track.bpm ?? ""}`}
-                      onSelect={() => runAndClose(() => onNavigate("/socials/releases"))}
+                      onSelect={() =>
+                        runAndClose(() => onNavigate("/socials/releases", { section: "tracks" }))
+                      }
                     >
                       <IconMusic className="size-4 text-violet-300" />
                       <span className="truncate">{track.title}</span>
@@ -261,6 +294,7 @@ export function StudioCommandPalette({
                             post.reviewStatus === "approved" || post.status === "posted"
                               ? "/socials/queue"
                               : "/socials",
+                            { postId: post.id },
                           ),
                         )
                       }
@@ -317,6 +351,31 @@ export function StudioCommandPalette({
                     <span className="flex items-center gap-1">
                       <Kbd>G</Kbd>
                       <Kbd>{r.key.toUpperCase()}</Kbd>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="font-mono text-[11px] font-medium text-muted-foreground">
+                Review Inbox Triage
+              </p>
+              <div className="divide-y divide-border/70 border-y border-border">
+                {[
+                  { label: "Play / Pause Cut", keys: ["Space"] },
+                  { label: "Next / Previous Draft", keys: ["J", "K"] },
+                  { label: "Approve for Autopilot", keys: ["A"] },
+                  { label: "Apply Copy Template", keys: ["R"] },
+                  { label: "Re-roll Cut", keys: ["E"] },
+                  { label: "Discard Draft", keys: ["Shift", "D"] },
+                ].map((item) => (
+                  <div key={item.label} className="flex items-center justify-between py-1.5">
+                    <span>{item.label}</span>
+                    <span className="flex items-center gap-1">
+                      {item.keys.map((k) => (
+                        <Kbd key={k}>{k}</Kbd>
+                      ))}
                     </span>
                   </div>
                 ))}

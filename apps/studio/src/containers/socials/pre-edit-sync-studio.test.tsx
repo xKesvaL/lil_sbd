@@ -227,4 +227,17 @@ describe("PreEditSyncStudio — Negative Pre-Roll Offset Handling & Schema Compa
     // Actual master-track overlap is 2.0s (< 4s), so the overlap warning banner MUST show
     expect(screen.getByText(/2\.0s/)).toBeTruthy();
   });
+
+  it("supports BPM-native beat nudges (-1 Beat / +½ Beat at 200 BPM = 300ms / 150ms)", () => {
+    render(<StatefulHarness initialClips={makeClips()} onConfirmPayload={() => {}} />);
+
+    // Angle 1 starts at 1.20s; at 200 BPM, 1 beat = 0.30s and ½ beat = 0.15s
+    expect(screen.getByText(/Start: 0:01\.2 \(1\.20s\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "-1 Beat" }));
+    expect(screen.getByText(/Start: 0:00\.9 \(0\.90s\)/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "+½ Beat" }));
+    expect(screen.getByText(/Start: 0:01\.1 \(1\.05s\)/)).toBeTruthy();
+  });
 });

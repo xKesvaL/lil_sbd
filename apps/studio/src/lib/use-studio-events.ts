@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type * as React from "react";
 import {
   getStudioBuildId,
   isVersionSkewBuild,
@@ -46,6 +55,42 @@ export interface LiveJobProgress {
   stageLabel: string;
 }
 
+export interface StudioEventsState {
+  connected: boolean;
+  reconnecting: boolean;
+  liveJobProgress: Record<string, LiveJobProgress>;
+}
+
+const DEFAULT_STUDIO_EVENTS_STATE: StudioEventsState = {
+  connected: false,
+  reconnecting: false,
+  liveJobProgress: {},
+};
+
+const StudioEventsContext = createContext<StudioEventsState>(DEFAULT_STUDIO_EVENTS_STATE);
+
+export function StudioEventsProvider({
+  value,
+  children,
+}: {
+  value: StudioEventsState;
+  children: React.ReactNode;
+}) {
+  const memoized = useMemo(
+    () => ({
+      connected: value.connected,
+      reconnecting: value.reconnecting,
+      liveJobProgress: value.liveJobProgress,
+    }),
+    [value.connected, value.reconnecting, value.liveJobProgress],
+  );
+  return createElement(StudioEventsContext.Provider, { value: memoized }, children);
+}
+
+export function useStudioEventsContext(): StudioEventsState {
+  return useContext(StudioEventsContext);
+}
+
 /**
  * Subscribes to `/api/socials/events` via Server-Sent Events (SSE) for instant
  * push updates on background renders, publishes, external review comments, and
@@ -55,11 +100,9 @@ export function useStudioEvents(options: {
   workspaceId?: string | null;
   onRefresh: () => void;
   onNotification?: (payload: { title?: string; body?: string; category?: string }) => void;
-}): {
-  connected: boolean;
-  liveJobProgress: Record<string, LiveJobProgress>;
-} {
+}): StudioEventsState {
   const [connected, setConnected] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
   const [liveJobProgress, setLiveJobProgress] = useState<Record<string, LiveJobProgress>>({});
   const onRefreshRef = useRef(options.onRefresh);
   const onNotificationRef = useRef(options.onNotification);
@@ -74,6 +117,11 @@ export function useStudioEvents(options: {
     let source: EventSource | null = null;
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
     let closed = false;
+    let hasConnectedOnce = false;
+    let hadDisconnect = false;
+
+    setLiveJobProgress({});
+    setReconnecting(false);
 
     const scheduleRefresh = () => {
       if (refreshTimer) return;
@@ -92,7 +140,17 @@ export function useStudioEvents(options: {
     }
 
     source.addEventListener("connected", (evt) => {
-      if (!closed) setConnected(true);
+      if (!closed) {
+        setConnected(true);
+        setReconnecting(false);
+        if (hadDisconnect) {
+          hadDisconnect = false;
+          // Reconcile any jobs/posts that finished while the SSE stream was offline
+          setLiveJobProgress({});
+          scheduleRefresh();
+        }
+        hasConnectedOnce = true;
+      }
       try {
         const rawData = (evt as MessageEvent).data;
         if (typeof rawData === "string" && rawData) {
@@ -215,7 +273,13 @@ export function useStudioEvents(options: {
     });
 
     source.onerror = () => {
-      if (!closed) setConnected(false);
+      if (!closed) {
+        setConnected(false);
+        if (hasConnectedOnce) {
+          hadDisconnect = true;
+          setReconnecting(true);
+        }
+      }
     };
 
     return () => {
@@ -225,5 +289,5 @@ export function useStudioEvents(options: {
     };
   }, [options.workspaceId]);
 
-  return { connected, liveJobProgress };
+  return { connected, reconnecting, liveJobProgress };
 }

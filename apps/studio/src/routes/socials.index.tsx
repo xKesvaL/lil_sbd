@@ -16,7 +16,8 @@ import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 const studioRouteApi = getRouteApi("/socials");
 
 const createSearchSchema = z.object({
-  quick: z.enum(["record", "upload"]).optional().catch(undefined),
+  quick: z.enum(["record", "upload", "visualizer"]).optional().catch(undefined),
+  postId: z.string().optional().catch(undefined),
   tab: z.string().optional().catch(undefined),
   connected: z.string().optional().catch(undefined),
   oauth_error: z.string().optional().catch(undefined),
@@ -61,7 +62,7 @@ export const Route = createFileRoute("/socials/")({
 
 function AdminSocialsCreatePage() {
   const data = studioRouteApi.useLoaderData();
-  const { quick } = Route.useSearch();
+  const { quick, postId } = Route.useSearch();
   const router = useRouter();
   const navigate = useNavigate();
 
@@ -76,6 +77,7 @@ function AdminSocialsCreatePage() {
       posts={data.posts}
       rawClips={data.rawClips}
       brollClips={data.brollClips}
+      reviewComments={data.reviewComments}
       connections={data.connections}
       hashtagPresets={data.hashtagPresets}
       recentJobs={data.recentJobs}
@@ -83,7 +85,11 @@ function AdminSocialsCreatePage() {
       nextAvailableSlot={data.nextAvailableSlot}
       geminiStatus={data.geminiStatus}
       initialQuickAction={quick}
+      initialPostId={postId}
       onClearQuickAction={() => {
+        void navigate({ to: "/socials", search: {}, replace: true });
+      }}
+      onClearInitialPostId={() => {
         void navigate({ to: "/socials", search: {}, replace: true });
       }}
       onRefresh={refreshStudioData}

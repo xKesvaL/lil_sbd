@@ -11,16 +11,20 @@ import {
   createGrowthExperimentInputSchema,
   createHookVariantPackInputSchema,
   createPromoKitInputSchema,
+  createReviewLinkInputSchema,
   createVisualizerPostInputSchema,
   getPublicPromoKitInputSchema,
+  getPublicReviewLinkInputSchema,
   importTrackLinksInputSchema,
   previewSyncRawClipsInputSchema,
   recordManualPostMetricsInputSchema,
   renderCreatorVideoInputSchema,
   rerenderPostInputSchema,
   revokePromoKitInputSchema,
+  revokeReviewLinkInputSchema,
   setPostCoverFrameInputSchema,
   submitPublicPromoKitFeedbackInputSchema,
+  submitPublicReviewCommentInputSchema,
   updateArtistProfileInputSchema,
   updateDirectorConfigInputSchema,
   updateFeatureIdeaStatusInputSchema,
@@ -1031,43 +1035,28 @@ export const bulkUpdateBrollClipsServerFn = createServerFn({ method: "POST" })
   });
 
 export const createReviewLinkServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      postId: z.string().min(1),
-      label: z.string().max(120).optional(),
-      allowApproval: z.boolean().optional(),
-      expiresInDays: z.number().int().min(1).max(90).optional(),
-    }),
-  )
+  .validator(createReviewLinkInputSchema)
   .handler(async ({ data }) => {
     const { createReviewLinkImpl } = await import("./socials.server");
     return createReviewLinkImpl(data);
   });
 
 export const revokeReviewLinkServerFn = createServerFn({ method: "POST" })
-  .validator(z.object({ linkId: z.string().min(1) }))
+  .validator(revokeReviewLinkInputSchema)
   .handler(async ({ data }) => {
     const { revokeReviewLinkImpl } = await import("./socials.server");
     return revokeReviewLinkImpl(data);
   });
 
 export const getPublicReviewLinkServerFn = createServerFn({ method: "GET" })
-  .validator(z.object({ token: z.string().min(1) }))
+  .validator(getPublicReviewLinkInputSchema)
   .handler(async ({ data }) => {
     const { getPublicReviewLinkImpl } = await import("./socials.server");
     return getPublicReviewLinkImpl(data);
   });
 
 export const submitPublicReviewCommentServerFn = createServerFn({ method: "POST" })
-  .validator(
-    z.object({
-      token: z.string().min(1),
-      authorName: z.string().min(1).max(80),
-      body: z.string().max(1200).default(""),
-      timestampSec: z.number().min(0).nullable().optional(),
-      decision: z.enum(["comment", "approved", "changes_requested"]).optional(),
-    }),
-  )
+  .validator(submitPublicReviewCommentInputSchema)
   .handler(async ({ data }) => {
     const { submitPublicReviewCommentImpl } = await import("./socials.server");
     return submitPublicReviewCommentImpl(data);

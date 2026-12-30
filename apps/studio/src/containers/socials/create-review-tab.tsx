@@ -16,13 +16,17 @@ import {
   IconFrame,
   IconKeyboard,
   IconLoader2,
+  IconMessageCircle,
   IconMusic,
   IconPalette,
   IconPhoto,
+  IconPlayerPause,
+  IconPlayerPlay,
   IconPlus,
   IconRefresh,
   IconRocket,
   IconSettings,
+  IconShare,
   IconSparkles,
   IconTrash,
   IconUpload,
@@ -54,6 +58,7 @@ import type {
   HookOverlayStyle,
   PlatformCopyVariants,
   PublishablePlatform,
+  ReviewCommentRecord,
   SocialBrollClipRecord,
   SocialPostRecord,
   SocialRawClipRecord,
@@ -67,9 +72,12 @@ import {
   createAutopilotDraftServerFn,
   createContentPackServerFn,
   createHookVariantPackServerFn,
+  createReviewLinkServerFn,
+  createVisualizerPostServerFn,
   deleteSocialPostServerFn,
   previewSyncRawClipsServerFn,
   publishPostNowServerFn,
+  renderCreatorVideoServerFn,
   rerenderPostServerFn,
   rerollPostCopyServerFn,
   rerollPostEditServerFn,
@@ -104,10 +112,12 @@ import { VisualizerModal } from "./visualizer-modal";
 import type { DailyShootBrief } from "#/server/shoot-brief.server";
 import {
   InAppCameraStudio,
+  resolveTrackAudioUrl,
   type PackCountOption,
   type RecordedTakePayload,
   type StudioOutputBehavior,
 } from "./in-app-camera-studio";
+import { useStudioEventsContext } from "#/lib/use-studio-events";
 import {
   isUploadAbortError,
   uploadMediaWithOptimization,
@@ -157,14 +167,17 @@ interface CreateReviewTabProps {
   posts: SocialPostRecord[];
   rawClips: SocialRawClipRecord[];
   brollClips?: SocialBrollClipRecord[];
+  reviewComments?: ReviewCommentRecord[];
   connections: SafeSocialConnection[];
   hashtagPresets: HashtagPresetRecord[];
   recentJobs: BackgroundJobRecord[];
   dailyShootBriefs?: DailyShootBrief[];
   nextAvailableSlot: string;
   geminiStatus?: { configured: boolean; model: string };
-  initialQuickAction?: "record" | "upload";
+  initialQuickAction?: "record" | "upload" | "visualizer";
+  initialPostId?: string;
   onClearQuickAction?: () => void;
+  onClearInitialPostId?: () => void;
   onRefresh: () => Promise<void>;
   onNavigateTab: (
     tab: "queue" | "vault" | "releases" | "settings",
@@ -215,11 +228,22 @@ function parseHashtagDraft(raw: string): string[] {
 }
 
 const EMPTY_RAW_CLIPS: SocialRawClipRecord[] = [];
+const EMPTY_REVIEW_COMMENTS: ReviewCommentRecord[] = [];
+
+function formatPinTimecode(sec: number): string {
+  const safe = Math.max(0, Number.isFinite(sec) ? sec : 0);
+  const mins = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const tenths = Math.floor((safe % 1) * 10);
+  return `${mins}:${String(secs).padStart(2, "0")}.${tenths}`;
+}
 
 const ReviewInboxCard = memo(function ReviewInboxCard({
   post,
+  stageName,
   studioTz,
   postRawClips,
+  postComments,
   brollClips,
   vaultStorageKeys,
   catalog,
@@ -239,8 +263,10 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
   onRefresh,
 }: {
   post: SocialPostRecord;
+  stageName: string;
   studioTz: string;
   postRawClips: SocialRawClipRecord[];
+  postComments: ReviewCommentRecord[];
   brollClips: SocialBrollClipRecord[];
   vaultStorageKeys: Set<string>;
   catalog: ArtistCatalogItemRecord[];
@@ -366,6 +392,8 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
   const [isRerendering, setIsRerendering] = useState(false);
   const [isRerollingCopy, setIsRerollingCopy] = useState(false);
   const [isSavingToVault, setIsSavingToVault] = useState(false);
+  const [isSharingReviewLink, setIsSharingReviewLink] = useState(false);
+  const [isRetryingNonClipRender, setIsRetryingNonClipRender] = useState(false);
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
@@ -932,6 +960,85 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
     }
   };
 
+  const handleShareReviewLink = async () => {
+    setIsSharingReviewLink(true);
+    try {
+      const link = await createReviewLinkServerFn({
+        data: {
+          postId: post.id,
+          label: `${stageName || "Studio"} — Client / Label Review`,
+          allowApproval: true,
+          expiresInDays: 14,
+        },
+      });
+      const url =
+        typeof window !== "undefined"
+          ? `${window.location.origin}/review/${link.token}`
+          : `/review/${link.token}`;
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        toast.success("Shareable client review link copied", { description: url });
+      } else {
+        toast.success("Shareable client review link created", { description: url });
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not create review link");
+    } finally {
+      setIsSharingReviewLink(false);
+    }
+  };
+
+  const handleRetryFailedNonClipRender = async () => {
+    setIsRetryingNonClipRender(true);
+    try {
+      if (post.contentMode === "creator_brand" && post.videoUrl) {
+        const savedCreator = post.editRecipe?.creatorEdit;
+        await renderCreatorVideoServerFn({
+          data: {
+            postId: post.id,
+            silenceCutMode: savedCreator?.silenceCutMode ?? "natural",
+            captionsEnabled: savedCreator?.captionsEnabled ?? true,
+            captionStyle: savedCreator?.captionStyle ?? "studio_clean",
+            backgroundTrackId: savedCreator?.backgroundTrackId ?? null,
+            musicVolumeDb: savedCreator?.musicVolumeDb ?? -18,
+          },
+        });
+        await onRefresh();
+        toast.success("Re-queued Creator Retention Edit");
+      } else if (post.editRecipe?.visualizerTemplate && post.catalogItemId) {
+        await createVisualizerPostServerFn({
+          data: {
+            catalogItemId: post.catalogItemId,
+            existingPostId: post.id,
+            template: post.editRecipe.visualizerTemplate,
+            preset: post.editRecipe.preset ?? editPreset,
+            hookOverlayText: post.editRecipe.hookOverlayText || post.onScreenHookEn || undefined,
+            overrideMasterStartSec: post.editRecipe.masterStartSec,
+            overrideDurationSec: Math.max(
+              4,
+              Math.min(35, Math.round(post.editRecipe.masterEndSec - post.editRecipe.masterStartSec)),
+            ),
+            platforms,
+          },
+        });
+        await onRefresh();
+        toast.success("Re-queued Audio Visualizer render");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not retry render");
+    } finally {
+      setIsRetryingNonClipRender(false);
+    }
+  };
+
+  const seekToReviewTimestamp = (sec: number) => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    vid.currentTime = Math.max(0, sec);
+    void vid.play().catch(() => {});
+  };
+
+  const hasChangesRequested = postComments.some((c) => c.decision === "changes_requested");
   const primarySavedInVault = primaryClip ? vaultStorageKeys.has(primaryClip.storageKey) : false;
   const vaultSourceKind = post.editRecipe?.vaultSource?.kind;
 
@@ -1060,10 +1167,32 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
                       disabled={isRerendering}
                       onClick={() => void handleRerender()}
                     >
-                      <IconRefresh className="size-3.5" />
+                      <IconRefresh className={cn("size-3.5", isRerendering && "animate-spin")} />
                       <span>Retry Render</span>
                     </Button>
-                  ) : null}
+                  ) : (post.contentMode === "creator_brand" && post.videoUrl) ||
+                    (post.editRecipe?.visualizerTemplate && post.catalogItemId) ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={isRetryingNonClipRender}
+                      onClick={() => void handleRetryFailedNonClipRender()}
+                    >
+                      <IconRefresh
+                        className={cn("size-3.5", isRetryingNonClipRender && "animate-spin")}
+                      />
+                      <span>Retry Render</span>
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setShowTweak(true)}
+                    >
+                      <IconEdit className="size-3.5" />
+                      <span>Inspect &amp; Edit</span>
+                    </Button>
+                  )}
                 </>
               ) : needsFootage ? (
                 <div className="flex w-full flex-col items-center gap-2.5 text-center">
@@ -1302,6 +1431,23 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {!isStoryPost ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={isSharingReviewLink}
+                    onClick={() => void handleShareReviewLink()}
+                    title="Copy a no-login /review link for client or label A&R feedback"
+                  >
+                    {isSharingReviewLink ? (
+                      <IconLoader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <IconShare className="size-3.5 text-violet-300" />
+                    )}
+                    <span className="hidden sm:inline">Share Review</span>
+                  </Button>
+                ) : null}
                 <Button
                   type="button"
                   size="sm"
@@ -1538,6 +1684,51 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
             </div>
           ) : null}
 
+          {postComments.length > 0 ? (
+            <div className="space-y-2 border-y border-border bg-well/65 px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-foreground">
+                  <IconMessageCircle className="size-3.5 text-violet-300" />
+                  <span>Client / Label Feedback ({postComments.length})</span>
+                </span>
+                {hasChangesRequested ? (
+                  <StudioStamp tone="danger" dot>
+                    CHANGES REQUESTED
+                  </StudioStamp>
+                ) : null}
+              </div>
+              <div className="divide-y divide-border/70">
+                {postComments.slice(0, 4).map((c) => (
+                  <div key={c.id} className="space-y-1 py-1.5 first:pt-0 last:pb-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">{c.authorName}</span>
+                      <div className="flex items-center gap-1.5">
+                        {typeof c.timestampSec === "number" ? (
+                          <button
+                            type="button"
+                            onClick={() => seekToReviewTimestamp(c.timestampSec!)}
+                            className="cursor-pointer rounded-[3px] border border-primary/45 bg-primary/14 px-1.5 py-0.5 font-mono text-[11px] text-violet-200 tabular-nums transition-colors hover:bg-primary/24 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                            title="Jump video preview to this timestamp"
+                          >
+                            @{formatPinTimecode(c.timestampSec)}
+                          </button>
+                        ) : null}
+                        {c.decision === "changes_requested" ? (
+                          <StudioStamp tone="danger">EDITS</StudioStamp>
+                        ) : c.decision === "approved" ? (
+                          <StudioStamp tone="success">APPROVED</StudioStamp>
+                        ) : null}
+                      </div>
+                    </div>
+                    {c.body ? (
+                      <p className="leading-relaxed text-muted-foreground">{c.body}</p>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           {post.editRecipe?.aiDirector?.directorNotes ? (
             <div className="flex items-start gap-2 border-l-2 border-violet-400/70 bg-primary/10 px-3 py-2 text-xs text-muted-foreground">
               <IconSparkles className="mt-0.5 size-3.5 shrink-0 text-violet-300" />
@@ -1556,7 +1747,11 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
           {/* Optional Per-Platform Copy Tabs (All / YT / IG / TikTok) */}
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="inline-flex rounded-lg border border-border/75 bg-background/60 p-0.5 text-[0.68rem]">
+              <div
+                role="tablist"
+                aria-label="Platform copy variants"
+                className="inline-flex rounded-[4px] border border-border/75 bg-well p-0.5 text-[0.68rem]"
+              >
                 {(
                   [
                     { id: "all", label: "All (Shared)" },
@@ -1584,9 +1779,11 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
                     <button
                       key={tab.id}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
                       onClick={() => setCopyTab(tab.id)}
                       className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-2.5 py-1 font-semibold transition-colors",
+                        "inline-flex cursor-pointer items-center gap-1.5 rounded-[3px] px-2.5 py-1 font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none",
                         active
                           ? "bg-primary/25 text-violet-100"
                           : "text-muted-foreground hover:text-foreground",
@@ -1637,10 +1834,17 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
                     id={`${idPrefix}-title`}
                     type="text"
                     value={title}
+                    aria-invalid={title.length > 100 ? true : undefined}
+                    aria-describedby={title.length > 100 ? `${idPrefix}-title-error` : undefined}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder="Video / YouTube Shorts title..."
-                    className="h-9 w-full border border-border/75 bg-background/80 px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none"
+                    className="h-9 w-full rounded-[4px] border border-border/75 bg-well px-3 text-sm font-semibold text-foreground transition-colors focus-visible:border-violet-400 focus-visible:ring-2 focus-visible:ring-violet-400/30 focus-visible:outline-none aria-invalid:border-rose-400"
                   />
+                  {title.length > 100 ? (
+                    <p id={`${idPrefix}-title-error`} className="text-xs text-rose-300">
+                      YouTube Shorts titles truncate above 100 characters.
+                    </p>
+                  ) : null}
                 </div>
 
                 {/* Caption */}
@@ -2150,11 +2354,58 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
                       onChangeDurationSec={(next) => setTweakDurationSec(String(next))}
                       onChangeOffsetSec={(next) => setTweakOffsetSec(next.toFixed(2))}
                       onSnapDrop={(dropStart) => {
+                        // Trim the edit window to the chosen drop without overwriting a locked acoustic sync offset
                         setTweakStartSec(dropStart.toFixed(1));
-                        setTweakOffsetSec(dropStart.toFixed(2));
+                        const hasConfidentSync =
+                          primaryClip.detectedOffsetSec !== null &&
+                          primaryClip.detectedOffsetSec !== undefined &&
+                          (primaryClip.syncConfidence ?? 0) >= 0.35;
+                        if (!hasConfidentSync) {
+                          setTweakOffsetSec(dropStart.toFixed(2));
+                        }
                       }}
                     />
                   ) : null}
+
+                  {(() => {
+                    const parsedOffset = Number(tweakOffsetSec);
+                    const parsedStart = Number(tweakStartSec);
+                    const parsedDur = Number(tweakDurationSec) || 16;
+                    const clipDur = primaryClip.durationSec ?? null;
+                    const hasConfidentSync =
+                      primaryClip.detectedOffsetSec !== null &&
+                      primaryClip.detectedOffsetSec !== undefined &&
+                      (primaryClip.syncConfidence ?? 0) >= 0.35;
+                    if (
+                      !hasConfidentSync ||
+                      !clipDur ||
+                      !Number.isFinite(parsedOffset) ||
+                      !Number.isFinite(parsedStart)
+                    ) {
+                      return null;
+                    }
+                    const clipEnd = parsedOffset + clipDur;
+                    const outOfRange =
+                      parsedStart < parsedOffset - 0.5 || parsedStart + parsedDur > clipEnd + 0.5;
+                    if (!outOfRange) return null;
+                    return (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-100">
+                        <span>
+                          Window ({formatSec(parsedStart)}–{formatSec(parsedStart + parsedDur)}) extends
+                          outside your synced clip coverage ({formatSec(parsedOffset)}–
+                          {formatSec(clipEnd)}). Acoustic sync was preserved.
+                        </span>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          onClick={() => setTweakOffsetSec(parsedStart.toFixed(2))}
+                        >
+                          Move Clip Offset to {formatSec(parsedStart)}
+                        </Button>
+                      </div>
+                    );
+                  })()}
 
                   <div className="grid gap-2.5 sm:grid-cols-3">
                     <div>
@@ -2313,8 +2564,14 @@ const ReviewInboxCard = memo(function ReviewInboxCard({
                             key={d.id || idx}
                             type="button"
                             onClick={() => {
-                              setTweakOffsetSec(leadIn.toFixed(2));
                               setTweakStartSec(leadIn.toFixed(1));
+                              const hasConfidentSync =
+                                primaryClip.detectedOffsetSec !== null &&
+                                primaryClip.detectedOffsetSec !== undefined &&
+                                (primaryClip.syncConfidence ?? 0) >= 0.35;
+                              if (!hasConfidentSync) {
+                                setTweakOffsetSec(leadIn.toFixed(2));
+                              }
                             }}
                             className="min-h-7 cursor-pointer border border-violet-400/40 bg-primary/15 px-2 py-0.5 text-xs text-violet-200 transition-colors hover:bg-primary/30"
                           >
@@ -2671,6 +2928,7 @@ export function CreateReviewTab({
   posts,
   rawClips,
   brollClips = [],
+  reviewComments = [],
   connections,
   hashtagPresets,
   recentJobs,
@@ -2678,15 +2936,27 @@ export function CreateReviewTab({
   nextAvailableSlot,
   geminiStatus: _geminiStatus,
   initialQuickAction,
+  initialPostId,
   onClearQuickAction,
+  onClearInitialPostId,
   onRefresh,
   onNavigateTab,
 }: CreateReviewTabProps) {
+  const { connected: sseConnected, liveJobProgress } = useStudioEventsContext();
   const studioTz = getStudioTimeZone(profile.timezone);
   const vaultStorageKeys = useMemo(
     () => new Set(brollClips.map((c) => c.storageKey)),
     [brollClips],
   );
+  const commentsByPostId = useMemo(() => {
+    const map = new Map<string, ReviewCommentRecord[]>();
+    for (const c of reviewComments) {
+      const list = map.get(c.postId);
+      if (list) list.push(c);
+      else map.set(c.postId, [c]);
+    }
+    return map;
+  }, [reviewComments]);
   const rawClipsByPostId = useMemo(() => {
     const map = new Map<string, SocialRawClipRecord[]>();
     for (const clip of rawClips) {
@@ -2709,13 +2979,57 @@ export function CreateReviewTab({
         map.set(j.postId, entry);
       }
       if (!entry.active && (j.status === "queued" || j.status === "running")) {
-        entry.active = j;
+        const live = liveJobProgress[j.id];
+        entry.active = live
+          ? { ...j, status: "running", progress: live.progress, stageLabel: live.stageLabel }
+          : j;
       } else if (!entry.lastFailed && j.status === "failed") {
         entry.lastFailed = j;
       }
     }
+    // Also surface freshly emitted SSE jobs before the next loader invalidation lands
+    for (const live of Object.values(liveJobProgress)) {
+      if (!live.postId) continue;
+      let entry = map.get(live.postId);
+      if (!entry) {
+        entry = {};
+        map.set(live.postId, entry);
+      }
+      if (entry.active) {
+        entry.active = {
+          ...entry.active,
+          status: "running",
+          progress: live.progress,
+          stageLabel: live.stageLabel,
+        };
+      } else {
+        const now = new Date();
+        entry.active = {
+          id: live.jobId,
+          userId: profile.userId,
+          workspaceId: profile.workspaceId ?? null,
+          postId: live.postId,
+          catalogItemId: null,
+          jobType: live.jobType as BackgroundJobRecord["jobType"],
+          status: "running",
+          progress: live.progress,
+          stageLabel: live.stageLabel,
+          payload: {},
+          result: null,
+          error: null,
+          attempts: 1,
+          maxAttempts: 2,
+          runAfter: now,
+          lockedAt: null,
+          startedAt: now,
+          completedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+      }
+    }
     return map;
-  }, [recentJobs]);
+  }, [recentJobs, liveJobProgress, profile.userId, profile.workspaceId]);
   const dropZoneId = useId();
   const [selectedTrackId, setSelectedTrackId] = useState<string>(catalog[0]?.id ?? "");
   const [contentMode, setContentMode] = useState<"music" | "creator_brand">(() =>
@@ -2812,8 +3126,13 @@ export function CreateReviewTab({
   }, []);
   const submittedTakeIdsRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+  const [isAuditioningTrack, setIsAuditioningTrack] = useState(false);
+  const [auditionTimeSec, setAuditionTimeSec] = useState(0);
+  const [auditionDurationSec, setAuditionDurationSec] = useState(0);
   const prefsHydratedRef = useRef(false);
   const quickActionHandledRef = useRef<string | undefined>(undefined);
+  const initialPostHandledRef = useRef<string | undefined>(undefined);
 
   const registerCardActions = useCallback(
     (postId: string, actions: ActiveReviewCardActions | null) => {
@@ -2927,6 +3246,14 @@ export function CreateReviewTab({
       } else if (initialQuickAction === "upload") {
         setIngestMode("auto_edit");
         window.scrollTo({ top: 0, behavior: "smooth" });
+      } else if (initialQuickAction === "visualizer") {
+        setVisualizerTarget({
+          trackId: resolvedTrackId || catalog[0]?.id || null,
+          startSec: null,
+          hookText: null,
+          existingPostId: null,
+        });
+        setVisualizerModalOpen(true);
       }
       onClearQuickAction?.();
     }
@@ -3078,22 +3405,103 @@ export function CreateReviewTab({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filteredReviewPosts, clampedReviewIdx, cameraStudioOpen, confirmApproveAllOpen, pauseAllVideos]);
 
-  // Live poll every 2.5s ONLY while an auto-edit render job is actively running/queued
+  // Deep-link support (?postId=...): focus the matching draft in Review Inbox
+  useEffect(() => {
+    if (!initialPostId || initialPostHandledRef.current === initialPostId) return;
+    const matchIdx = reviewPosts.findIndex((p) => p.id === initialPostId);
+    if (matchIdx === -1) return;
+    initialPostHandledRef.current = initialPostId;
+    setReviewFilter("all");
+    setScrollOnFocus(true);
+    setActiveReviewIdx(matchIdx);
+    onClearInitialPostId?.();
+  }, [initialPostId, reviewPosts, onClearInitialPostId]);
+
+  // Live fallback poll: 2.5s when SSE is offline, 15s safety-net when SSE push is connected
   const hasActiveRender =
     reviewPosts.some((p) => p.reviewStatus === "processing") ||
     recentJobs.some(
       (j) => j.jobType === "render_video" && (j.status === "queued" || j.status === "running"),
-    );
+    ) ||
+    Object.values(liveJobProgress).some((j) => j.jobType === "render_video");
 
   useEffect(() => {
     if (!hasActiveRender) return;
+    const intervalMs = sseConnected ? 15_000 : 2500;
     const timer = setInterval(() => {
       void onRefresh();
-    }, 2500);
+    }, intervalMs);
     return () => clearInterval(timer);
-  }, [hasActiveRender, onRefresh]);
+  }, [hasActiveRender, sseConnected, onRefresh]);
 
   const selectedTrack = catalog.find((c) => c.id === selectedTrackId) ?? null;
+  const [isHydrated, setIsHydrated] = useState(false);
+  useEffect(() => {
+    setIsHydrated(true);
+  }, []);
+  const selectedTrackAudioUrl = useMemo(
+    () => (selectedTrack ? resolveTrackAudioUrl(selectedTrack) : null),
+    [selectedTrack],
+  );
+  const selectedTrackWaveformBars = useMemo(() => {
+    const env = selectedTrack?.audioAnalysis?.energyEnvelope;
+    if (!env || env.length === 0) return [];
+    const targetCount = 40;
+    const result: number[] = [];
+    for (let i = 0; i < targetCount; i++) {
+      const s = Math.floor((i / targetCount) * env.length);
+      const e = Math.max(s + 1, Math.floor(((i + 1) / targetCount) * env.length));
+      let sum = 0;
+      let count = 0;
+      for (let j = s; j < e && j < env.length; j++) {
+        sum += env[j] ?? 0;
+        count++;
+      }
+      result.push(count > 0 ? sum / count : 0.2);
+    }
+    const maxVal = Math.max(0.05, ...result);
+    return result.map((v) => Math.max(0.14, Math.min(1, v / maxVal)));
+  }, [selectedTrack?.audioAnalysis?.energyEnvelope]);
+
+  useEffect(() => {
+    const a = auditionAudioRef.current;
+    if (a) {
+      a.pause();
+      a.currentTime = 0;
+    }
+    setIsAuditioningTrack(false);
+    setAuditionTimeSec(0);
+    setAuditionDurationSec(selectedTrack?.audioAnalysis?.durationSec ?? 0);
+  }, [selectedTrack?.id]);
+
+  const toggleTrackAudition = useCallback(() => {
+    const a = auditionAudioRef.current;
+    if (!a || !selectedTrackAudioUrl) return;
+    if (a.paused) {
+      void a
+        .play()
+        .then(() => setIsAuditioningTrack(true))
+        .catch(() => toast.error("Could not start track preview audio"));
+    } else {
+      a.pause();
+      setIsAuditioningTrack(false);
+    }
+  }, [selectedTrackAudioUrl]);
+
+  const auditionAtTimestamp = useCallback(
+    (sec: number) => {
+      const a = auditionAudioRef.current;
+      if (!a || !selectedTrackAudioUrl) return;
+      const clamped = Math.max(0, Math.min(auditionDurationSec || a.duration || 600, sec));
+      a.currentTime = clamped;
+      setAuditionTimeSec(clamped);
+      void a
+        .play()
+        .then(() => setIsAuditioningTrack(true))
+        .catch(() => {});
+    },
+    [selectedTrackAudioUrl, auditionDurationSec],
+  );
   const trackHasMasterAudio = Boolean(
     selectedTrack?.masterAudioPath || selectedTrack?.audioPreviewUrl,
   );
@@ -4862,56 +5270,221 @@ export function CreateReviewTab({
         </div>
 
         {/* Right Rail: Unobstructed 9:16 Proof Stage & Output Spec */}
-        <aside className="hidden space-y-3 xl:block xl:pl-6">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-semibold text-foreground">9:16 Proof Stage</span>
-            <StudioStamp tone={needsMasterAudio ? "brand" : "neutral"}>
-              1080×1920
-            </StudioStamp>
-          </div>
+        {/* Right Rail: Live Track & Drop Audition Workbench (or 9:16 Proof Spec) */}
+        <aside className="hidden space-y-3.5 xl:block xl:pl-6">
+          {!isCreatorBrandMode && selectedTrack && selectedTrackAudioUrl ? (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">Track Audition</span>
+                <StudioStamp tone="brand">
+                  {Math.round(selectedTrack.audioAnalysis?.bpm || selectedTrack.bpm || 200)} BPM
+                </StudioStamp>
+              </div>
 
-          {(() => {
-            const leadCut = reviewPosts.find((p) => Boolean(p.thumbnailUrl || p.videoUrl));
-            return (
-              <div className="relative mx-auto aspect-[9/16] max-h-[300px] w-[min(100%,calc(300px*9/16))] overflow-hidden rounded-[4px] border border-rule-strong bg-well">
-                {leadCut?.thumbnailUrl ? (
-                  <img
-                    src={leadCut.thumbnailUrl}
-                    alt={leadCut.title}
-                    className="size-full object-cover"
-                  />
-                ) : (
-                  <div className="flex size-full flex-col justify-between p-3 text-left">
-                    <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                      <span>9:16 VERTICAL</span>
-                      <span>30 FPS</span>
-                    </div>
-                    <div className="space-y-1.5 border-y border-dashed border-border py-3 text-center">
-                      <IconFrame className="mx-auto size-5 text-violet-300" />
-                      <p className="text-xs font-medium text-foreground">
-                        {reviewPosts.length > 0
-                          ? `${reviewPosts.length} cut${reviewPosts.length === 1 ? "" : "s"} in Review`
-                          : "Ready for capture"}
-                      </p>
-                      <p className="font-mono text-[10px] text-muted-foreground">
-                        {selectedTrack
-                          ? `${selectedTrack.title} · ${selectedTrack.bpm ?? 200} BPM`
-                          : isCreatorBrandMode
-                            ? "Creator Mic / Direct"
-                            : "Direct 9:16 Ingest"}
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
-                      <span>IG · TT · YT</span>
-                      <span className="text-violet-300">SAFE</span>
-                    </div>
+              <audio
+                ref={auditionAudioRef}
+                src={isHydrated ? selectedTrackAudioUrl : undefined}
+                preload="metadata"
+                onLoadedMetadata={(e) => {
+                  const dur = e.currentTarget.duration;
+                  if (Number.isFinite(dur) && dur > 0) setAuditionDurationSec(dur);
+                }}
+                onTimeUpdate={(e) => setAuditionTimeSec(e.currentTarget.currentTime)}
+                onPause={() => setIsAuditioningTrack(false)}
+                onEnded={() => setIsAuditioningTrack(false)}
+              />
+
+              <div className="space-y-3 rounded-[4px] border border-rule-strong bg-well p-3">
+                <div className="flex items-center gap-2.5">
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant={isAuditioningTrack ? "default" : "outline"}
+                    onClick={toggleTrackAudition}
+                    aria-label={
+                      isAuditioningTrack
+                        ? `Pause ${selectedTrack.title} preview`
+                        : `Play ${selectedTrack.title} preview`
+                    }
+                  >
+                    {isAuditioningTrack ? (
+                      <IconPlayerPause className="size-3.5" />
+                    ) : (
+                      <IconPlayerPlay className="size-3.5" />
+                    )}
+                  </Button>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-foreground">
+                      {selectedTrack.title}
+                    </p>
+                    <p className="font-mono text-[10px] text-muted-foreground tabular-nums">
+                      {formatSec(auditionTimeSec)} /{" "}
+                      {formatSec(
+                        auditionDurationSec || selectedTrack.audioAnalysis?.durationSec || 0,
+                      )}
+                      {selectedTrack.keySignature ? ` · ${selectedTrack.keySignature}` : ""}
+                    </p>
                   </div>
+                </div>
+
+                {selectedTrackWaveformBars.length > 0 ? (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Audition ${selectedTrack.title} waveform`}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const dur =
+                        auditionDurationSec || selectedTrack.audioAnalysis?.durationSec || 180;
+                      const ratio = Math.max(
+                        0,
+                        Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)),
+                      );
+                      auditionAtTimestamp(ratio * dur);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        toggleTrackAudition();
+                      }
+                    }}
+                    className="relative flex h-10 w-full cursor-pointer items-end gap-[2px] rounded-[3px] border border-border bg-card/60 px-1 py-1 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                  >
+                    {selectedTrackWaveformBars.map((amp, idx) => {
+                      const dur =
+                        auditionDurationSec || selectedTrack.audioAnalysis?.durationSec || 180;
+                      const barSec = ((idx + 0.5) / selectedTrackWaveformBars.length) * dur;
+                      const played = auditionTimeSec > 0 && barSec <= auditionTimeSec;
+                      return (
+                        <span
+                          key={idx}
+                          aria-hidden="true"
+                          style={{ height: `${Math.round(amp * 100)}%` }}
+                          className={cn(
+                            "flex-1 rounded-[1px]",
+                            played ? "bg-primary" : "bg-muted-foreground/35",
+                          )}
+                        />
+                      );
+                    })}
+                    {(selectedTrack.audioAnalysis?.drops ?? []).map((drop, idx) => {
+                      const dur =
+                        auditionDurationSec || selectedTrack.audioAnalysis?.durationSec || 180;
+                      const pct = Math.max(2, Math.min(98, (drop.dropImpactSec / dur) * 100));
+                      return (
+                        <span
+                          key={drop.id || idx}
+                          aria-hidden="true"
+                          style={{ left: `${pct}%` }}
+                          className="pointer-events-none absolute inset-y-0 w-0.5 bg-amber-400/80"
+                        />
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                {selectedTrack.audioAnalysis?.drops?.length ? (
+                  <div className="divide-y divide-border border-t border-border pt-1.5">
+                    {selectedTrack.audioAnalysis.drops.slice(0, 3).map((drop, idx) => {
+                      const cueSec = Math.max(0, Number((drop.dropImpactSec - 3.5).toFixed(1)));
+                      return (
+                        <div
+                          key={drop.id || idx}
+                          className="flex items-center justify-between gap-1.5 py-1.5 text-[11px]"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => auditionAtTimestamp(cueSec)}
+                            className="min-w-0 flex-1 cursor-pointer truncate text-left font-medium text-foreground hover:text-violet-200 focus-visible:ring-2 focus-visible:ring-ring/60 focus-visible:outline-none"
+                            title={`Audition ${drop.label} buildup @ ${formatSec(cueSec)}`}
+                          >
+                            <span>{drop.label}</span>
+                            <span className="ml-1.5 font-mono text-[10px] text-muted-foreground tabular-nums">
+                              {formatSec(drop.dropImpactSec)}
+                            </span>
+                          </button>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                auditionAudioRef.current?.pause();
+                                setCameraInitialStartSec(cueSec);
+                                setCameraInitialTeleprompter(null);
+                                setRecordingForPost(null);
+                                setIngestMode("record");
+                                setCameraStudioOpen(true);
+                              }}
+                              className="cursor-pointer rounded-[3px] border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-foreground transition-colors hover:border-primary/50 hover:text-violet-200"
+                              title={`Record synced take starting at ${formatSec(cueSec)}`}
+                            >
+                              Film
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                auditionAudioRef.current?.pause();
+                                setVisualizerTarget({
+                                  trackId: selectedTrack.id,
+                                  startSec: cueSec,
+                                  hookText: null,
+                                  existingPostId: null,
+                                });
+                                setVisualizerModalOpen(true);
+                              }}
+                              className="cursor-pointer rounded-[3px] border border-border bg-card px-1.5 py-0.5 font-mono text-[10px] text-violet-200 transition-colors hover:border-primary/50"
+                              title={`Generate 9:16 Audio Reel at ${drop.label}`}
+                            >
+                              Reel
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">
+                    Analyze this track in Music &amp; Releases to unlock 1-click drop targets.
+                  </p>
                 )}
               </div>
-            );
-          })()}
+            </>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-foreground">9:16 Proof Stage</span>
+                <StudioStamp tone={needsMasterAudio ? "brand" : "neutral"}>1080×1920</StudioStamp>
+              </div>
+              <div className="relative mx-auto aspect-[9/16] max-h-[260px] w-[min(100%,calc(260px*9/16))] overflow-hidden rounded-[4px] border border-rule-strong bg-well">
+                <div className="flex size-full flex-col justify-between p-3 text-left">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                    <span>9:16 VERTICAL</span>
+                    <span>30 FPS</span>
+                  </div>
+                  <div className="space-y-1.5 border-y border-dashed border-border py-3 text-center">
+                    <IconFrame className="mx-auto size-5 text-violet-300" />
+                    <p className="text-xs font-medium text-foreground">
+                      {reviewPosts.length > 0
+                        ? `${reviewPosts.length} cut${reviewPosts.length === 1 ? "" : "s"} in Review`
+                        : "Ready for capture"}
+                    </p>
+                    <p className="font-mono text-[10px] text-muted-foreground">
+                      {isCreatorBrandMode ? "Creator Mic / Direct" : "Direct 9:16 Ingest"}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between font-mono text-[10px] text-muted-foreground">
+                    <span>IG · TT · YT</span>
+                    <span className="text-violet-300">SAFE</span>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
 
           <dl className="divide-y divide-border border-y border-border text-[11px]">
+            <div className="flex items-center justify-between gap-2 py-1.5">
+              <dt className="text-muted-foreground">Output</dt>
+              <dd className="font-mono font-medium text-foreground">1080×1920 · 30fps</dd>
+            </div>
             <div className="flex items-center justify-between gap-2 py-1.5">
               <dt className="text-muted-foreground">Mode</dt>
               <dd className="font-mono font-medium text-foreground">
@@ -4920,16 +5493,6 @@ export function CreateReviewTab({
                   : ingestMode === "record"
                     ? "Camera"
                     : "Direct"}
-              </dd>
-            </div>
-            <div className="flex items-center justify-between gap-2 py-1.5">
-              <dt className="text-muted-foreground">Audio</dt>
-              <dd className="truncate font-mono text-foreground">
-                {selectedTrack
-                  ? `${selectedTrack.bpm ?? 200} BPM`
-                  : isCreatorBrandMode
-                    ? "Room / Mic"
-                    : "Original"}
               </dd>
             </div>
             <div className="flex items-center justify-between gap-2 py-1.5">
@@ -5109,6 +5672,10 @@ export function CreateReviewTab({
                 <aside className="flex gap-2 overflow-x-auto pb-1 xl:sticky xl:top-20 xl:max-h-[calc(100vh-7rem)] xl:flex-col xl:gap-0 xl:divide-y xl:divide-border xl:overflow-y-auto xl:rounded-[4px] xl:border xl:border-border xl:bg-card/55 xl:pb-0">
                   {filteredReviewPosts.map((item, idx) => {
                     const isSelected = idx === clampedReviewIdx;
+                    const itemComments = commentsByPostId.get(item.id) ?? EMPTY_REVIEW_COMMENTS;
+                    const itemChangesRequested = itemComments.some(
+                      (c) => c.decision === "changes_requested",
+                    );
                     return (
                       <button
                         key={item.id}
@@ -5148,7 +5715,7 @@ export function CreateReviewTab({
                                 "inline-block size-1.5 rounded-full",
                                 item.reviewStatus === "processing"
                                   ? "animate-pulse bg-amber-400"
-                                  : item.reviewStatus === "failed"
+                                  : item.reviewStatus === "failed" || itemChangesRequested
                                     ? "bg-rose-400"
                                     : item.videoUrl
                                       ? "bg-emerald-400"
@@ -5160,9 +5727,13 @@ export function CreateReviewTab({
                                 ? "Rendering..."
                                 : item.reviewStatus === "failed"
                                   ? "Failed"
-                                  : item.videoUrl
-                                    ? "Ready to review"
-                                    : "Needs footage"}
+                                  : itemChangesRequested
+                                    ? `Changes (${itemComments.length})`
+                                    : itemComments.length > 0
+                                      ? `${itemComments.length} note${itemComments.length === 1 ? "" : "s"}`
+                                      : item.videoUrl
+                                        ? "Ready to review"
+                                        : "Needs footage"}
                             </span>
                           </div>
                         </div>
@@ -5176,6 +5747,8 @@ export function CreateReviewTab({
                   const activePost = filteredReviewPosts[clampedReviewIdx];
                   if (!activePost) return null;
                   const postClips = rawClipsByPostId.get(activePost.id) ?? EMPTY_RAW_CLIPS;
+                  const postComments =
+                    commentsByPostId.get(activePost.id) ?? EMPTY_REVIEW_COMMENTS;
                   const postJobs = jobsByPostId.get(activePost.id);
                   const activeJob = postJobs?.active;
                   const lastFailedJob = postJobs?.lastFailed;
@@ -5183,8 +5756,10 @@ export function CreateReviewTab({
                     <ReviewInboxCard
                       key={activePost.id}
                       post={activePost}
+                      stageName={profile.stageName}
                       studioTz={studioTz}
                       postRawClips={postClips}
+                      postComments={postComments}
                       brollClips={brollClips}
                       vaultStorageKeys={vaultStorageKeys}
                       catalog={catalog}
@@ -5193,7 +5768,7 @@ export function CreateReviewTab({
                       activeJob={activeJob}
                       lastFailedJob={lastFailedJob}
                       isActiveCard
-                      scrollOnFocus={false}
+                      scrollOnFocus={scrollOnFocus}
                       onFocusCard={() => {}}
                       registerCardActions={registerCardActions}
                       onDirtyChange={handleCardDirtyChange}
@@ -5213,6 +5788,7 @@ export function CreateReviewTab({
               <div className="space-y-4">
                 {filteredReviewPosts.map((post, idx) => {
                   const postClips = rawClipsByPostId.get(post.id) ?? EMPTY_RAW_CLIPS;
+                  const postComments = commentsByPostId.get(post.id) ?? EMPTY_REVIEW_COMMENTS;
                   const postJobs = jobsByPostId.get(post.id);
                   const activeJob = postJobs?.active;
                   const lastFailedJob = postJobs?.lastFailed;
@@ -5220,8 +5796,10 @@ export function CreateReviewTab({
                     <ReviewInboxCard
                       key={post.id}
                       post={post}
+                      stageName={profile.stageName}
                       studioTz={studioTz}
                       postRawClips={postClips}
+                      postComments={postComments}
                       brollClips={brollClips}
                       vaultStorageKeys={vaultStorageKeys}
                       catalog={catalog}

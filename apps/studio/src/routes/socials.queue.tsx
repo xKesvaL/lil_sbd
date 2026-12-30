@@ -1,4 +1,5 @@
 import { createFileRoute, getRouteApi, useNavigate, useRouter } from "@tanstack/react-router";
+import { z } from "zod";
 import { AutopilotQueueTab } from "#/containers/socials/autopilot-queue-tab";
 import type {
   ReleasesSection,
@@ -8,8 +9,13 @@ import { StudioPageSkeleton } from "#/containers/socials/studio-ui";
 
 const studioRouteApi = getRouteApi("/socials");
 
+const queueSearchSchema = z.object({
+  postId: z.string().optional().catch(undefined),
+});
+
 export const Route = createFileRoute("/socials/queue")({
   pendingComponent: StudioPageSkeleton,
+  validateSearch: queueSearchSchema,
   head: () => ({
     meta: [
       { title: "Autopilot Queue · Social Autopilot Studio" },
@@ -21,6 +27,7 @@ export const Route = createFileRoute("/socials/queue")({
 
 function AdminSocialsQueuePage() {
   const data = studioRouteApi.useLoaderData();
+  const { postId } = Route.useSearch();
   const router = useRouter();
   const navigate = useNavigate();
 
@@ -36,6 +43,10 @@ function AdminSocialsQueuePage() {
       connections={data.connections}
       recentJobs={data.recentJobs}
       openSlotsNext14Days={data.openSlotsNext14Days}
+      initialPostId={postId}
+      onClearInitialPostId={() => {
+        void navigate({ to: "/socials/queue", search: {}, replace: true });
+      }}
       onRefresh={refreshStudioData}
       onNavigateTab={(tab, section?: SettingsSection | ReleasesSection) => {
         if (tab === "create") {

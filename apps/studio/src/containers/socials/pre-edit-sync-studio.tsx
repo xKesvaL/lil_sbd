@@ -10,12 +10,13 @@ import {
   IconWaveSine,
   IconX,
 } from "@tabler/icons-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@lilsbd/ui/components/badge";
 import { Button } from "@lilsbd/ui/components/button";
 import { resolvePublicAssetUrl } from "@lilsbd/catalog/urls";
 import type { ArtistCatalogItemRecord, TrackAudioAnalysis } from "@lilsbd/db/schema";
 import { cn } from "@lilsbd/ui/lib/utils";
+import { useRegisterStudioDirty } from "./studio-ui";
 
 export interface StagedSyncClip {
   storageKey: string;
@@ -106,6 +107,15 @@ export function PreEditSyncStudio({
   const activeClip = clips[safeIdx];
   const trackAudioUrl = useMemo(() => resolveTrackAudioUrl(track), [track]);
   const totalTrackDur = Math.max(10, trackAnalysis.durationSec || 180);
+  const effectiveBpm = Math.max(60, Math.min(350, Math.round(trackAnalysis.bpm || track.bpm || 128)));
+  const beatSec = 60 / effectiveBpm;
+  const halfBeatSec = beatSec / 2;
+
+  useRegisterStudioDirty(
+    "pre-edit-sync-session",
+    clips.length > 0 && !isSubmitting,
+    `Pre-edit sync for "${track.title}"`,
+  );
 
   const structuralDrops = useMemo(
     () => trackAnalysis.drops.filter((d) => (d.kind ?? "drop") === "drop"),
@@ -236,7 +246,7 @@ export function PreEditSyncStudio({
     syncAudioToVideo(v ? v.currentTime : videoTimeSec, clamped, isPlaying);
   };
 
-  const togglePlayTogether = async () => {
+  const togglePlayTogether = useCallback(async () => {
     const v = videoRef.current;
     const a = audioRef.current;
     if (!v || !activeClip) return;
@@ -259,7 +269,40 @@ export function PreEditSyncStudio({
       a?.pause();
       setIsPlaying(false);
     }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeClip, isPlaying]);
+
+  // Keyboard transport: Space toggles dual playback, "," / "." step ±1 frame (1/30s)
+  useEffect(() => {
+    if (!activeClip) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest("input, textarea, select, [contenteditable='true']")) {
+        return;
+      }
+      if (e.code === "Space") {
+        if (target?.closest("button, a, [role='button']")) return;
+        e.preventDefault();
+        void togglePlayTogether();
+      } else if (e.key === "," || e.key === ".") {
+        const v = videoRef.current;
+        if (!v) return;
+        e.preventDefault();
+        v.pause();
+        audioRef.current?.pause();
+        setIsPlaying(false);
+        const delta = e.key === "." ? 1 / 30 : -1 / 30;
+        const nextT = Math.max(0, Math.min(activeDuration, v.currentTime + delta));
+        v.currentTime = nextT;
+        setVideoTimeSec(nextT);
+        syncAudioToVideo(nextT, activeClip.detectedOffsetSec, false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeClip, activeDuration, togglePlayTogether]);
 
   if (!activeClip) return null;
 
@@ -619,11 +662,39 @@ export function PreEditSyncStudio({
             </div>
           </div>
 
-          {/* 3. Fine Nudge Controls */}
-          <div className="space-y-2 border border-border/65 bg-background/55 p-3">
-            <p className="text-xs font-semibold text-foreground">
-              3. Fine-Nudge Sync Offset (while playing together until kicks line up)
-            </p>
+          {/* 3. Fine Nudge Controls (BPM Beat-Grid + Milliseconds) */}
+          <div className="space-y-2.5 border border-border/65 bg-background/55 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-foreground">
+                3. Fine-Nudge Sync Offset (while playing together until kicks line up)
+              </p>
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {effectiveBpm} BPM · 1 beat = {Math.round(beatSec * 1000)}ms · Space Play · ,/. Frame
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="font-mono text-[11px] text-violet-300">Beat Grid:</span>
+              {(
+                [
+                  { label: "-1 Beat", delta: -beatSec },
+                  { label: "-½ Beat", delta: -halfBeatSec },
+                  { label: "+½ Beat", delta: halfBeatSec },
+                  { label: "+1 Beat", delta: beatSec },
+                ] as const
+              ).map((step) => (
+                <Button
+                  key={step.label}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  title={`${step.delta > 0 ? "+" : ""}${Math.round(step.delta * 1000)}ms at ${effectiveBpm} BPM`}
+                  onClick={() => updateActiveClipOffset(activeClip.detectedOffsetSec + step.delta)}
+                  className="border-primary/40 text-violet-200 hover:bg-primary/18"
+                >
+                  {step.label}
+                </Button>
+              ))}
+            </div>
             <div className="flex flex-wrap items-center gap-1.5">
               {[-1, -0.25, -0.05, -0.02, 0.02, 0.05, 0.25, 1].map((delta) => (
                 <Button
